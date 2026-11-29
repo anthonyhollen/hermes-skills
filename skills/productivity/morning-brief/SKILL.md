@@ -77,9 +77,41 @@ whether the shown copy's cluster recorded it (`_twins` / `_chained` in that day'
 - **Find replacements:** `python3 feed_doctor.py` (dead + zero-yield) · `--all` · `--name "X"` ·
   `--url URL --category C --label L` · `--post`. Every candidate is live-probed the same way
   the pipeline fetches, so an LLM suggestion can't be a hallucination.
+  **Run it as `/usr/bin/python3` with `PYTHONPATH=$HOME/.hermes/hermes-agent/venv/lib/python3.11/site-packages`**
+  (feedparser lives in system python, `ruamel.yaml` only in the Hermes venv). Without that
+  path the LLM step dies with "No module named 'ruamel'" and the doctor silently degrades to
+  same-domain probes only — it then reports "no working replacement found" even when good
+  cross-domain candidates exist.
+- **Doctor report legibility:** the ❌ in front of a feed names the feed *under diagnosis*, not
+  a verdict — with `--name X` a perfectly healthy X is still printed with ❌ and followed by its
+  verified candidates. Read the ✅ lines as the answer.
 - **Add / remove:** edit `scripts/feeds.py` (`(name, url, category, tier)`; A=3×, B=2×, C=1×).
-  Probe first — it must serve ≥200 chars of body. Why sources are missing:
+  **Vet with the probe, not the doctor's verdict:**
+  `/usr/bin/python3 scripts/probe_feed.py URL [--tier C] [--label X]` prints entry count, usable
+  bodies, the newest item's age, matched/scored counts and the top scores — the same gates the
+  pipeline applies, read-only. `feed_doctor`'s "usable" count measures body length only, so a
+  frozen feed answers 200 with hundreds of "usable" entries and scores 0 (all outside the 7-day
+  window). Judge a candidate by `matched=`, never by `usable=`. Why sources are missing:
   `references/feed-history.md`.
+- **Replacing a dead feed, in this order:** (1) diff every doctor candidate against `feeds.py`
+  first — the doctor cheerfully proposes feeds already subscribed, and only a genuinely new
+  source is worth the slot; (2) swap it in place so the feed count stays constant, with a
+  dated comment recording the evidence and the tier rationale (match the tier to peers of the
+  same genre — analyst newsletters are B, not C); (3) delete the old feed's key from
+  `~/.hermes/morning-brief/feed_health.json` — `dead_feeds_line` iterates every key, not
+  `FEEDS`, so a stale record keeps naming the removed feed in the brief's 🩺 line until a
+  fetch prunes it; (4) `/usr/bin/python3 test_morning_brief.py` (239 checks); (5) re-run
+  `feed_doctor.py` — `✓ All feeds healthy — nothing to diagnose` is the done signal.
+- **Blocked at the publisher, not the path:** when every alternate URL for a dead feed fails in
+  the same family of ways (404 stub body, 429, login-wall redirect, HTML instead of JSON), the
+  host is blocking this IP, not serving a bad feed — stop probing same-domain paths, record the
+  probe matrix in `references/feed-history.md`, and swap the source out. Third-party mirrors
+  (redlib / rsshub) are worth one batch probe, then drop them: they inherit the same block.
+- **Frozen ≠ dead:** a feed that answers 200 but whose newest item is weeks old has not broken —
+  the publication moved (paid tier, new domain, folded into another newsletter). Before writing
+  it off, find the successor: look for a "we moved" notice on the site or its announcement
+  channel, probe the new URL, and add that. Adding the frozen URL leaves a zero-contribution
+  feed that every status check calls healthy.
 
 ## Reader ratings (👍 / 👎)
 The reader reacts on a brief's article messages: 👍 = like (+1), 👎 = dislike (−1); no
@@ -145,4 +177,5 @@ and summarize under a Hermes interpreter (see the entry point above).
 | `references/pitfalls-log.md` | Per-bug history (31 entries) |
 | `references/discord-rendering-quirks.md` | Discord formatting gotchas |
 | `scripts/bounded_http.py` | Its docstring: the three request-bounding traps |
+| `scripts/probe_feed.py` | Vetting a candidate feed / a feed that stopped appearing |
 | `references/session-fixes.md`, `bug18-siri-dedup.md`, `minimax-api-quirks.md` | Historical only (superseded; see their dated notes) |

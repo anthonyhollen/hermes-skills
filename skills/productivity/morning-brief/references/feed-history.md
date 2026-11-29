@@ -85,3 +85,36 @@ Notes for whoever revisits this:
   its `consecutive_zero_yield`.
 - `feed_health.json` prunes records for feeds no longer in `feeds.py` automatically on the next
   run, so no manual cleanup is needed.
+
+## Feed churn 2026-11-29 — Reddit now blocks this host (r/LocalLLaMA removed)
+Reddit r/LocalLLaMA failed **12 consecutive runs** (last OK 2026-11-16), all `HTTP 404`, and
+the block is at egress level, not a bad path:
+- `www.reddit.com/r/LocalLLaMA/.rss` → 404 with an Atom body that is literally
+  `<title>Not Found</title>` from `rss.reddit.com`; `?limit=50` and `.rss` (no slash) → 429.
+- `old.reddit.com/.../.rss` → 302 → 403 login wall (`/login/?reason=lor2`).
+- `/r/LocalLLaMA/new.json` → HTML block page, not JSON.
+- Third-party mirrors all fail too: `redlib.catsarch.com` 429, `safereddit.com` 200 with zero
+  entries, `redlib.privacyredirect.com` 404, `redlib.perennialte.ch` 410, `rsshub.app/reddit/...`
+  403. There is **no** Reddit route from this Pi right now — don't spend a run re-probing the
+  same list; re-test only if Reddit unblocks the datacenter IP.
+
+**Replacement: Interconnects** (`https://www.interconnects.ai/feed`, ai, B) — Nathan Lambert's
+open-weights / local-model analysis, the closest editorial fit to the lost subreddit. Probe:
+20 entries, 20 usable, avg 2000 chars, FULL. `feed_doctor` also returned Simon Willison,
+MarkTechPost and TechCrunch AI (already subscribed — duplicates) and Hugging Face Blog
+(0-char teasers, as in the 2026-09-15 removal).
+
+**AI News (smol.ai) looked free again but is frozen — AINews now ships inside Latent Space.**
+`https://news.smol.ai/rss.xml` answers 200 with 716 entries / 713 "usable" bodies, which is what
+`feed_doctor` reports — but its newest item is dated **2026-09-09**, so `match_articles` scores
+**0 of 716** (625 dropped as too old). The digest moved when AINews joined Latent Space ("under
+one subscription"), and `https://www.latent.space/feed` carries the daily `[AINews]` issues with
+full `content:encoded` (55–84 KB each, pipeline-capped at 2000 chars), fresh on the day.
+
+**Added 2026-11-29: Latent Space** (ai, C) as the second AI feed. Measured on the live feed: 20
+entries, all bodies ≥200 chars, 5 matching topics (scores 1–4, ≤2 topic families each, none
+flagged as roundups), so it contributes fast signal to the maybe pool without crowding
+first-party coverage — which is why it is C, not B. The podcast/interview episodes in the same
+feed are title-demoted as roundups, so they cost nothing.
+
+

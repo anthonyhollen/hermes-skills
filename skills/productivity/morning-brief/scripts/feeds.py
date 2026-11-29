@@ -38,9 +38,9 @@ FEEDS = [
     # and does serve content.
     # C-tier: community / aggregator
     # Reddit r/technology REMOVED 2026-07-04: HTTP 429-blocked (4 consecutive failed runs).
-    # Reddit r/programming SWAPPED OUT 2026-09-05 for r/LocalLLaMA (see the AI section).
-    # Reddit rate-limits per IP: only ONE subreddit feed per run is reliably served, so this
-    # is a swap, not an addition. Do not re-add a second subreddit without re-testing.
+    # Reddit r/programming SWAPPED OUT 2026-09-05 for r/LocalLLaMA, which was then REMOVED
+    # 2026-11-29 when Reddit began blocking this host (see the AI section). No Reddit feed
+    # remains. Reddit rate-limits / blocks per IP, so re-adding one needs a live probe first.
     # A-tier: Apple-focused (added 2026-05-31 — interest 'Apple' had no dedicated feed)
     ("9to5Mac",             "https://9to5mac.com/feed/",                            "tech",  "A"),
     ("MacRumors",           "https://feeds.macrumors.com/MacRumors-All",            "tech",  "A"),
@@ -87,15 +87,26 @@ FEEDS = [
     ("The Decoder",         "https://the-decoder.com/feed/",                        "ai",    "B"),
     # Added 2026-09-05: first-party open-weights lab — full writeup the hour a model ships.
     ("Qwen Blog",           "https://qwenlm.github.io/blog/index.xml",              "ai",    "B"),
-    # AI News (smol.ai) REMOVED 2026-09-05: feed now returns HTTP 402 Payment Required
-    # (went paid; 2 consecutive failed runs). Not recoverable without a subscription.
-    # C-tier
+    # AI News (smol.ai) NOT ADDED 2026-11-29 despite being free again: news.smol.ai/rss.xml
+    # still answers 200 with 716 entries, but the newest is dated 2026-09-09 — the feed froze
+    # when AINews moved to Latent Space ("AINews will be joining Latent Space under one
+    # subscription"), so every entry is >7 days old and match_articles scores 0 of 716.
+    # feed_doctor's "usable" count is body length only and cannot see that; check the newest
+    # item's date before trusting it. The daily [AINews] digest now arrives via Latent Space:
+    # full content:encoded (55-84 KB each, pipeline-capped at 2000 chars), fresh daily.
+    # C-tier: a digest of other outlets' stories must not outrank first-party coverage.
+    ("Latent Space",        "https://www.latent.space/feed",                        "ai",    "C"),
     ("The Rundown AI",      "https://rss.beehiiv.com/feeds/2R3C6Bt5wj.xml",        "ai",    "C"),
     ("MarkTechPost",        "https://www.marktechpost.com/feed/",                   "ai",    "C"),
-    # Added 2026-09-05 (swapped in for tech/r/programming): fastest signal on open-weights
-    # releases, often hours ahead of press. C-tier so it cannot reach must-read on its own.
-    # SOLE Reddit feed by necessity — see the r/programming note in the Tech section.
-    ("Reddit r/LocalLLaMA", "https://www.reddit.com/r/LocalLLaMA/.rss",              "ai",    "C"),
+    # Reddit r/LocalLLaMA REMOVED 2026-11-29: Reddit now blocks this host outright — 12
+    # consecutive failures from 2026-11-16 (404 "Not Found" Atom stub on .rss; /new/.rss
+    # 429; old.reddit 403 login wall; .json returns an HTML block page). Redlib mirrors,
+    # rsshub and the ?limit=50 URL all fail as well (429 / 410 / 403 / empty 200), so no
+    # Reddit feed is retrievable from here. Swapped in Interconnects (Nathan Lambert —
+    # open-weights / local-model analysis, full-content feed, 20 usable entries):
+    # feed_doctor's only NEW workable candidate; Simon Willison, MarkTechPost and
+    # TechCrunch AI were already subscribed and Hugging Face serves 0-char teasers.
+    ("Interconnects",       "https://www.interconnects.ai/feed",                     "ai",    "B"),
 
     # ── Singapore ──────────────────────────────────────────────────────────────
     # REMOVED 2026-09-14 (Mothership, Vulcan Post, The Independent SG).
