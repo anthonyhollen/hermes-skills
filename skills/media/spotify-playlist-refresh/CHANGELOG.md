@@ -56,6 +56,13 @@ split, retire after 3 skip days, retired until played, never-reached pick rule).
   refresh; the rest rule drained the library on unheard servings (away mode);
   throwbacks weren't interleaved with DeepSeek off; the 💤 banner hard-coded 3;
   away mode's `favourites` count aliased the pool (pre-existing).
+- **Pre-deploy preview on a copy of the live DB (12-01 15:00):** 263 loved songs,
+  241 eligible throwbacks; 21–22 of 40 tracks differ from the current playlist
+  (last 3 weeks: 2–9/day); LIKE THAT eligible (79 full-listen days, last played
+  10-17, not blocked) and drawn in 3 of 20 trial composes; nothing retires on
+  day 1; 5 never-reached DeepSeek picks drop out. Loved songs on the blocklist:
+  SOMETHING AIN'T RIGHT (20 full days, banned 10-06) — **lifted (user OK)**;
+  RICA RICA (2 full days, banned 10-30) — kept blocked (user choice).
 - **Tests:** new `scripts/test_rotation.py` (50 checks); `test_llm_discovery`'s
   rollback check now ignores the rotation keys in LAST_INFO. All suites pass:
   362 llm-discovery, 98 skip-signals, 120 filters, 12 taste-anchor, 20 layout.
