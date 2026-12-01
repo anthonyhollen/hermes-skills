@@ -1,5 +1,66 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.26.0 — 2026-12-01 (favourites rotation: throwbacks, hidden only by skips)
+
+Reported: "even after the 11-28 updates there is minimal change to the playlist;
+historically liked songs (e.g. LIKE THAT by BABYMONSTER) that I've never skipped
+were never re-injected. Old songs that I liked should only stay hidden after I've
+skipped them multiple times." Design approved by the user the same day (14 + 10
+split, retire after 3 skip days, retired until played, never-reached pick rule).
+
+- **Root cause (code):** favourites came only from the 7-day window — one full
+  listen is < 1.0 by the next refresh, so a song had to be replayed ~2×/week,
+  i.e. already be on the playlist; the weighted draw reinforced the heaviest
+  songs; the 90-day snapshot list only ran on underfill, in a fixed order; two
+  skips in a week could ban a loved song for good. LIKE THAT was played to the end
+  twice on the 09-30 playlist (fixture) and had no way back.
+- **`src/rotation.py` (new, DB only):** loved library (full listens on ≥ 2
+  listening days, ever, from `play_events` + sampler completions; a sampler
+  verdict — full or skip — overrides the recorded length, relinked IDs count
+  for both, verdicts persisted in `rotation_verdict`); `throwback_order`
+  (revivals first, then √full-days × idle boost; 14-day rest only after a heard,
+  unfinished serving; 6 h slack); `update_retirements` (sampler skips on 3
+  listening days since the last full play / manual unretire → `track_retired`;
+  any full play after the newest counted skip clears it, even with skip signals
+  off); `ban_exempt_ids`; `unreached_pick_ids` (DeepSeek pick unreached on 3
+  listening days the playlist itself was played, via
+  `skip_signals.day_outcomes`; the live version is not judged); CLI `show` /
+  `retired` / `unretire`. Bad config values fall back to the defaults.
+- **composer:** `composition.core` 24 → 14 + new `throwback: 10` section (either
+  section short → the other fills); retired songs join the picker's blocked set;
+  the fallback tops up from the library (rotation order) before the 90-day
+  snapshot likes, away mode included; `_apply_layout` interleaves throwbacks
+  with the favourites; LAST_INFO gains `core / throwback / throwback_pool /
+  loved / retired / unreached_dropped`. `_llm_candidates(unreached=)`.
+- **scorer:** `update_blocklist(exempt=)` — loved songs are not banned by
+  affinity while rotation + skip signals are on (new music keeps the ban).
+  Existing blocklist rows are untouched (lifting loved ones = a separate,
+  user-reviewed step).
+- **refresher / wrapper:** library + retirement before compose (best-effort);
+  `detail.changed / ban_exempt_loved / retired_new / retired_cleared`; banner
+  `🔁 N throwbacks (names, …) · C/40 new since yesterday` and a `💤 Retired …`
+  line. `llm_discovery.py stats` lists the throwback source.
+- **Config:** `playlist.composition` core 14 / throwback 10; new `rotation`
+  block. Rollback: `rotation.enabled: false` (exact v2.25.1).
+- **Sampler:** no restart needed — none of its modules changed (`track_retired`
+  is created by rotation.py, not `db.SCHEMA`).
+- **Docs:** new `references/rotation.md`; SKILL.md trimmed back under its 15,000-
+  character test limit (the 11-28 live edit had pushed it to 15,584).
+- **Independent review (2 reviewers, control-flow + rules lenses), all fixed:**
+  relinked IDs broke the last-full-play marker; sampler rows without a verdict
+  (lost / stopped) vetoed full recorded plays; loved status changed when signals
+  rolled off; "played the playlist" counted plays of its songs from anywhere;
+  rest / revival ran a day late; skip signals off froze retirements; a late full
+  play didn't clear; never-reached counted per version, not per day;
+  `throwback: 0` retired without hiding; a bad config value could fail the
+  refresh; the rest rule drained the library on unheard servings (away mode);
+  throwbacks weren't interleaved with DeepSeek off; the 💤 banner hard-coded 3;
+  away mode's `favourites` count aliased the pool (pre-existing).
+- **Tests:** new `scripts/test_rotation.py` (50 checks); `test_llm_discovery`'s
+  rollback check now ignores the rotation keys in LAST_INFO. All suites pass:
+  362 llm-discovery, 98 skip-signals, 120 filters, 12 taste-anchor, 20 layout.
+  End-to-end wrapper + refresher run on a temp DB with the playlist PUT stubbed.
+
 ## 2.25.1 — 2026-11-23 (mix layout survives a thin core section)
 
 Reported: "why didn't the DeepSeek report run? I did listen to the playlist the

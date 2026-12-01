@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""
+Favourites-rotation regression suite (v2.26.0, src/rotation.py).
+
+User 2026-12-01: the playlist is too static and old liked songs (e.g. BABYMONSTER
+"LIKE THAT", two full plays on 09-30, never back) get buried; a liked song should
+only stay hidden after it has been skipped multiple times. Covers:
+  1. the loved-songs library (full listens on ≥ 2 listening days; sampler verdicts win)
+  2. throwback order (rest, revival, idle boost, current favourites excluded)
+  3. retirement (3 skip days since the last full play; cleared by a full play;
+     manual unretire; loved only; needs skip signals)
+  4. the affinity-ban exemption for loved songs
+  5. DeepSeek picks never reached on 3 listened playlists
+  6. composition: 14 current + 10 throwbacks, retired / rested songs out,
+     throwbacks interleaved, rollback = 24 core
+
+Run:  python3 scripts/test_rotation.py     (exit 0 on success)
+Needs only the stdlib + PyYAML; no network, no live DB (a temp DB is created).
+"""
+import json
+import os
+import random
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SKILL / "spotify-refresh" / "src"))
+
+import db  # noqa: E402
+
+DAY = 86400 * 1000
+now = int(time.time() * 1000)
+tmpdir = tempfile.mkdtemp(prefix="rotation-")
+db.DB_PATH = os.path.join(tmpdir, "test.db")
+db.init_db()
+
+import rotation, scorer, composer, skip_signals, client  # noqa: E402
+
+client.get_token = lambda: "fake-token"
+_real_signals_enabled = skip_signals.enabled
+skip_signals.enabled = lambda: True          # the live config has them on; pin it for the test
+
+# Noon of yesterday's listening day (04:00→04:00 SGT), so ±hours stay inside one day.
+_shift = 4 * 3600 * 1000 - 8 * 3600 * 1000
+day_start = (now - _shift) // DAY * DAY + _shift
+BASE = day_start - DAY + 8 * 3600 * 1000
+
+
+def at(days_ago: float) -> int:
+    return int(BASE - days_ago * DAY)
+
+
+fails, checks = [], 0
+
+
+def check(name, cond, detail=""):
+    global checks
+    checks += 1
+    print(f"  [{'✓' if cond else '✗'}] {name}" + (f"  ({detail})" if detail else ""))
+    if not cond:
+        fails.append(name)
+
+
+def add_track(tid, name, artist):
+    db.upsert_track_cache([{"track_id": tid, "name": name, "artist_ids": [artist],
+                            "duration_ms": 180000, "album_name": "Album"}])
+
+
+def play(tid, when, frac=1.0):
+    db.upsert_play_events([{"track_id": tid, "played_at": when, "duration_ms": 180000,
+                            "ms_played": int(180000 * frac)}])
+
+
+SIGNALS: list[dict] = []
+
+
+def signal(tid, when, kind, played_at=None, version_id=None, position=None, context=None, alt=None,
+           score=None):
+    SIGNALS.append({"track_id": tid, "at_ms": when, "kind": kind, "source": "sampler",
+                    "duration_ms": 180000,
+                    "score_ms": score if score is not None else (180000 if kind == "completed" else 20000),
+                    "played_at": played_at, "version_id": version_id, "position": position,
+                    "context_uri": context, "alt_track_id": alt})
+    db.replace_skip_signals(SIGNALS)
+
+
+def version(tracks, sources, applied):
+    return db.save_playlist_version([(t, s, None, None) for t, s in zip(tracks, sources)], applied_at=applied)
+
+
+def tid_(prefix, i):
+    return f"{prefix}{i:03d}".ljust(22, "0")
+
+
+# ── 1. library ───────────────────────────────────────────────────────────────
+print("1. loved-songs library")
+one_day, two_days, claimed, sampler_only = tid_("oneday", 0), tid_("twodays", 0), tid_("claimed", 0), tid_("sonly", 0)
+for t in (one_day, two_days, claimed, sampler_only):
+    add_track(t, t[:8], "artLib" + t[:3])
+play(one_day, at(30)); play(one_day, at(30) + 3600_000)            # twice, same listening day
+play(two_days, at(30)); play(two_days, at(29))
+play(claimed, at(20)); play(claimed, at(19))                        # recorded as full …
+signal(claimed, at(19), "skip", played_at=at(19))                   # … but the sampler saw a skip
+signal(sampler_only, at(10), "completed"); signal(sampler_only, at(9), "completed")   # never recorded
+lib = rotation.library(now)
+loved = rotation.loved_ids(lib)
+check("two full plays on one day is not loved", one_day not in loved, len(lib[one_day]["full_days"]))
+check("full plays on two days is loved", two_days in loved)
+check("a recorded play the sampler judged a skip is not a full listen", claimed not in loved,
+      len(lib[claimed]["full_days"]))
+check("sampler-only completions count", sampler_only in loved)
+lost = tid_("lost", 0)
+add_track(lost, "Lost Ending", "artLost")
+play(lost, at(25)); play(lost, at(24))
+signal(lost, at(25), "neutral", played_at=at(25)); signal(lost, at(24), "stopped", played_at=at(24))
+check("a sampler row with no verdict keeps the recorded full play", lost in rotation.loved_ids(rotation.library(now)))
+relA, relB = tid_("relA", 0), tid_("relB", 0)
+add_track(relA, "Relinked", "artRel"); add_track(relB, "Relinked", "artRel")
+for d in (50, 49):
+    play(relB, at(d)); signal(relA, at(d), "completed", played_at=at(d), alt=relB)
+lib = rotation.library(now)
+check("a relinked full play counts for both IDs", relA in rotation.loved_ids(lib) and relB in rotation.loved_ids(lib))
+rotation.library(now); n_saved = rotation.persist_verdicts()
+saved = list(SIGNALS)
+db.replace_skip_signals([])                              # the signals roll off after 90 days
+lib_off = rotation.library(now)
+check("persisted verdicts keep sampler-only and vetoed plays stable", n_saved > 0 and sampler_only in
+      rotation.loved_ids(lib_off) and claimed not in rotation.loved_ids(lib_off))
+db.replace_skip_signals(saved)
+
+# ── 2. throwback order ───────────────────────────────────────────────────────
+print("2. throwback order")
+idle_long, idle_short, rested, rested_old = (tid_("idleL", 0), tid_("idleS", 0), tid_("rested", 0), tid_("restold", 0))
+revive_due, revive_early, hot = tid_("revive", 0), tid_("reviveE", 0), tid_("hot", 0)
+for t in (idle_long, idle_short, rested, rested_old, revive_due, revive_early, hot):
+    add_track(t, t[:8], "art" + t[:6])
+    for d in (90, 88, 86, 84):
+        play(t, at(d))
+play(idle_long, at(60)); play(idle_short, at(15))
+version([rested], ["throwback"], at(5)); play(rested, at(5) + 3600_000, 0.3)   # heard, not finished → rests
+unreached_tb = tid_("unreach", 0)
+add_track(unreached_tb, "Unreached TB", "artUnreachTB")
+for d in (90, 88):
+    play(unreached_tb, at(d))
+version([unreached_tb], ["throwback"], at(1))           # served yesterday, never reached → no rest
+version([rested_old], ["throwback"], at(20))            # served 20 days ago → due again
+version([revive_due], ["throwback"], at(3)); play(revive_due, at(3) + 3600_000)     # finished → revival
+version([revive_early], ["throwback"], now - DAY); play(revive_early, now - DAY + 3600_000)  # finished, too soon
+lib = rotation.library(now)
+order = rotation.throwback_order(lib, {hot}, now, rng=random.Random(1))
+check("revival comes first", order and order[0] == revive_due, order[:2])
+check("a revival needs revival_after_days", revive_early not in order)
+check("served and unfinished within rest_days is rested", rested not in order)
+check("served 20 days ago is due again", rested_old in order)
+check("a throwback never reached does not rest", unreached_tb in order)
+check("current favourites are excluded", hot not in order)
+check("not-loved songs are excluded", one_day not in order and claimed not in order)
+rng = random.Random(7)
+first = sum(1 for _ in range(2000)
+            if [t for t in rotation.throwback_order(lib, {hot, revive_due}, now, rng=rng)
+                if t in (idle_long, idle_short)][0] == idle_long)
+check("long-idle songs are drawn first more often", first / 2000 > 0.6, f"{first / 20:.0f}% first")
+
+# ── 3. retirement ────────────────────────────────────────────────────────────
+print("3. retirement")
+ret = tid_("retire", 0)
+add_track(ret, "Retire Me", "artRetire")
+play(ret, at(40)); play(ret, at(39))
+signal(ret, at(10), "skip"); signal(ret, at(10) + 600_000, "skim")    # one listening day
+signal(ret, at(8), "skip")
+r = rotation.update_retirements(rotation.library(now), now)
+check("2 skip days do not retire", ret not in r["retired"] and ret not in rotation.retired_ids())
+signal(ret, at(6), "skip")
+r = rotation.update_retirements(rotation.library(now), now)
+check("3 skip days since the last full play retire", ret in r["retired"] and ret in rotation.retired_ids())
+r = rotation.update_retirements(rotation.library(now), now)
+check("an active retirement is not re-recorded", r["retired"] == [])
+play(ret, at(6) + 3600_000)                              # finished after the 3rd skip, recorded late
+skip_signals.enabled = lambda: False                     # clearing must not need skip signals
+r = rotation.update_retirements(rotation.library(now), now)
+skip_signals.enabled = lambda: True
+check("a full play clears the retirement", ret in r["cleared"] and ret not in rotation.retired_ids())
+
+ret2 = tid_("retire", 1)
+add_track(ret2, "Retire Two", "artRetire2")
+play(ret2, at(40)); play(ret2, at(39))
+for d in (12, 11, 10):
+    signal(ret2, at(d), "skip")
+rotation.update_retirements(rotation.library(now), now)
+check("manual unretire by name", rotation.unretire("retire two", now) == [ret2]
+      and ret2 not in rotation.retired_ids())
+rotation.update_retirements(rotation.library(now), now)
+check("old skips don't re-retire after unretire", ret2 not in rotation.retired_ids())
+
+notloved = tid_("notloved", 0)
+add_track(notloved, "Not Loved", "artNL")
+play(notloved, at(30))
+for d in (12, 11, 10):
+    signal(notloved, at(d), "skip")
+rotation.update_retirements(rotation.library(now), now)
+check("songs never loved are not retired", notloved not in rotation.retired_ids())
+
+ret3 = tid_("retire", 2)
+add_track(ret3, "Retire Three", "artRetire3")
+play(ret3, at(40)); play(ret3, at(39))
+for d in (12, 11, 10):
+    signal(ret3, at(d), "skip")
+skip_signals.enabled = lambda: False
+r = rotation.update_retirements(rotation.library(now), now)
+check("skip signals off → no retirement", r["retired"] == [] and ret3 not in rotation.retired_ids())
+check("skip signals off → no ban exemption", rotation.ban_exempt_ids(rotation.library(now)) == set())
+skip_signals.enabled = lambda: True
+rotation.update_retirements(rotation.library(now), now)
+check("skip signals on → retired", ret3 in rotation.retired_ids())
+
+# ── 4. ban exemption ─────────────────────────────────────────────────────────
+print("4. affinity-ban exemption")
+exempt = rotation.ban_exempt_ids(rotation.library(now))
+check("exempt = loved songs", two_days in exempt and one_day not in exempt)
+newly = scorer.update_blocklist({two_days: -2.0, one_day: -2.0}, use_signals=False, exempt=exempt)
+check("a loved song is not banned", two_days not in newly and not db.is_blocked(two_days))
+check("a song never loved is still banned", one_day in newly)
+
+# ── 5. DeepSeek picks never reached ──────────────────────────────────────────
+print("5. never-reached DeepSeek picks")
+favs = [tid_("vfav", i) for i in range(5)]
+pick, heard_pick, pick2 = tid_("pick", 0), tid_("pickH", 0), tid_("pick2", 0)
+for t in favs + [pick, heard_pick, pick2]:
+    add_track(t, t[:8], "art" + t[:5])
+
+
+PL = skip_signals.PLAYLIST_URI
+
+
+def listened_version(applied, extra, srcs, reach=3, heard=(), context=PL):
+    vid = version(favs + extra, ["core"] * 5 + srcs, applied)
+    for p in range(1, reach + 1):
+        signal(favs[p - 1], applied + p * 200_000, "completed", version_id=vid, position=p, context=context)
+    for t in heard:
+        signal(t, applied + 9 * 200_000, "skip", version_id=vid, position=5 + extra.index(t) + 1, context=context)
+    return vid
+
+
+listened_version(now - 5.5 * DAY, [pick, heard_pick, pick2], ["llm"] * 3, heard=[heard_pick])
+listened_version(now - 4.5 * DAY, [pick, heard_pick, pick2], ["llm"] * 3)
+version(favs + [pick, pick2], ["core"] * 5 + ["llm"] * 2, now - 3.5 * DAY)      # a day without listening
+listened_version(now - 2.5 * DAY, [pick2], ["llm"], context="spotify:album:x")  # favourites from an album only
+listened_version(now - 1.5 * DAY, [pick, pick], ["llm", "llm"])                  # twice in one version
+listened_version(now - 0.4 * DAY, [pick2], ["llm"])                              # the live version: not judged yet
+un = rotation.unreached_pick_ids(now, days=8)
+check("3 listened days, never reached → dropped", pick in un, sorted(un))
+check("days without playing the playlist itself don't count", pick2 not in un)
+check("a reached pick is not dropped", heard_pick not in un)
+
+# ── 6. composition ───────────────────────────────────────────────────────────
+print("6. composition")
+hot_ids = [tid_("cur", i) for i in range(20)]
+old_ids = [tid_("old", i) for i in range(30)]
+for i, t in enumerate(hot_ids):
+    add_track(t, f"Current {i}", f"artCur{i}")
+    play(t, now - 2 * 3600_000); play(t, now - DAY - 2 * 3600_000)
+for i, t in enumerate(old_ids):
+    add_track(t, "LIKE THAT" if i == 0 else f"Old {i}", f"artOld{i // 2}")
+    play(t, at(62)); play(t, at(61))
+version(old_ids, ["core"] * len(old_ids), at(61))
+retired_old, rested_new = old_ids[1], old_ids[2]
+for d in (20, 19, 18):
+    signal(retired_old, at(d), "skip")
+version([rested_new], ["throwback"], at(4)); play(rested_new, at(4) + 3600_000, 0.4)
+lib = rotation.library(now)
+loved_now = rotation.loved_ids(lib)
+rotation.update_retirements(lib, now)
+scores, _ = scorer.compute_affinity(now_ms=now, use_signals=False)
+pl = composer.compose_playlist(scores, dry_run=True, library=lib)
+src = [t["source"] for t in pl]
+tb = [t for t in pl if t["source"] == "throwback"]
+check("40 tracks", len(pl) == 40, len(pl))
+check("no duplicates", len({t["track_id"] for t in pl}) == len(pl))
+check("14 current favourites", src.count("core") == composer.CORE_COUNT, src.count("core"))
+check("10 throwbacks (+ top-up when new music is short)", len(tb) >= 10, len(tb))
+check("throwbacks are loved, not current", all(t["track_id"] in loved_now and t["track_id"] not in hot_ids
+                                               for t in tb))
+check("retired songs never appear", retired_old not in {t["track_id"] for t in pl})
+check("rested songs never appear", rested_new not in {t["track_id"] for t in pl})
+check("≤ 2 throwbacks per artist in the section", max(
+    sum(1 for t in tb[:10] if t["artist_ids"] == x["artist_ids"]) for x in tb[:10]) <= 2)
+check("LAST_INFO reports the rotation", composer.LAST_INFO.get("throwback", 0) >= 10
+      and composer.LAST_INFO.get("retired") >= 1, {k: composer.LAST_INFO.get(k) for k in
+                                                   ("core", "throwback", "throwback_pool", "loved", "retired")})
+
+pool = ([{"track_id": f"c{i}", "source": "core"} for i in range(14)]
+        + [{"track_id": f"t{i}", "source": "throwback"} for i in range(10)]
+        + [{"track_id": f"l{i}", "source": "llm"} for i in range(12)]
+        + [{"track_id": f"w{i}", "source": "wildcard"} for i in range(4)])
+out = composer._apply_layout(pool, use_llm=True)
+tpos = [i + 1 for i, t in enumerate(out) if t["source"] == "throwback"]
+check("layout keeps every track", sorted(t["track_id"] for t in out) == sorted(t["track_id"] for t in pool))
+check("throwbacks are interleaved, not at the end", tpos[0] <= 6 and tpos[4] <= 22, tpos)
+check("first 3 positions are favourites", all(t["source"] in ("core", "throwback") for t in out[:3]))
+
+_tb = composer.THROWBACK_COUNT
+composer.THROWBACK_COUNT = 0
+pl0 = composer.compose_playlist(scores, dry_run=True, library=lib)
+check("throwback: 0 still hides retired songs", retired_old not in {t["track_id"] for t in pl0})
+composer.THROWBACK_COUNT = _tb
+
+out2 = composer._apply_layout(pool, use_llm=False)
+tpos2 = [i + 1 for i, t in enumerate(out2) if t["source"] == "throwback"]
+check("DeepSeek off: throwbacks still interleaved", sorted(t["track_id"] for t in out2)
+      == sorted(t["track_id"] for t in pool) and tpos2[0] <= 3 and tpos2[-1] <= 25, tpos2)
+
+bad = os.path.join(tmpdir, "bad.yaml")
+with open(bad, "w") as f:
+    f.write("rotation:\n  per_artist: 2x\n  idle_unit_days: 0\n  rest_days: -3\n")
+_cfgp, rotation._CFG_PATH = rotation._CFG_PATH, bad
+c = rotation.load_config()
+check("bad rotation values fall back to defaults", c["per_artist"] == 2 and c["idle_unit_days"] == 14
+      and c["rest_days"] == 14, {k: c[k] for k in ("per_artist", "idle_unit_days", "rest_days")})
+pl_bad = composer.compose_playlist(scores, dry_run=True, library=lib)
+check("a bad config never costs the refresh", len(pl_bad) == 40)
+rotation._CFG_PATH = _cfgp
+
+_real_load = rotation.load_config
+rotation.load_config = lambda: dict(_real_load(), enabled=False)
+pl = composer.compose_playlist(scores, dry_run=True, library=lib)
+src = [t["source"] for t in pl]
+check("rollback: no throwbacks", "throwback" not in src, sorted(set(src)))
+check("rollback: core takes the throwback slots", src.count("core") == min(len(scorer.get_liked_tracks(scores)),
+      composer.CORE_COUNT + composer.THROWBACK_COUNT), src.count("core"))
+check("rollback: no retirement / exemption", rotation.retired_ids() == set()
+      and rotation.ban_exempt_ids(lib) == set())
+rotation.load_config = _real_load
+
+skip_signals.enabled = _real_signals_enabled
+shutil.rmtree(tmpdir, ignore_errors=True)
+print(f"\n{'✓ PASS' if not fails else '✗ FAIL'}: {checks - len(fails)}/{checks} checks")
+if fails:
+    print("failed:", ", ".join(fails))
+sys.exit(1 if fails else 0)

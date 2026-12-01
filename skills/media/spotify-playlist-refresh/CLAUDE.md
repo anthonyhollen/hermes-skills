@@ -37,6 +37,9 @@ first for the summary, cron jobs and operations; the detail is in `references/`
   - Taste rules: upbeat (`min_bpm`) and female-led (`vocal_filter`) only —
     the user drives while listening.
   - `llm_discovery.enabled: false` rolls back to the v2.18 artist graph.
+- **Rotation (v2.26, `rotation.py`, `references/rotation.md`):** liked songs
+  are hidden only by skips (3 skip days → retired until a full play); loved
+  songs are exempt from the affinity ban. Rollback `rotation.enabled: false`.
 - **Skip signals** live only in derived tables (`skip_signal` is rebuilt).
   - Never write synthetic `play_events`.
   - Only the user flips `skip_signals.enabled`.
@@ -47,8 +50,8 @@ first for the summary, cron jobs and operations; the detail is in `references/`
 - Test posts go to the Discord playground `1501742338639401071` only.
 
 ## Before deploying
-- Run `scripts/test_llm_discovery.py`, `scripts/test_skip_signals.py` and
-  `scripts/test_track_name_filters.py` with the venv python.
+- Run every `scripts/test_*.py` (llm_discovery, skip_signals, rotation,
+  track_name_filters, taste_anchor, new_music_layout) with the venv python.
 - Drift-guard the live files (sha256) first: other sessions and the
   post-session curator edit skill files.
 - Bump the `version` in `SKILL.md` and add a `CHANGELOG.md` entry.

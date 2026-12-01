@@ -2103,7 +2103,7 @@ def stats(days: int = 7, now_ms: int | None = None) -> str:
             elif section in ("skip", "skim"):
                 a["skip"] += 1
     lines = [f"Last {days} days, by playlist source (finished = share of judged songs played past 90%):"]
-    for src in ("core", "llm", "encore", "wildcard", "discovery", "fallback"):
+    for src in ("core", "throwback", "llm", "encore", "wildcard", "discovery", "fallback"):
         a = agg.get(src)
         if not a:
             continue

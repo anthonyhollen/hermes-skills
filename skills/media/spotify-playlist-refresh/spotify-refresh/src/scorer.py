@@ -152,7 +152,8 @@ def taste_anchor(now_ms: int | None = None, window_days: int | None = None) -> t
     return last, True
 
 
-def update_blocklist(affinity_scores: dict[str, float], use_signals: bool | None = None):
+def update_blocklist(affinity_scores: dict[str, float], use_signals: bool | None = None,
+                     exempt: set[str] | None = None):
     """
     Apply blocklist rules: tracks with affinity ≤ DISLIKE_THRESHOLD are permanently banned.
     Once in blocklist, never removed (spec §5.5).
@@ -162,6 +163,9 @@ def update_blocklist(affinity_scores: dict[str, float], use_signals: bool | None
     (i.e. one driven by sampler-observed skips) additionally needs negative
     evidence on skip_signals.ban.min_negative_days separate days — one
     mis-detected skip must never become permanent.
+
+    exempt (v2.26, rotation.ban_exempt_ids): loved songs are never banned here —
+    rotation retires them after repeated skips instead (reversible by a full play).
     """
     newly_blocked = []
     existing_blocked = set(db.get_blocklist())
@@ -170,7 +174,7 @@ def update_blocklist(affinity_scores: dict[str, float], use_signals: bool | None
     baseline = None
 
     for tid, score in affinity_scores.items():
-        if score <= DISLIKE_THRESHOLD and tid not in existing_blocked:
+        if score <= DISLIKE_THRESHOLD and tid not in existing_blocked and not (exempt and tid in exempt):
             reason = f"affinity={score:.3f} <= {DISLIKE_THRESHOLD}"
             if use_signals:
                 if baseline is None:

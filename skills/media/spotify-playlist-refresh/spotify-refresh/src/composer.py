@@ -9,7 +9,7 @@ while picking (see _Picker), then a fallback fill tops the playlist up to size.
 
 import math, random, re, os, sys
 from datetime import datetime, timezone
-import db, client, scorer, exclusions, skip_signals
+import db, client, scorer, exclusions, skip_signals, rotation
 
 # ── composition params — read live from config.yaml (playlist block) ───────────
 # (defaults below are the current production values; edit config.yaml to tune)
@@ -35,7 +35,8 @@ CORE_COUNT      = _comp.get("core", 12)
 DISCOVERY_COUNT = _comp.get("discovery", 6)
 WILDCARD_COUNT  = _comp.get("wildcard", 2)
 LLM_COUNT       = _comp.get("llm", 0)           # v2.19 DeepSeek picks (llm_discovery.py)
-TARGET_SIZE     = _cfg.get("target_size", CORE_COUNT + DISCOVERY_COUNT + WILDCARD_COUNT + LLM_COUNT)
+THROWBACK_COUNT = _comp.get("throwback", 0)     # v2.26 loved songs not played lately (rotation.py)
+TARGET_SIZE     = _cfg.get("target_size", CORE_COUNT + THROWBACK_COUNT + DISCOVERY_COUNT + WILDCARD_COUNT + LLM_COUNT)
 MAX_PER_ARTIST          = _cons.get("max_tracks_per_artist", 3)            # per-section cap (core / discovery / wildcard independently)
 MAX_PER_ARTIST_COMBINED = _cons.get("max_tracks_per_artist_combined", 4)   # combined-pool cap applied after sections are merged
 WILDCARD_WINDOW_DAYS    = _cons.get("wildcard_release_window_days", 30)     # "new release" window for wildcards
@@ -352,7 +353,7 @@ def _round_robin(items: list[dict], key) -> list[dict]:
 
 
 def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | None,
-                    liked_ids: set[str] | None = None) -> dict:
+                    liked_ids: set[str] | None = None, unreached: set[str] | None = None) -> dict:
     """{picks, releases, encores, encore_slots, status} from the stored
     llm_discovery batches — DB only, no API calls. Re-checks what may have changed
     since the job ran: heard (ID + same-song signature), sampler-skipped, artists
@@ -386,7 +387,10 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
                                           c.get("album_name", ""), blocked_names)
                         or ld.bad_version(c.get("name", ""), c.get("duration_ms"), cfg["min_duration_s"]))
 
-        picks = _dedupe_tracks([c for c in ld.load_candidates("pick", cfg["max_pick_age_days"]) if usable(c)])
+        # v2.26: a pick placed on rotation.unreached_max listened playlists without
+        # ever being reached leaves the pool (it would hold a slot for a week).
+        picks = _dedupe_tracks([c for c in ld.load_candidates("pick", cfg["max_pick_age_days"])
+                                if usable(c) and not (unreached and c["track_id"] in unreached)])
         # Newest batch first; within a batch "close" and "adjacent" picks are
         # interleaved and "major"-tier picks go last.
         by_batch: dict[int, list[dict]] = {}
@@ -440,7 +444,7 @@ def _llm_note(n_llm: int, n_wild: int, status: dict) -> str | None:
 
 
 def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
-                     inactive: bool = False) -> list[dict]:
+                     inactive: bool = False, library: dict | None = None) -> list[dict]:
     """
     Main entry point. Takes affinity scores dict {track_id: score}, returns up to
     TARGET_SIZE track dicts (track_id, name, artist_ids, uri, source, ...).
@@ -448,6 +452,10 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     (no artist_cache upserts); the playlist is never touched here either way.
     inactive=True (no play in the scoring window — the listener is away) fills
     every slot from the last known favourites: no discovery, no new music.
+    v2.26 (rotation.py, config rotation.enabled): `throwback` slots come from the
+    loved-songs library (`library` = rotation.library(), computed here when None);
+    retired songs are hidden like the blocklist; never-reached DeepSeek picks are
+    dropped; the fallback tops up from the library before the 90-day snapshot.
     """
     liked    = scorer.get_liked_tracks(affinity_scores)
     neutral  = scorer.get_neutral_tracks(affinity_scores)
@@ -460,6 +468,23 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     cool = skip_signals.cooldown_state() if use_signals else None
     cooldown = _cooldown_sets(set(cool["cooldown"]) | set(cool["demoted"])) if cool else None
     skipped = skip_signals.skipped_ids() if use_signals else None
+
+    # v2.26 rotation: off = the throwback slots go back to core (exact v2.25.1).
+    # Retirement / unreached apply whenever rotation is on (even with throwback: 0,
+    # matching the refresher's ban exemption); the throwback section needs slots.
+    rot_cfg = rotation.load_config()
+    rot_on = rotation.enabled(rot_cfg)
+    lib, retired, tb_order = {}, set(), []
+    if rot_on:
+        try:
+            lib = library if library is not None else rotation.library()
+            retired = rotation.retired_ids()
+        except Exception as e:      # the rotation is a bonus — never cost the refresh
+            print(f"⚠️  rotation unavailable ({type(e).__name__}: {e}); favourites only", file=sys.stderr)
+            rot_on, lib, retired = False, {}, set()
+    tb_on = rot_on and THROWBACK_COUNT > 0
+    core_n = CORE_COUNT + (0 if rot_on else THROWBACK_COUNT)
+    blocked |= retired              # retired = hidden everywhere until a full play
     picker   = _Picker(blocked, cooldown)
 
     # v2.19: DeepSeek picks + similar artists' new releases replace the artist
@@ -479,8 +504,9 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         # neutral tracks top up when the last active window is thin.
         core = picker.fill(_pick_core_favorites(liked), TARGET_SIZE, source="core")
         disc_cands, wild_cands, llm_cands, enc_cands = [], [], [], []
-        wildcard, encore, llm = [], [], []
-        pool = core
+        wildcard, encore, llm, throwback = [], [], [], []
+        unreached: set[str] = set()
+        pool = list(core)           # a copy: the fallback fill must not grow `core`
     else:
         token = client.get_token()
         heard_ids = _get_heard_track_ids()
@@ -494,14 +520,31 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         disc_n = DISCOVERY_COUNT + (0 if use_llm else LLM_COUNT)
 
         # ── 1. Core favorites (CORE_COUNT) — weighted by affinity ───────────
-        core = picker.fill(_pick_core_favorites(liked), CORE_COUNT, source="core")
+        core_order, core_counts = _pick_core_favorites(liked), {}
+        core = picker.fill(core_order, core_n, source="core", counts=core_counts)
+
+        # ── 1b. Throwbacks (v2.26): loved songs that are not current favourites,
+        #        rotated through the library (rotation.throwback_order). Either
+        #        section short → the other takes its slots ──────────────────────
+        throwback = []
+        if tb_on:
+            try:
+                tb_order = rotation.throwback_order(lib, {tid for tid, _ in liked} | picker.ids, cfg=rot_cfg)
+                throwback = picker.fill(_fetch_track_metadata(tb_order), THROWBACK_COUNT + max(0, core_n - len(core)),
+                                        section_cap=int(rot_cfg["per_artist"]), source="throwback")
+            except Exception as e:  # never cost the refresh: current favourites take the slots
+                print(f"⚠️  throwbacks unavailable ({type(e).__name__}: {e})", file=sys.stderr)
+                tb_order, throwback = [], []
+            if len(throwback) < THROWBACK_COUNT:
+                core += picker.fill(core_order, THROWBACK_COUNT - len(throwback), source="core", counts=core_counts)
+        unreached = rotation.unreached_pick_ids(cfg=rot_cfg) if rot_on and use_llm and use_signals else set()
 
         # ── 2. Candidate pools (filtered at ingestion) ──────────────────────
         disc_cands = _pick_discoveries(top_artists, disc_n, blocked, token,
                                        heard_ids, heard_sigs, artist_data, dry_run) if liked and disc_n > 0 else []
         llm_cands, enc_cands, enc_slots, mf_slots, llm_status = [], [], 0, 0, {}
         if use_llm:
-            sup = _llm_candidates(heard_ids, heard_sigs, skipped, {tid for tid, _ in liked})
+            sup = _llm_candidates(heard_ids, heard_sigs, skipped, {tid for tid, _ in liked}, unreached)
             llm_cands, wild_cands, enc_cands = sup["picks"], sup["releases"], sup["encores"]
             enc_slots, mf_slots, llm_status = sup["encore_slots"], sup["more_from_slots"], sup["status"]
         else:
@@ -533,14 +576,26 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
             encore, llm = [], []
         discovery = picker.fill(disc_cands, disc_n, source="discovery")
 
-        pool = core + discovery + wildcard + encore + llm
+        pool = core + throwback + discovery + wildcard + encore + llm
 
-    # ── 4. Fallback fill: liked → last known liked (90 d) → neutral →
-    #       leftover discovery/wildcard ─────────────────────────────────────
+    # ── 4. Fallback fill: liked → loved library (v2.26 rotation order) →
+    #       last known liked (90 d) → neutral → leftover discovery/wildcard ──
     if len(pool) < TARGET_SIZE:
         need = TARGET_SIZE - len(pool)
         liked_meta = _fetch_track_metadata([tid for tid, _ in liked if tid not in picker.ids])
         pool += picker.fill(liked_meta, need, section_cap=None, source="fallback")
+    if len(pool) < TARGET_SIZE and rot_on and lib:
+        if inactive:                # away mode: the rotation tops up the last known favourites
+            try:
+                tb_order = rotation.throwback_order(lib, {tid for tid, _ in liked} | picker.ids, cfg=rot_cfg)
+            except Exception as e:
+                print(f"⚠️  throwbacks unavailable ({type(e).__name__}: {e})", file=sys.stderr)
+                tb_order = []
+        need = TARGET_SIZE - len(pool)
+        added = picker.fill(_fetch_track_metadata([t for t in tb_order if t not in picker.ids]), need,
+                            section_cap=None, source="throwback")
+        pool += added
+        history_filled += len(added)
     if len(pool) < TARGET_SIZE:
         need = TARGET_SIZE - len(pool)
         hist = db.get_historical_likes(
@@ -549,7 +604,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         hist_ids = [h["track_id"] for h in hist if h["track_id"] not in picker.ids]
         added = picker.fill(_fetch_track_metadata(hist_ids), need, section_cap=None, source="fallback")
         pool += added
-        history_filled = len(added)
+        history_filled += len(added)
     if len(pool) < TARGET_SIZE:
         need = TARGET_SIZE - len(pool)
         neutral_meta = _fetch_track_metadata([tid for tid, _ in neutral if tid not in picker.ids])
@@ -573,6 +628,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
             blocked_ids.discard(tid)
             picker.cooldown = _cooldown_sets(blocked_ids)
             for cands in (_fetch_track_metadata([t for t, _ in liked if t not in picker.ids]),
+                          _fetch_track_metadata([t for t in tb_order if t not in picker.ids]),
                           _fetch_track_metadata([t for t in hist_ids if t not in picker.ids]),
                           _fetch_track_metadata([t for t, _ in neutral if t not in picker.ids]),
                           disc_cands + wild_cands + llm_cands):
@@ -585,6 +641,10 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         print(f"⚠️  Only {len(pool)} tracks composed (target: {TARGET_SIZE})", file=sys.stderr)
 
     pool = pool[:TARGET_SIZE]
+    rot_info = {"rotation": rot_on, "core": sum(1 for t in pool if t.get("source") == "core"),
+                "throwback": sum(1 for t in pool if t.get("source") == "throwback"),
+                "throwback_pool": len(tb_order), "loved": len(rotation.loved_ids(lib, rot_cfg)) if rot_on else 0,
+                "retired": len(retired), "unreached_dropped": len(unreached) if not inactive else 0}
     if inactive:
         LAST_INFO = {"inactive": True, "favourites": len(core), "fav_pool": len(liked),
                      "history_fill": history_filled, "layout": NEW_MUSIC_LAYOUT, "note": None}
@@ -595,14 +655,17 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
                      "release_pool": len(wild_cands), "batch_status": llm_status.get("status"),
                      "batch_age_h": llm_status.get("age_h"), "layout": NEW_MUSIC_LAYOUT,
                      "note": _llm_note(len(llm) + len(encore), len(wildcard), llm_status)}
+    LAST_INFO.update(rot_info)
     return _apply_layout(pool, inactive=inactive, use_llm=use_llm)
 
 
 def _apply_layout(pool: list[dict], inactive: bool = False, use_llm: bool = False) -> list[dict]:
     """Order the final pool: favourites and new songs, mix or block layout.
 
-    Favourites are ``core`` tracks **and** anything the fallback fill supplied
-    (``fallback``). Right after a listening break the scoring window is thin, so
+    Favourites are ``core`` tracks, anything the fallback fill supplied
+    (``fallback``) **and** v2.26 ``throwback`` songs, which are interleaved with
+    the others (appended, they would sit at the end, which an in-order listener
+    rarely reaches). Right after a listening break the scoring window is thin, so
     the core section can be empty and every favourite arrives as ``fallback``;
     counting only ``core`` as a favourite collapsed the mix layout into a block
     of new songs at the top, which a listener resuming mid-playlist never
@@ -616,9 +679,15 @@ def _apply_layout(pool: list[dict], inactive: bool = False, use_llm: bool = Fals
             return favs[:MIX_LEAD_CORE] + _spread(favs[MIX_LEAD_CORE:], rest, lead_extra=True)
         return favs + rest
     if not use_llm:
-        return pool
-    favs = [t for t in pool if t.get("source") in ("core", "fallback")]
-    rest = [t for t in pool if t.get("source") not in ("core", "fallback") + new_src]
+        tb = [t for t in pool if t.get("source") == "throwback"]
+        if not tb:
+            return pool             # exact v2.25.1 order
+        return (_spread([t for t in pool if t.get("source") == "core"], tb)
+                + [t for t in pool if t.get("source") not in ("core", "throwback")])
+    fav_src = ("core", "fallback", "throwback")
+    favs = _spread([t for t in pool if t.get("source") in ("core", "fallback")],
+                   [t for t in pool if t.get("source") == "throwback"])
+    rest = [t for t in pool if t.get("source") not in fav_src + new_src]
     if NEW_MUSIC_LAYOUT != "mix":
         return (favs + [t for t in pool if t.get("source") in ("encore", "llm")]
                 + [t for t in pool if t.get("source") == "wildcard"] + rest)

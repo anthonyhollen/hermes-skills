@@ -87,10 +87,26 @@ def _refresh_playlist():
         # scored instead of an empty window. Active listeners are unchanged.
         anchor_ms, inactive = scorer.taste_anchor()
         scores, computed_at_ms = scorer.compute_affinity(now_ms=anchor_ms)
-        newly_blocked = scorer.update_blocklist(scores)
+        # v2.26 rotation: loved songs are retired after repeated skips instead of
+        # being banned by affinity; best-effort (a failure = v2.25.1 behaviour).
+        lib, exempt, rot_changes = None, set(), {}
+        try:
+            import rotation
+            if rotation.enabled():
+                lib = rotation.library()
+                exempt = rotation.ban_exempt_ids(lib)
+        except Exception as e:
+            print(f"⚠️  rotation library failed: {type(e).__name__}: {e}", file=sys.stderr)
+        newly_blocked = scorer.update_blocklist(scores, exempt=exempt)
+        if lib is not None:
+            try:
+                rotation.persist_verdicts()     # sampler verdicts outlive the 90-day signal rebuild
+                rot_changes = rotation.update_retirements(lib)
+            except Exception as e:
+                print(f"⚠️  retirement update failed: {type(e).__name__}: {e}", file=sys.stderr)
 
         # ── 3. Compose ───────────────────────────────────────────────────────
-        tracks = composer.compose_playlist(scores, dry_run=False, inactive=inactive)
+        tracks = composer.compose_playlist(scores, dry_run=False, inactive=inactive, library=lib)
         llm_info = dict(getattr(composer, "LAST_INFO", None) or {})   # v2.19 DeepSeek slots (empty when off)
     except Exception as e:
         _log_error("refresh", started_at, f"failed before playlist write: {type(e).__name__}: {e}")
@@ -119,6 +135,21 @@ def _refresh_playlist():
 
     # The playlist IS updated from here on — nothing below may report failure.
     finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
+    changed = None                  # v2.26: tracks not on the previous playlist
+    try:
+        import rotation
+        prev = rotation.latest_version_tracks()
+        if prev:
+            changed = sum(1 for u in uris if u.split(":")[-1] not in prev)
+    except Exception as e:
+        print(f"⚠️  change count failed: {e}", file=sys.stderr)
+    retired_names = []
+    if rot_changes.get("retired"):
+        try:
+            cached = db.get_cached_tracks(rot_changes["retired"])
+            retired_names = [cached.get(t, {}).get("name") or t for t in rot_changes["retired"]]
+        except Exception:
+            retired_names = list(rot_changes["retired"])
     detail = {
         "snapshot_id_before": snapshot_id,
         "snapshot_id_after": snapshot_after,
@@ -127,6 +158,10 @@ def _refresh_playlist():
         "newly_blocked": newly_blocked,
         "inactive": inactive,
         "taste_anchor_ms": anchor_ms if inactive else None,
+        "changed": changed,
+        "ban_exempt_loved": len(exempt),
+        "retired_new": rot_changes.get("retired", []),
+        "retired_cleared": rot_changes.get("cleared", []),
     }
     if llm_info:
         detail["llm"] = llm_info
@@ -168,10 +203,22 @@ def _refresh_playlist():
     return {"status": "ok", "tracks": len(uris), "target": composer.TARGET_SIZE,
             "scores": len(scores), "llm_note": llm_info.get("note"),
             "inactive": inactive, "taste_anchor_ms": anchor_ms if inactive else None,
-            "history_fill": llm_info.get("history_fill", 0)}
+            "history_fill": llm_info.get("history_fill", 0),
+            "throwbacks": llm_info.get("throwback", 0),
+            "throwback_names": [t.get("name") for t in tracks if t.get("source") == "throwback" and t.get("name")][:2],
+            "changed": changed, "newly_retired": retired_names,
+            "retire_skip_days": _retire_days()}
 
 
 # ── internal ─────────────────────────────────────────────────────────────────
+
+def _retire_days():
+    try:
+        import rotation
+        return rotation.load_config()["retire_skip_days"]
+    except Exception:
+        return None
+
 
 def _get_snapshot_id(token: str) -> str | None:
     resp = client.get(f"playlists/{PLAYLIST_ID}?fields=snapshot_id", token=token)

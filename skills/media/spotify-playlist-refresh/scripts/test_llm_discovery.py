@@ -542,7 +542,10 @@ L.load_candidates = orig_load
 composer.LLM_ENABLED = False
 pl = compose()
 check("disabled → graph paths called", graph_calls == ["disc", "wild"], graph_calls)
-check("disabled → no LAST_INFO", composer.LAST_INFO == {})
+# v2.26: LAST_INFO also carries the rotation counts (rotation / core / throwback …), which
+# are independent of DeepSeek — the rollback must only drop the DeepSeek keys.
+check("disabled → no DeepSeek LAST_INFO",
+      not any(k in composer.LAST_INFO for k in ("llm", "llm_target", "note", "batch_status")), composer.LAST_INFO)
 check("disabled → favourites fill (stubs return nothing)", len(pl) == 40 and pl[0]["source"] == "core")
 composer.LLM_ENABLED = True
 composer._pick_discoveries, composer._pick_wildcards = orig_disc, orig_wild

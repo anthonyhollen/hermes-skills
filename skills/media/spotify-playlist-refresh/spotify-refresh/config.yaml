@@ -15,7 +15,8 @@ playlist:
   # read live by composer.py
   target_size: 40                       # doubled 2026-07-06 (was 20); ratio preserved
   composition:
-    core: 24                            # was 12  (ratio 6:3:1 unchanged)
+    core: 14                            # v2.26: 24 → 14 current favourites (7-day window) …
+    throwback: 10                       # … + 10 throwbacks: loved songs not played lately (src/rotation.py, user 2026-12-01)
     llm: 12                             # v2.19 (2026-10-06): DeepSeek picks — artists never heard (llm_discovery.py)
     discovery: 0                        # artist-graph discovery; was 12. With llm_discovery.enabled: false
                                         # the llm slots go back to discovery (exact v2.18 behaviour).
@@ -185,6 +186,26 @@ llm_discovery:
     - "bright, high-tempo girl-group songs fans call underrated (Billlie / LIMELIGHT / HOT ISSUE lane)"   # v2.24: was K-R&B and Korean bands (1/8)
     - "girl-crush, hip-hop-leaning acts (XG / BABYMONSTER / KISS OF LIFE lane)"
     - "free choice: Korean acts casual fans don't know"
+
+rotation:
+  # v2.26 favourites rotation (src/rotation.py; read live). User 2026-12-01: "the playlist is too
+  # static, old songs I liked get buried — they should only stay hidden after I've skipped them
+  # multiple times". The 7-day scoring window forgets a song within a week of it leaving the
+  # playlist; the loved-songs library remembers everything played to the end on ≥ 2 days.
+  # enabled: false = the one-flag rollback (throwback slots go back to core = exact v2.25.1).
+  enabled: true
+  loved_min_days: 2            # full listens (≥ 90%) on this many listening days = loved (play_events, never pruned)
+  loved_cap_days: 16           # throwback weight = √min(full-listen days, cap) × idle boost
+  idle_unit_days: 14           # idle boost = days since last heard / served ÷ this …
+  idle_boost_max: 3            # … capped (a song idle 6+ weeks is 3× as likely as one idle 2 weeks)
+  rest_days: 14                # a throwback you heard but didn't finish waits this long (never reached = no rest)
+  revival_after_days: 2        # a throwback you finished comes back after this, first in line …
+  revival_window_days: 7       # … while that full play is this recent (2 full listens in a week = favourite again)
+  per_artist: 2                # throwbacks per artist (max_tracks_per_artist_combined still applies)
+  retire_skip_days: 3          # sampler skips on this many listening days since the last full play → retired
+                               # (hidden until you play it to the end yourself; `rotation.py unretire`). Loved
+                               # songs are exempt from the automatic affinity ban while this is on.
+  unreached_max: 3             # a DeepSeek pick unreached on this many days you played the playlist → leaves the pool
 
 api_guard:
   # v2.20.2 Spotify catalogue guard (client.py; read at import by every process).

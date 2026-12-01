@@ -96,6 +96,24 @@ def main():
         n, target = result.get("tracks"), result.get("target")
         if isinstance(n, int) and isinstance(target, int) and n < target:
             msg += f"\n\n⚠️ {n}/{target} tracks — not enough eligible tracks to fill the playlist"
+        # v2.26 rotation: throwbacks and how much changed since yesterday
+        tb, changed = result.get("throwbacks"), result.get("changed")
+        parts = []
+        if isinstance(tb, int) and tb > 0 and not result.get("inactive"):
+            names = [x for x in (result.get("throwback_names") or []) if x]
+            parts.append(f"{tb} throwback{'s' if tb != 1 else ''}"
+                         + (f" ({', '.join(names)}{', …' if tb > len(names) else ''})" if names else ""))
+        if isinstance(changed, int) and isinstance(n, int):
+            parts.append(f"{changed}/{n} new since yesterday")
+        if parts:
+            msg += "\n\n🔁 " + " · ".join(parts)
+        retired = [x for x in (result.get("newly_retired") or []) if x]
+        if retired:
+            k = result.get("retire_skip_days")
+            msg += (f"\n\n💤 Retired after skips on {k if isinstance(k, int) else 'several'} different days: "
+                    f"{', '.join(retired[:3])}"
+                    + (f" (+{len(retired) - 3} more)" if len(retired) > 3 else "")
+                    + " — play one to the end to bring it back.")
         if result.get("llm_note"):   # v2.19: DeepSeek supply failed / stale (never model text)
             msg += f"\n\nℹ️ {result['llm_note']}"
         if result.get("inactive"):   # v2.25: no play in the whole scoring window

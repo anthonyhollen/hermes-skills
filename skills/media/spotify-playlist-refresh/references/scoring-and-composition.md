@@ -115,6 +115,12 @@ either boundary.
 > the flag is off (then the llm slots go to discovery: exact v2.18). See
 > `references/llm-discovery.md`.
 
+> **v2.26 (2026-12-01):** live composition is 14 core + 10 `throwback` (loved
+> songs not played lately, `src/rotation.py`) + 12 llm + 4 wildcard; with
+> `rotation.enabled: false` core takes the throwback slots again. Throwbacks
+> count as favourites in `_apply_layout` and are interleaved with core /
+> fallback. See `references/rotation.md`. The table below is the v2.18 layout.
+
 40 tracks: 24 core + 12 discovery + 4 wildcard (doubled from 20 = 12+6+2 on
 2026-07-06, ratio 6:3:1; all counts, both caps and the 30-day window read live
 from `config.yaml` → `playlist`).
@@ -174,7 +180,8 @@ the snapshots. Compose then fills all `target_size` slots from those last known 
 wildcards entirely — **no new music while away**. The 90-day snapshot-likes
 fallback tops up a thin last-active week; the banner reports
 "No listening since <date>". Any play inside the window returns to the normal
-24 + 16 mix. `llm_discovery.taste_now()` applies the same anchor to the 14-day
+mix (v2.26: 14 + 10 throwbacks + 16). Since v2.26 the loved library (rotation
+order) tops up before the 90-day snapshot likes. `llm_discovery.taste_now()` applies the same anchor to the 14-day
 DeepSeek profile once the whole input window is silent.
 
 Removed in v2.17.0 (don't look for them): `_apply_section_guardrails`,

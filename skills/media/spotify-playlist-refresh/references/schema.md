@@ -119,7 +119,7 @@ spotify:                       # NOT read by code (see table)
 
 playlist:                      # read live by composer.py
   target_size: 40
-  composition: {core: 24, discovery: 12, wildcard: 4}
+  composition: {core: 14, throwback: 10, llm: 12, discovery: 0, wildcard: 4}   # v2.26; throwback → rotation.py
   constraints:
     max_tracks_per_artist: 3            # per-section cap
     max_tracks_per_artist_combined: 4   # combined-pool cap (looser than per-section)
@@ -159,3 +159,22 @@ paths:                         # NOT read
   db: "~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/spotify.db"
   logs: "~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/logs"
 ```
+
+## v2.26 `track_retired` (created by `rotation.py` on first use, not in `db.SCHEMA`)
+
+| Column | Meaning |
+|---|---|
+| `track_id` | PRIMARY KEY |
+| `retired_at` | unix ms the refresh retired it (skips on `rotation.retire_skip_days` listening days since the last full play) |
+| `skip_days` | skip days counted at retirement |
+| `last_skip_ms` | the newest skip counted — a full play after it clears the retirement |
+| `cleared_at` | NULL = still retired; else when a full play (`cleared_by='full_play'`) or `rotation.py unretire` (`'manual'`) ended it |
+| `cleared_by` | `full_play` \| `manual` |
+
+`rotation_verdict(track_id, played_at, full, recorded)` (v2.26, written by
+`rotation.persist_verdicts()` during the refresh): sampler verdicts on plays —
+`full` 1 = a full listen (`recorded` 0 = Spotify never recorded it, keyed by the
+exit time), 0 = a sampler skip that overrides the recorded length. Keeps the
+loved library stable after `skip_signal` rows roll off (90 days).
+
+Config block `rotation` (read live by `rotation.py`): see `references/rotation.md`.
