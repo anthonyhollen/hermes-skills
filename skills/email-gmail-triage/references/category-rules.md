@@ -9,6 +9,7 @@ This reference documents the rules for debugging categorization issues.
 2. **READ_LATER gate** (`READ_LATER_EMAILS` addresses + `READ_LATER_DOMAINS` domains) → ReadLater
 2b. **READ_LATER sender+subject gate** (`READ_LATER_SUBJECT_RULES`) → ReadLater
 3. **.gov.sg gate** (sender domain `gov.sg` or `*.gov.sg` — a domain test since 2026-09-28; it was a substring test, so `x@iras.gov.sg.phish.xyz` counted) → ReadLater (security/billing → Action), excluding `GOV_AD_SENDERS` which fall through
+3b. **Auto-reply gate** (2026-12-03) → Auto-filed: subject starts with a machine auto-reply marker (`AUTO_REPLY_SUBJECT_RE`); sits below VIP/READ_LATER hard gates, above the ambiguity gate
 4. **Ambiguity gate** → Unsure (two-tier; see *If unsure* below)
 4b. **Subject-level alerts** (2026-09-28) — see *Subject-level rules* below: security/billing subject → Action; renewal subject → ReadLater; OCBC transaction alert over the threshold → ReadLater
 5. Auto-filed checks (Gmail `CATEGORY_PROMOTIONS`/`CATEGORY_UPDATES`, no-reply, promo/receipt subject)
@@ -51,6 +52,16 @@ Matched on `normalize_subject()` (lowercase, punctuation → space, so `sign-in`
 - **OCBC transaction alert → ReadLater** (see Read Later above).
 
 Backtest over 1,406 real (from, subject) rows: 17 flips, all intended — 12 security alerts (Google, Yahoo, Reddit, Dropbox, Hilton, Ticketmaster) → Action, 5 renewals (GOMO "plan has renewed", Xiaomi "Token Plan Expiry") → ReadLater.
+
+## Auto-reply gate (gate 3b, 2026-12-03 — ham's decision)
+
+A machine-generated automatic reply is never actionable. When the subject starts with a marker from `AUTO_REPLY_SUBJECT_RE`, return **Auto-filed** before the ambiguity gate, so a vacation responder that quotes a receipt/action-laden email is never asked about:
+
+- `Automatic reply…`, `Auto-Reply…`, `Autoreply…`, `Automated response…` (hyphen or space, any case)
+- `Out of Office…` / `Out of the office…` — only when followed by a separator (`:` `-` `–` `—`) or nothing, so an HR-style subject like "Out of office policy update" is not caught
+- `Vacation reply/response/notice…`, `OOO…` at the subject start
+
+Subject-only (golden rule: never read the body as a signal). It sits **below** the VIP, READ_LATER and READ_LATER_SUBJECT hard gates — a VIP's auto-reply still goes to `categorize_vip()` and is never Auto-filed. It sits **above** the ambiguity gate and every Auto-filed path, so the verdict is deterministic and never Unsure. Trigger case: Fullerton Health `ehs@fullertonhealth.com`, subject "Automatic reply: [New Service Order No. SO2026120343000236SE", whose quoted body carried `order no` (receipt signal) + `please`/`asap` (action signal) → was deferred as Unsure.
 
 ## Action (Hermes/Action) — leave unread, stay in inbox
 

@@ -347,5 +347,25 @@ for subj in ["Your weekly meal plan has renewed", "Domain renewal: offered price
     c = cat("billing <no-reply@service.com>", subj, ["CATEGORY_UPDATES"])
     check(f"renewal with promo-substring words → ReadLater: {subj[:30]!r}", c == "ReadLater", f"got {c!r}")
 
+# ── gate lap 3: automatic replies (ham, 2026-12-03) ───────────────────────
+# "Automatic reply: [New Service Order No. ..." was deferred as Unsure because
+# its quoted body carried receipt + action words. Auto-replies are noise now.
+for subj in ["Automatic reply: [New Service Order No. SO2026120343000236SE",
+             "Auto-Reply: your request", "Autoreply: out of office",
+             "Automatic response: Re: Invoice 123", "Out of Office: back Monday",
+             "Out of office", "OOO: annual leave 5-9 Dec",
+             "Vacation reply: your email"]:
+    c = cat("ehs@fullertonhealth.com", subj, ["CATEGORY_UPDATES"],
+            "thank you for your email. please note your order no 123 was received; we will respond asap")
+    check(f"auto-reply subject → Auto-filed: {subj[:34]!r}", c == "Auto-filed", f"got {c!r}")
+# A human policy email without the marker must NOT be routed by this gate.
+c = cat("Jane Tan <jane.tan@acme.com>", "Out of office policy update", [], "please review the attached policy")
+check("'Out of office policy update' is not an auto-reply (human → Action)", c == "Action", f"got {c!r}")
+c = cat("David Lim <david.lim@acme.com>", "Re: Automatic reply setup on Outlook", [], "can you check this")
+check("'Re: Automatic reply setup' stays out of the auto-reply gate", c == "Action", f"got {c!r}")
+# VIP auto-replies still never Auto-filed (VIP hard gate wins).
+c = cat("Mom <henny_1961@yahoo.com>", "Automatic reply: out of office", [])
+check("VIP auto-reply still never Auto-filed", c in ("Action", "ReadLater"), f"got {c!r}")
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

@@ -1,5 +1,21 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.1.1 (2026-12-03) — automatic replies auto-file
+
+ham: "such emails should be auto filed since it's an automatic reply — which is indicated in the
+email subject." Trigger: `ehs@fullertonhealth.com`, "Automatic reply: [New Service Order No.
+SO2026120343000236SE" was deferred as Unsure — the subject carried `order no` (a RECEIPT_KEYWORD →
+strong Auto-filed signal) while the quoted original body carried `please`/`asap` (ACTION_PHRASES),
+and the sender scored as human.
+
+- New `AUTO_REPLY_SUBJECT_RE` gate (3b) → **Auto-filed**, subject-only, anchored at the subject
+  start: `Automatic reply` / `Auto-Reply` / `Autoreply` / `Automated response`, `Out of Office:`
+  (separator or end required, so "Out of office policy update" is untouched), `Vacation reply`, `OOO`.
+- Placed **above the ambiguity gate** and every Auto-filed path, but **below** VIP / READ_LATER /
+  READ_LATER_SUBJECT — a VIP's auto-reply is still never Auto-filed.
+- Tests: 8 auto-reply positive cases + 2 human-subject negatives + VIP negative added to
+  `test_gates.py`; all 4 suites green.
+
 ## Version 2.1.0 (2026-09-28) — hermes-skill-tuneup pass (bug hunt + perf + delivery)
 
 Method: Phase-0 baseline (4 suites green, 150/150 archived digests delivered, 0 failed runs in the

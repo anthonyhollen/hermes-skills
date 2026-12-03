@@ -177,6 +177,18 @@ RENEWAL_SUBJECT_RE = re.compile(r"\b(?:auto )?renew(?:al|als|ed|ing|s)?\b"
 # One-time/verification codes are intentionally NOT listed — they stay Auto-filed.
 SECURITY_SUBJECT_EXTRA = ["new sign in", "password has been updated", "password is updated",
                           "password was changed", "password has been changed", "password changed"]
+# Automatic replies (vacation responders, ticketing-system acknowledgements) are
+# machine noise — Auto-filed even from a human-looking sender. Matched on the
+# normalized SUBJECT, anchored at the start, and placed above the ambiguity gate
+# and every Auto-filed path (ham, 2026-12-03: Fullerton Health "Automatic reply:
+# [New Service Order ..." was deferred as Unsure because its quoted body carried
+# both receipt words and action phrases).
+AUTO_REPLY_SUBJECT_RE = re.compile(
+    r"^(?:automatic|auto|automated)[ -]?(?:reply|response|answer)\b"
+    r"|^out of (?:the )?office(?=\s*[:–—-]|\s*$)"
+    r"|^vacation (?:reply|response|notice)\b"
+    r"|^ooo\b"
+)
 # Personal-action language (someone asking you to do something)
 ACTION_PHRASES = ["please", "could you", "would you", "kindly", "help me", "need your",
                   "requested", "asap", "urgent", "important", "appreciate"]
@@ -502,6 +514,17 @@ def categorize(msg, body: str) -> str:
         if any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
             return "Action"
         return "ReadLater"
+    # ════════════════════════════════════════════════════════════════════════
+
+    # ══ AUTO-REPLY GATE — machine-generated acknowledgement (2026-12-03) ═════
+    # A vacation responder / auto-acknowledgement is never something ham must
+    # act on, and its quoted original email often carries receipt words and
+    # action phrases that would otherwise trip the ambiguity gate into Unsure.
+    # Subject-only signal (golden rule), anchored at the subject start; sits
+    # below the VIP / READ_LATER hard gates but above the ambiguity gate and
+    # every Auto-filed path, so the verdict is deterministic Auto-filed.
+    if AUTO_REPLY_SUBJECT_RE.search(subject):
+        return "Auto-filed"
     # ════════════════════════════════════════════════════════════════════════
 
     # ══ AMBIGUITY GATE — "if unsure, ask ham; don't guess" (golden rule) ════

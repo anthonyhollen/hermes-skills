@@ -1,7 +1,7 @@
 ---
 name: email-gmail-triage
 description: Gmail triage system for ham — categorizes unread inbox emails into Action/ReadLater/VIP/Auto-filed buckets, applies Hermes/ labels, archives Auto-filed, and posts digests to Discord at 7:10 AM/1:10 PM/7:10 PM SGT.
-version: 2.1.0
+version: 2.1.1
 category: email
 ---
 
@@ -34,12 +34,11 @@ Monitors ham's Gmail inbox hourly (every hour, 24/7), categorizes emails into fo
 
 **Sender+subject Read Later** (`READ_LATER_SUBJECT_RULES`): `documents@ocbc.com` when the subject is about a **credit card e-Statement** → always ReadLater, never Auto-filed. Concept match (a card token AND a statement token in the normalized subject), not the exact sentence — OCBC rewords it. Other mail from that address still triages normally (2026-09-05).
 
+**Auto-reply subjects → Auto-filed** (2026-12-03, ham's call): a subject anchored at `Automatic reply` / `Auto-Reply` / `Autoreply` / `Automated response` / `Out of Office:` / `Vacation reply` / `OOO` is machine noise — **Auto-filed before the ambiguity gate**, even from a human-looking sender. Sits below the VIP/READ_LATER hard gates (a VIP auto-reply is still never Auto-filed). Details: `references/category-rules.md`.
+
 **Subject-level rules above every Auto-filed path** (2026-09-28, ham's choices): security/billing alert subjects (security alert, password reset/changed, sign-in attempt, new sign in, payment failed…) → **Action** even from no-reply senders (one-time/verification codes stay Auto-filed); service-renewal subjects (`renew*`, plan/contract/subscription expiry; not promo-worded, not `GOV_AD_SENDERS`) → **ReadLater**; OCBC **transaction** alerts whose charged (first) amount is non-SGD or > SGD 100 → **ReadLater**. None of these override `CATEGORY_PROMOTIONS` (a promo with security words → Unsure). Details: `references/category-rules.md`.
 
-**Recovery for incorrectly Auto-filed emails** — all 3 steps required:
-1. `gmail modify <id> --remove-labels Label_29`
-2. `gmail modify <id> --add-labels Label_27` (or Label_26)
-3. `gmail modify <id> --add-labels INBOX` (**mandatory** — Auto-filed archives)
+**Repairing mislabeled emails** — both directions (Auto-filed ↔ Action/ReadLater), the state-entry edit, and the `triaged_at` rule: see *Fixes prevent future runs* under Critical Implementation Notes.
 
 ## Cron Jobs
 
@@ -77,7 +76,7 @@ Never treat as standalone promo signal — always pair with sender check.
 2. **Safety net** in `main()` → force-set VIP→Auto-filed back to Action
 3. **Label scrub** in `main()` → strip `Hermes/Auto-filed` from VIP sets
 
-Regression suites (skill dir): `test_vip_golden_rule.py`, `test_gates.py`, `test_report_window.py`, `test_triage_state.py` — run with the gateway venv; `GMAIL_TRIAGE_PATH`/`GMAIL_REPORT_PATH` point them at a working copy.
+Regression suites (skill dir): `test_vip_golden_rule.py`, `test_gates.py`, `test_report_window.py`, `test_triage_state.py` — run them from the skill dir with `python3 test_gates.py` (the system interpreter has the Google deps); `GMAIL_TRIAGE_PATH`/`GMAIL_REPORT_PATH` point them at a working copy.
 
 ### Discord: `requests.post()` with a User-Agent
 The scripts use `requests` with `User-Agent: DiscordBot (...)`. (Cloudflare 1010-blocks the *bare* `Python-urllib` UA; curl and a UA-set request pass — the old "urllib/curl are blocked" note was wrong.) Retry once only on 429 / a connection that never opened — never after a send may have landed. Digest failure → full digest in the run output + exit 1 → `failure_deliver` posts a failure notice to `#alerts`.
@@ -86,7 +85,13 @@ The scripts use `requests` with `User-Agent: DiscordBot (...)`. (Cloudflare 1010
 The label map is rebuilt from Gmail (`gmail labels`) every run; missing Hermes labels are re-created. `gmail_label_cache.json` is only a fallback — deleting it is harmless but not needed.
 
 ### Fixes prevent future runs — they don't undo past damage
-To repair: remove wrong label + re-add `INBOX` via Gmail API. Leave in `processed_ids` (correct — won't re-process).
+A rule change or correction never repairs emails already processed: the id stays in `processed_ids` (Unsure ids included) and triage will not re-evaluate it. Repair with Gmail `modify` plus a state edit, keeping the entry's existing `triaged_at` — a fresh stamp re-enters the next digest as newly triaged.
+
+- **Wrongly Auto-filed → Action/ReadLater**: `--remove-labels Label_29 --add-labels Label_26` (or `Label_27`), then `--add-labels INBOX`.
+- **Wrongly Action/ReadLater/Unsure → Auto-filed**: `--add-labels Label_29 --remove-labels Label_26,Label_27,INBOX,UNREAD`.
+- **State edit**: set `category` on the matching entry (`entry["id"] == msg_id`; `processed_ids` holds dicts, so a bare `msg_id in processed_ids` is always False). Write with the script's own atomic temp+`os.replace` pattern.
+
+Before changing a subject/sender gate, backtest it against every stored `(from, subject)`: `python3 scripts/backtest_subject_gate.py '<regex>'` prints match counts, recorded categories, and the entries that would flip. A gate that flips old mail is expected; use the list to decide which of those emails to repair by hand.
 
 ## Scripts
 
@@ -128,7 +133,7 @@ Total triaged since last digest: 4 | 🔴 Action: 0 | 🟡 Read Later: 0 | ⚪ A
 ## User Preferences (ham)
 - Direct channel responses only — never threads unless asked
 - No auto-sending/replying without explicit approval
-- Manual corrections → update categorization logic going forward
+- Manual corrections → update categorization logic going forward, backtest the new rule against stored subjects, and repair the emails already misfiled (a rule fix alone only affects future runs)
 - VIP is a **flag**, not a category
 - Digest: 3 sections only
 
@@ -140,7 +145,7 @@ Full details: `references/investigation-workflow.md`
 2. Triage job ID: `16d17820b1b1`
 3. `no_agent` runs: short script log with IDs and counts
 4. Look up email: `python3 ~/.hermes/skills/productivity/google-workspace/scripts/google_api.py gmail get {message_id}`
-5. Historical: check `~/.hermes/scripts/gmail_triage_state.json` `processed_ids`
+5. Historical: check `~/.hermes/scripts/gmail_triage_state.json` `processed_ids` — a list of dicts; match on `entry["id"]`, never bare list membership
 
 ## Dependencies
 - `python3` with `google-api-python-client`, `google-auth`, `google-auth-oauthlib`
