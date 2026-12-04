@@ -80,6 +80,31 @@ python3 ~/.hermes/skills/productivity/google-workspace/scripts/google_api.py gma
 
 Returns JSON with: `id`, `threadId`, `from`, `to`, `subject`, `date`, `labels`, `body`.
 
+**If `body` comes back empty**, the text is buried in nested MIME parts (common for multipart/alternative mail). Fetch it directly with `format="full"` and decode recursively:
+
+```python
+import base64
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+
+creds = Credentials.from_authorized_user_file(
+    "/home/amh/.hermes/google_token.json",
+    ["https://www.googleapis.com/auth/gmail.modify"])
+svc = build("gmail", "v1", credentials=creds)
+
+def body_text(payload):
+    if payload.get("body", {}).get("data"):
+        return base64.urlsafe_b64decode(payload["body"]["data"]).decode("utf-8", "replace")
+    return "\n".join(filter(None, (body_text(p) for p in payload.get("parts") or [])))
+
+m = svc.users().messages().get(userId="me", id=MSG_ID, format="full").execute()
+headers = {h["name"]: h["value"] for h in m["payload"].get("headers", [])}
+print(headers.get("From"), headers.get("Subject"))
+print(body_text(m["payload"]))
+```
+
+Keep the `threadId` too: `is_human_sender()` treats any thread ham has sent into as human, which changes the Unsure outcome.
+
 ## Checking if an Email Was Processed
 
 ```bash

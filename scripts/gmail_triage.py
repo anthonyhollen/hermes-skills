@@ -51,6 +51,18 @@ VIP_EMAILS = {
 READ_LATER_EMAILS = {
 }
 
+# Role inboxes staffed by a real human, checked AFTER the auto-reply gate (so a
+# vacation responder from the same address still Auto-files) but BEFORE the
+# ambiguity gate (so a genuine reply is never punted to ham as Unsure). Use this
+# instead of READ_LATER_EMAILS when the address also emits machine auto-replies.
+# ehs@fullertonhealth.com = Fullerton Health EHS Clinical Services (Lexi), the
+# Apple health-screening coordinator; ham's 2026-12-04 call: her replies are
+# ReadLater even though the local-part is generic and the inherited subject
+# carries "order no" (a receipt keyword) + "Re:".
+READ_LATER_AFTER_AUTOREPLY = {
+    "ehs@fullertonhealth.com": "Fullerton Health EHS (Lexi)",
+}
+
 # Explicit Read Later domains — ANY sender at these domains (any local-part,
 # plus subdomains) is always ReadLater. My First Skool sends enrolment/admin
 # mail from several addresses at this domain (centre_admin@, billing, teachers,
@@ -525,6 +537,18 @@ def categorize(msg, body: str) -> str:
     # every Auto-filed path, so the verdict is deterministic Auto-filed.
     if AUTO_REPLY_SUBJECT_RE.search(subject):
         return "Auto-filed"
+    # ════════════════════════════════════════════════════════════════════════
+
+    # ══ HUMAN ROLE INBOX → ReadLater (after auto-reply, before ambiguity) ═══
+    # A generic-looking address that is really a person answering ham. Sits
+    # BELOW the auto-reply gate so machine acknowledgements from the same
+    # address still auto-file (ham, 2026-12-03), and ABOVE the ambiguity gate
+    # so a real reply never becomes Unsure merely because the inherited subject
+    # has a receipt word ("order no") plus "Re:" (ham, 2026-12-04).
+    if sender in READ_LATER_AFTER_AUTOREPLY:
+        if any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
+            return "Action"
+        return "ReadLater"
     # ════════════════════════════════════════════════════════════════════════
 
     # ══ AMBIGUITY GATE — "if unsure, ask ham; don't guess" (golden rule) ════

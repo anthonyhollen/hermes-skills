@@ -10,6 +10,7 @@ This reference documents the rules for debugging categorization issues.
 2b. **READ_LATER sender+subject gate** (`READ_LATER_SUBJECT_RULES`) → ReadLater
 3. **.gov.sg gate** (sender domain `gov.sg` or `*.gov.sg` — a domain test since 2026-09-28; it was a substring test, so `x@iras.gov.sg.phish.xyz` counted) → ReadLater (security/billing → Action), excluding `GOV_AD_SENDERS` which fall through
 3b. **Auto-reply gate** (2026-12-03) → Auto-filed: subject starts with a machine auto-reply marker (`AUTO_REPLY_SUBJECT_RE`); sits below VIP/READ_LATER hard gates, above the ambiguity gate
+3c. **Human role inbox** (`READ_LATER_AFTER_AUTOREPLY`, 2026-12-04) → ReadLater (security/billing language → Action); sits below the auto-reply gate, above the ambiguity gate
 4. **Ambiguity gate** → Unsure (two-tier; see *If unsure* below)
 4b. **Subject-level alerts** (2026-09-28) — see *Subject-level rules* below: security/billing subject → Action; renewal subject → ReadLater; OCBC transaction alert over the threshold → ReadLater
 5. Auto-filed checks (Gmail `CATEGORY_PROMOTIONS`/`CATEGORY_UPDATES`, no-reply, promo/receipt subject)
@@ -62,6 +63,12 @@ A machine-generated automatic reply is never actionable. When the subject starts
 - `Vacation reply/response/notice…`, `OOO…` at the subject start
 
 Subject-only (golden rule: never read the body as a signal). It sits **below** the VIP, READ_LATER and READ_LATER_SUBJECT hard gates — a VIP's auto-reply still goes to `categorize_vip()` and is never Auto-filed. It sits **above** the ambiguity gate and every Auto-filed path, so the verdict is deterministic and never Unsure. Trigger case: Fullerton Health `ehs@fullertonhealth.com`, subject "Automatic reply: [New Service Order No. SO2026120343000236SE", whose quoted body carried `order no` (receipt signal) + `please`/`asap` (action signal) → was deferred as Unsure.
+
+## Human role inbox gate (gate 3c, 2026-12-04 — ham's decision)
+
+A generic-looking address can still be a real person answering ham. `READ_LATER_AFTER_AUTOREPLY` maps such exact senders → **ReadLater**, unless the mail carries security/billing language (→ Action). It sits **below** the auto-reply gate — machine acknowledgements from the same address still Auto-file, preserving the 2026-12-03 rule — and **above** the ambiguity gate, so a genuine reply never becomes Unsure just because the inherited thread subject carries a receipt word and `Re:`.
+
+Currently: `ehs@fullertonhealth.com` (Fullerton Health EHS Clinical Services, Lexi — the Apple health-screening coordinator). Trigger: two human replies in the "New Service Order No. SO2026120343000236SE / Apple Prestige Health Screening Plan" thread (subjects inherited `order no` → strong Auto-filed signal, `Re:` → soft action signal) were deferred as Unsure; ham had already answered Lexi by email and called them ReadLater.
 
 ## Action (Hermes/Action) — leave unread, stay in inbox
 

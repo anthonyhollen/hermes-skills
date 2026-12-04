@@ -367,5 +367,29 @@ check("'Re: Automatic reply setup' stays out of the auto-reply gate", c == "Acti
 c = cat("Mom <henny_1961@yahoo.com>", "Automatic reply: out of office", [])
 check("VIP auto-reply still never Auto-filed", c in ("Action", "ReadLater"), f"got {c!r}")
 
+# ── gate lap 4: human role inbox (ham, 2026-12-04) ───────────────────────
+# Lexi at Fullerton Health EHS answers from a generic address. Her real
+# replies are ReadLater; her machine auto-replies stay Auto-filed (2026-12-03
+# rule); security language still escalates to Action. The Unsure before this
+# gate came from: inherited `order no` subject (strong auto-file) + `Re:`
+# (soft action) + is_human_sender true (thread ham replied in).
+fullerton = {"from": "EHS <ehs@fullertonhealth.com>", "snippet": "",
+             "labels": ["IMPORTANT", "CATEGORY_PERSONAL", "INBOX"], "threadId": "t-lexi"}
+c = gt.categorize({**fullerton, "subject": "Re: [New Service Order No. SO2026120343000236SE] For Apple Employees: Apple Prestige Health Screening Plan #3327075"},
+                  "Dear Mr Anthony, we have forwarded the voucher and booked the limousine. Kindly note the appointment details.")
+check("Fullerton EHS human reply → ReadLater (not Unsure)", c == "ReadLater", f"got {c!r}")
+c = gt.categorize({**fullerton, "subject": "Automatic reply: [New Service Order No. SO2026120343000236SE]"},
+                  "your order no 123 was received; please respond asap")
+check("Fullerton EHS auto-reply still Auto-filed", c == "Auto-filed", f"got {c!r}")
+c = gt.categorize({**fullerton, "subject": "Re: [New Service Order No. 1] security alert"},
+                  "password reset required")
+check("Fullerton EHS security subject → Action", c == "Action", f"got {c!r}")
+# Scope guard: an unlisted human-looking sender with the same pattern still asks.
+other = {"from": "Lexi Tan <lexi.tan@otherclinic.com>", "snippet": "",
+         "labels": ["IMPORTANT", "CATEGORY_PERSONAL", "INBOX"], "threadId": "t-other"}
+c = gt.categorize({**other, "subject": "Re: [New Service Order No. 1] screening plan"},
+                  "please confirm the appointment")
+check("unlisted sender with order-no reply still Unsure", c == "Unsure", f"got {c!r}")
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

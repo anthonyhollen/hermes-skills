@@ -1,5 +1,24 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.1.2 (2026-12-04) — human role inbox → ReadLater
+
+ham: "mark these as read later even though the sender comes from generic email address, the content
+directly addressed me and written by an actual human (Lexi). I have also responded to her email
+yesterday." Two replies from `ehs@fullertonhealth.com` (Fullerton Health EHS — Lexi) were Unsure:
+the inherited subject "[New Service Order No. …]" carries `order no` (RECEIPT_KEYWORD → strong
+Auto-filed signal) and starts with `Re:` (soft action signal), while the sender scores as human
+(a known correspondent — ham replied in the thread).
+
+- New `READ_LATER_AFTER_AUTOREPLY` gate (3c): exact role-inbox senders → **ReadLater**, security/
+  billing language → Action. Placed **below** the auto-reply gate so the 2026-12-03 rule holds
+  (machine acknowledgements from this address still Auto-file) and **above** the ambiguity gate so
+  genuine human replies never ask ham again.
+- Currently `ehs@fullertonhealth.com`. Not added to `READ_LATER_EMAILS` on purpose — that hard gate
+  sits above the auto-reply gate and would have re-routed the vacation responder to ReadLater.
+- Repaired both already-processed emails by hand: `Label_27` added, left in INBOX (both were already
+  read); state entries set to `ReadLater` with their original `triaged_at` (no digest re-report).
+- Tests: new gate cases added to `test_gates.py`; all 4 suites green.
+
 ## Version 2.1.1 (2026-12-03) — automatic replies auto-file
 
 ham: "such emails should be auto filed since it's an automatic reply — which is indicated in the

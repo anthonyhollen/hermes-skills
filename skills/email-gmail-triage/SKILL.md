@@ -1,7 +1,7 @@
 ---
 name: email-gmail-triage
 description: Gmail triage system for ham — categorizes unread inbox emails into Action/ReadLater/VIP/Auto-filed buckets, applies Hermes/ labels, archives Auto-filed, and posts digests to Discord at 7:10 AM/1:10 PM/7:10 PM SGT.
-version: 2.1.1
+version: 2.1.2
 category: email
 ---
 
@@ -29,6 +29,8 @@ Monitors ham's Gmail inbox hourly (every hour, 24/7), categorizes emails into fo
 **VIP senders:** `akanestar@hotmail.com` (Penny), `henny_1961@yahoo.com` (Mom), `ferry_hollen@yahoo.com` (Pop), `valeriehollen@gmail.com` (Valerie), `traxgen@gmail.com` (Virgilio)
 
 **Explicit Read Later:** any `@myfirstskool.com` sender — whole domain incl. subdomains (`READ_LATER_DOMAINS`); superseded the single `centre_admin@myfirstskool.com` address 2026-07-06
+
+**Human role inbox → ReadLater** (`READ_LATER_AFTER_AUTOREPLY`, 2026-12-04): `ehs@fullertonhealth.com` (Fullerton Health EHS Clinical Services — Lexi, ham's Apple health-screening coordinator). Checked **after** the auto-reply gate (a machine auto-reply from the same address still Auto-files) and **before** the ambiguity gate (a genuine human reply is never deferred as Unsure). Use this list, not `READ_LATER_EMAILS`, for a generic-looking address that also emits auto-replies.
 
 **Gov advertising → Auto-filed** (overrides `.gov.sg → ReadLater`): `intouch@e.cpf.gov.sg` (CPF InTouch blasts), `edm@experience.nlb.gov.sg` (NLB eDM blasts)
 
@@ -76,7 +78,7 @@ Never treat as standalone promo signal — always pair with sender check.
 2. **Safety net** in `main()` → force-set VIP→Auto-filed back to Action
 3. **Label scrub** in `main()` → strip `Hermes/Auto-filed` from VIP sets
 
-Regression suites (skill dir): `test_vip_golden_rule.py`, `test_gates.py`, `test_report_window.py`, `test_triage_state.py` — run them from the skill dir with `python3 test_gates.py` (the system interpreter has the Google deps); `GMAIL_TRIAGE_PATH`/`GMAIL_REPORT_PATH` point them at a working copy.
+Regression suites (skill dir): `test_vip_golden_rule.py`, `test_gates.py`, `test_report_window.py`, `test_triage_state.py` — run them from the skill dir with `python3 test_gates.py` (the system interpreter has the Google deps); `GMAIL_TRIAGE_PATH`/`GMAIL_REPORT_PATH` point them at a working copy. When reproducing a live Unsure in a test, build the message dict explicitly with `threadId` — the `cat()` helper in `test_gates.py` omits it, but `is_human_sender()` returns True for any thread ham has sent into, so a case that is Unsure live can route differently in the fixture (gate 3c likewise needs the `threadId` to prove it beats the Unsure gate).
 
 ### Discord: `requests.post()` with a User-Agent
 The scripts use `requests` with `User-Agent: DiscordBot (...)`. (Cloudflare 1010-blocks the *bare* `Python-urllib` UA; curl and a UA-set request pass — the old "urllib/curl are blocked" note was wrong.) Retry once only on 429 / a connection that never opened — never after a send may have landed. Digest failure → full digest in the run output + exit 1 → `failure_deliver` posts a failure notice to `#alerts`.
@@ -89,7 +91,8 @@ A rule change or correction never repairs emails already processed: the id stays
 
 - **Wrongly Auto-filed → Action/ReadLater**: `--remove-labels Label_29 --add-labels Label_26` (or `Label_27`), then `--add-labels INBOX`.
 - **Wrongly Action/ReadLater/Unsure → Auto-filed**: `--add-labels Label_29 --remove-labels Label_26,Label_27,INBOX,UNREAD`.
-- **State edit**: set `category` on the matching entry (`entry["id"] == msg_id`; `processed_ids` holds dicts, so a bare `msg_id in processed_ids` is always False). Write with the script's own atomic temp+`os.replace` pattern.
+- **Unsure → Action/ReadLater** (ham answered the Discord question): add `Label_26`/`Label_27`; the mail is already in `INBOX` and has no Hermes label, so no removals are needed. Do **not** add `UNREAD` — ham has often already read and replied to the email, and ReadLater's "leave unread" applies only to mail triage itself files.
+- **State edit**: set `category` on the matching entry (`entry["id"] == msg_id`; `processed_ids` holds dicts, so a bare `msg_id in processed_ids` is always False). Write with the script's own atomic temp+`os.replace` pattern. Keep the original `triaged_at` (see above). If the id is still in `unsure_pending` (question not yet delivered), drop it there too.
 
 Before changing a subject/sender gate, backtest it against every stored `(from, subject)`: `python3 scripts/backtest_subject_gate.py '<regex>'` prints match counts, recorded categories, and the entries that would flip. A gate that flips old mail is expected; use the list to decide which of those emails to repair by hand.
 
