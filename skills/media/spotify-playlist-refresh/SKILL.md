@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
 description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (14 current favourites + 10 throwbacks from the loved-songs library + 16 DeepSeek-picked new songs), with sampler-based skip detection (cooldown / demotion / retirement after 3 skip days). Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.26.0
+version: 2.26.1
 platforms: [linux]
 prerequisites:
   python: "3.11+"

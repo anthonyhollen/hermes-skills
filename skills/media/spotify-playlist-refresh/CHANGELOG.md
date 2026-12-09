@@ -1,5 +1,36 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.26.1 — 2026-12-10 (token refresh retries network failures)
+
+Reported: "the 3am Spotify refresh run failed". The 03:00 run (and the 12-09 16:00
+poll) died in the wrapper's first step, the forced token refresh:
+`AuthError: Spotify token refresh failed: [Errno 101] Network is unreachable`, so
+no playlist was written that day.
+
+- **Root cause:** a transient IPv4 TCP connect timeout to accounts.spotify.com
+  (Fastly 199.232.115.42). Both failed runs took ~20.4 s, the resolver's 20 s
+  connect timeout. Gmail triage ran fine at 03:00:14 and Discord never dropped,
+  so the Pi's network was up; a 10/10 IPv4 connect test passed afterwards. Not
+  caused by the Hermes v1.0.0 upgrade or spotify plugin 2.2.1 (same
+  `httpx.post`, same cron dispatch).
+- **Why "Errno 101":** the host also resolves to a global IPv6 address, this Pi
+  has no IPv6 default route, and `socket.create_connection` reports only the last
+  address it tried, so the IPv4 timeout was hidden behind the instant IPv6
+  failure.
+- **Fix — `src/token_refresh.py` (new, stdlib only):** `refresh_with_retry`
+  retries network-level failures (httpx transport errors by class name, socket
+  timeouts / unreachable / refused / reset, the plugin's non-JSON captive-portal
+  error) after 15 s, 45 s, 90 s (4 attempts; worst case ~230 s, inside the
+  600 s watchdog). Refusals Spotify sent (`relogin_required`) and
+  `retryable=False` are raised at once, unchanged. The first failure logs a
+  per-family TCP check of accounts.spotify.com to stderr. When every attempt
+  fails: `TokenRefreshNetworkError: couldn't reach Spotify's login server …
+  network problem, not the refresh token (last error: …)`.
+- **Wrappers:** refresh, poll and DeepSeek discovery call the helper (and fall
+  back to one plain attempt if it is missing). The skip-digest wrapper (paused,
+  no forced refresh) and the sampler (own retry loop) are unchanged.
+- **Tests:** `scripts/test_token_refresh.py` (new, 17 checks, no network).
+
 ## 2.26.0 — 2026-12-01 (favourites rotation: throwbacks, hidden only by skips)
 
 Reported: "even after the 11-28 updates there is minimal change to the playlist;

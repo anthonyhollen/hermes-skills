@@ -51,7 +51,7 @@ first for the summary, cron jobs and operations; the detail is in `references/`
 
 ## Before deploying
 - Run every `scripts/test_*.py` (llm_discovery, skip_signals, rotation,
-  track_name_filters, taste_anchor, new_music_layout) with the venv python.
+  track_name_filters, taste_anchor, new_music_layout, token_refresh) with the venv python.
 - Drift-guard the live files (sha256) first: other sessions and the
   post-session curator edit skill files.
 - Bump the `version` in `SKILL.md` and add a `CHANGELOG.md` entry.

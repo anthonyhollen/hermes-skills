@@ -82,6 +82,16 @@ Both `~/.hermes/scripts/spotify_refresh_wrapper.py` and
    `/home/amh/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/src`,
    set `db.DB_PATH` to the production DB, `db.init_db()` (applies schema
    migrations), then call the entrypoint.
+   **Retries (v2.26.1):** refresh, poll and DeepSeek discovery call the resolver
+   through `src/token_refresh.refresh_with_retry`: a network-level failure
+   (httpx transport error, socket timeout / unreachable, captive-portal page) is
+   retried after 15 s, 45 s and 90 s; a refusal Spotify actually sent
+   (`relogin_required`) is raised at once. The first failure logs a per-family
+   TCP check of accounts.spotify.com to stderr. `[Errno 101] Network is
+   unreachable` alone is misleading on this Pi: it has no IPv6 default route, and
+   the connect reports only the last (IPv6) address tried, hiding an IPv4
+   timeout. After 4 failed attempts the wrapper fails with
+   `TokenRefreshNetworkError: couldn't reach Spotify's login server …`.
 4. Output contract (stdout = the delivered message):
    - **poll**: prints the poll summary dict; on any exception prints the traceback
      to stderr and one clean line `spotify poll failed: <Type>: <msg>`, exit 1.

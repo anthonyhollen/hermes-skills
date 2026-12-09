@@ -81,10 +81,15 @@ def main():
     except ImportError:  # v0.22.0+: moved to the spotify plugin
         sys.path.insert(0, os.path.expanduser('~/.hermes/plugins/spotify'))
         from spotify_auth import resolve_runtime_credentials as resolve_spotify_runtime_credentials
-    creds = resolve_spotify_runtime_credentials(force_refresh=True)
+    sys.path.insert(0, SKILL_SRC)
+    try:
+        from token_refresh import refresh_with_retry  # v2.26.1: retries network failures only
+    except ImportError:  # helper not deployed: one attempt, as before
+        def refresh_with_retry(resolve, **kw):
+            return resolve(**kw)
+    creds = refresh_with_retry(resolve_spotify_runtime_credentials, force_refresh=True)
     _update_auth_token(creds["access_token"])
 
-    sys.path.insert(0, SKILL_SRC)
     import db, refresher
     db.DB_PATH = DB_PATH
     db.init_db()
