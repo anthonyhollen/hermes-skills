@@ -169,6 +169,7 @@ def library(now_ms: int | None = None) -> dict[str, dict]:
         if has_table:
             for tid, at, f, rec in conn.execute("SELECT track_id, played_at, full, recorded FROM rotation_verdict"):
                 verdicts[(tid, at)] = (bool(f), bool(rec))
+    verdicts = _visible_verdicts(verdicts)        # v2.27: persisted verdicts obey later pauses too
     live: dict[tuple, tuple] = {}
     for r in db.get_skip_signals_since(now - skip_signals.REBUILD_DAYS * DAY_MS):
         if r["source"] != "sampler" or r["kind"] == "coverage_miss":
@@ -196,7 +197,8 @@ def library(now_ms: int | None = None) -> dict[str, dict]:
             played(tid, at)
 
     with db.get_conn() as conn:
-        events = conn.execute("SELECT track_id, played_at, ms_played, duration_ms FROM play_events").fetchall()
+        events = conn.execute(              # v2.27: paused / ignored-context plays never make a song loved
+            "SELECT track_id, played_at, ms_played, duration_ms FROM profiled_play_events").fetchall()
         served = conn.execute(
             """SELECT t.track_id, v.applied_at, t.source FROM playlist_version_track t
                JOIN playlist_version v ON v.version_id = t.version_id""").fetchall()
@@ -209,6 +211,36 @@ def library(now_ms: int | None = None) -> dict[str, dict]:
         if i["last_served_ms"] is None or at >= i["last_served_ms"]:
             i["last_served_ms"], i["last_served_source"] = at, src
     return lib
+
+
+def _visible_verdicts(verdicts: dict[tuple, tuple]) -> dict[tuple, tuple]:
+    """Drop persisted verdicts on listening that profiling hides (profiling_pause.py). A
+    recorded verdict follows its play's row in profiled_play_events; an unrecorded
+    one (keyed by its exit time) is judged on [exit − track length, exit]."""
+    import profiling_pause as profiling
+    mask = profiling.load_mask()
+    if not mask or not verdicts:
+        return verdicts
+    with db.get_conn() as conn:
+        raw = set(conn.execute("SELECT track_id, played_at FROM play_events").fetchall())
+        shown = set(conn.execute("SELECT track_id, played_at FROM profiled_play_events").fetchall())
+    durs = {tid: c.get("duration_ms") or 0
+            for tid, c in db.get_cached_tracks(list({k[0] for k in verdicts})).items()}
+    ctx = {}                             # unrecorded verdicts are keyed by their segment's exit
+    if mask.contexts:
+        oldest = min(at for _, at in verdicts)
+        for sg in db.get_segments_since(oldest):
+            for t in {sg.get("track_id"), sg.get("linked_from")} - {None}:
+                ctx[(t, sg["exit_hi"])] = sg.get("context_uri")
+    out = {}
+    for (tid, at), v in verdicts.items():
+        if v[1] and (tid, at) in raw:
+            keep = (tid, at) in shown
+        else:
+            keep = not mask.hides(at - durs.get(tid, 0), at, ctx.get((tid, at)))
+        if keep:
+            out[(tid, at)] = v
+    return out
 
 
 def persist_verdicts() -> int:
@@ -377,10 +409,16 @@ def unreached_pick_ids(now_ms: int | None = None, cfg: dict | None = None,
         since = now - int(days * DAY_MS)
         uri = skip_signals.PLAYLIST_URI
         missed: dict[str, set] = {}
-        for v in db.get_playlist_versions(since):
+        import profiling_pause as profiling
+        mask = profiling.load_mask()
+        versions = db.get_playlist_versions(since)
+        for vi, v in enumerate(versions):
             if (v["applied_at"] < since or v.get("origin") == "bootstrap" or "llm" not in v["sources"]
                     or now - v["applied_at"] < 20 * 3600 * 1000):
                 continue
+            v_end = versions[vi + 1]["applied_at"] if vi + 1 < len(versions) else now
+            if mask.paused(v["applied_at"], v_end):
+                continue                   # v2.27: a day with paused listening is not judged
             o = skip_signals.day_outcomes(v, now)
             pos = o["positions"]
             from_playlist = any(any(r.get("context_uri") == uri for r in x["sampler"])

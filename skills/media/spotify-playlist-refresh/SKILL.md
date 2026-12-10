@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
 description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (14 current favourites + 10 throwbacks from the loved-songs library + 16 DeepSeek-picked new songs), with sampler-based skip detection (cooldown / demotion / retirement after 3 skip days). Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.26.1
+version: 2.27.0
 platforms: [linux]
 prerequisites:
   python: "3.11+"
@@ -51,10 +51,7 @@ for PyYAML (cron's Hermes venv has none) — keep it in any new wrapper (CHANGEL
 ```
 ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/
 ├── config.yaml     # playlist / exclude / scoring blocks are read live; spotify / schedule / paths are NOT
-├── spotify.db      # SQLite WAL (+ spotify.db.bak-playedat-20260923)
-├── logs/           # unused by code (cron output: ~/.hermes/cron/output/<job_id>/)
-├── scripts/
-│   └── migrate_2026_09_played_at_end.py   # one-shot v2.17.0 migration (already run)
+├── spotify.db      # SQLite WAL
 └── src/
     ├── db.py          # schema init + migrations + CRUD
     ├── auth.py        # token read: auth.json first, SQLite oauth_token fallback
@@ -66,16 +63,15 @@ for PyYAML (cron's Hermes venv has none) — keep it in any new wrapper (CHANGEL
     ├── rotation.py    # v2.26 loved-songs library, throwback order, retirement, never-reached picks (DB only)
     ├── llm_discovery.py # v2.19 DeepSeek job: profile → picks → Spotify-verified candidates (llm_batch/llm_pick)
     ├── llm_report.py  # v2.21 nightly DeepSeek skip report vs the artist-graph benchmark (DB only)
+    ├── profiling_pause.py   # v2.27 profiling pause: windows, ignored playlists, the mask, /profiling CLI
     ├── refresher.py   # refresh_playlist() orchestration + stage budgets (+ playlist_version)
     ├── skipsig.py     # v2.18 pure skip logic: Segmenter, classify, match, fallback inference
     ├── skip_signals.py # v2.18 rebuild_signals + cooldown/demote/heard/bans + digest + label CLI
     └── sampler.py     # v2.18 resident GET /me/player sampler (systemd user unit)
 ```
-Skill root: `scripts/test_track_name_filters.py` (filter suite),
-`scripts/test_skip_signals.py` (+ `scripts/fixtures/`, skip-detection suite),
-`scripts/test_taste_anchor.py`, `scripts/test_new_music_layout.py`,
-`scripts/test_rotation.py`, `references/`.
-Wrappers live in `~/.hermes/scripts/` (not the skill dir).
+Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
+`hermes-plugin/dj-profiling/` (the `/profiling` plugin's source, installed by copy to
+`~/.hermes/plugins/`). Wrappers live in `~/.hermes/scripts/` (not the skill dir).
 
 ## How it works (summary — detail in references)
 
@@ -94,23 +90,20 @@ Wrappers live in `~/.hermes/scripts/` (not the skill dir).
   - `mix` layout (1–3 favourites, throwbacks interleaved with the favourites,
     new songs spread through them);
   - every guardrail applied while picking (`_Picker`).
-  Short → favourites fill the gap and the banner says `⚠️ n/40`. The fallback
-  fill (remaining liked → loved library → 90-day snapshot likes → neutral →
-  leftovers) runs in **normal mode too**: a `fallback` slot is not evidence of
-  away mode — read `run_log.detail.inactive` first. `llm_discovery.enabled:
-  false` = the v2.18 artist graph.
+  Short → `⚠️ n/40` in the banner. The fallback fill (liked → loved library →
+  snapshot likes → neutral → leftovers) runs in **normal mode too**: a `fallback`
+  slot is not evidence of away mode (read `run_log.detail.inactive`).
 - **Rotation (v2.26)** — loved = played to the end on ≥ 2 days, ever.
   Throwbacks: weighted by full-listen days and idle time, 14-day rest after an
   unfinished serving. **Hidden only by skips:** 3 skip days since the last full
   play retire a loved song until it is played to the end (no affinity ban for
   loved songs). DeepSeek picks never reached on 3 played playlists leave the
   pool. Rollback `rotation.enabled: false`. → `references/rotation.md`.
-- **Away mode (v2.25, user 2026-11-21)** — no play in the 7-day window
-  (vacation / travel): score the last active 7 days (`scorer.taste_anchor`) and
-  fill all 40 slots from the last known favourites, **no new music**; the
-  90-day `affinity_snapshot` likes top up a thin window. Banner: "No listening
-  since <date>". One play in the window restores the normal mix. The
-  DeepSeek profile anchors the same way after 14 silent days.
+- **Away mode (v2.25)** — no counted play in the 7-day window (travel, or a
+  ≥ 7-day profiling pause): score the last active 7 days (`scorer.taste_anchor`),
+  fill all 40 from the last known favourites, **no new music** (90-day snapshot
+  likes top up). One play restores the normal mix; the DeepSeek profile anchors
+  after 14 silent days.
 - **DeepSeek discovery (01:20, retry 02:20)** — one `deepseek-flash` thinking
   call on a taste profile; every pick is verified with Spotify search (exact
   title + artist, playable, artist never heard **by ID**, **no J-pop**).
@@ -118,13 +111,11 @@ Wrappers live in `~/.hermes/scripts/` (not the skill dir).
     `prompt_chars_max`; 20 picks + 10 similar artists.
   - **`max_tokens` is a fixed ceiling** — if the report warns, shrink the
     request; never raise the limit.
-  - **Spend guard:** all DeepSeek calls share one daily budget
-    (`budget_tokens_day` 120k ≈ $0.15, day opens 01:00 SGT); over it, calls are
-    refused. **Ask the user before any probe call** (10-12: 23 probes = 77¢).
-  - **Taste rules (user 2026-10-15):** upbeat (`min_bpm` 95) and female-led
-    (`vocal_filter`) only, because slow songs while driving are dangerous. The
-    model labels act / BPM; breaking picks are dropped before any search.
-    Finished artists are excepted from the female-led rule.
+  - **Spend guard:** one daily budget for every DeepSeek call (`budget_tokens_day`
+    120k ≈ $0.15, opens 01:00 SGT). **Ask the user before any probe call** (10-12: 77¢).
+  - **Taste rules (user 2026-10-15):** upbeat (`min_bpm` 95), female-led
+    (`vocal_filter`; finished artists excepted) — slow songs while driving are
+    dangerous. Breaking picks are dropped before any search.
   - **Learning loop:** encores, WORKED / DIDNT_WORK feedback, adaptive mix /
     angle.
   - Detail: `references/llm-discovery.md`.
@@ -136,16 +127,21 @@ Wrappers live in `~/.hermes/scripts/` (not the skill dir).
   3-refresh cooldown; 2 in 14 days → out until a full play; a loved song
   skipped on 3 days → retired (v2.26).
   → `references/skip-signals.md`.
+- **Profiling pause (v2.27, user 2026-12-10)** — `/profiling off [3h | until
+  21:00] [since 30m]`, `on`, `status`, `log`, `undo`, `ignore <playlist link>`
+  (Discord slash command, plugin `dj-profiling` → `~/.hermes/scripts/spotify_profiling.py`,
+  no LLM). Plays in a pause window or from an ignored playlist are hidden from
+  every taste reader (`profiled_play_events` view + the skip_signal rebuild
+  filter) but still count as heard. Recording never stops. → `references/profiling.md`.
 - **Refresh** — stage budgets within the 600 s watchdog; one atomic `PUT`; a
   failed write leaves the old playlist intact.
 
 ## Spotify API guard
 
-Every **catalogue** GET (`search`, `artists`, `albums`, `tracks`, …) from any
-process is spaced ≥ 2.5 s, capped at 120/h and 200/day, and refused during a
-remembered 429 ban (config `api_guard`). **Never run DeepSeek batches or
-catalogue bursts in the daytime** (2026-10-07: a 4.8 h ban); batches run only
-00:00–02:45 SGT. Detail: `references/llm-discovery.md`.
+Every **catalogue** GET (`search`, `artists`, `albums`, …) from any process is
+spaced ≥ 2.5 s, capped at 120/h and 200/day, and refused during a remembered 429
+ban (`api_guard`). **Never run DeepSeek batches or catalogue bursts in the
+daytime** (10-07: a 4.8 h ban); batches run 00:00–02:45 SGT only.
 
 ## Cron (no_agent)
 
@@ -155,7 +151,7 @@ catalogue bursts in the daytime** (2026-10-07: a 4.8 h ban); batches run only
 | Refresh | 03:00 | `spotify_refresh_wrapper.py` | Discord `1499972245437550602` |
 | DeepSeek skip report (v2.21) | 23:30 | `spotify_deepseek_report_wrapper.py` | Discord playground `1501742338639401071` |
 | DeepSeek discovery | 01:20 + 02:20 retry | `spotify_llm_discover_wrapper.py` | local |
-| ~~Skip digest~~ — **paused 2026-10-12** (resume only if asked: `hermes cron resume bdbb183faf82`) | 23:30 | `spotify_skip_digest_wrapper.py` | playground |
+| ~~Skip digest~~ paused 2026-10-12 (`hermes cron resume bdbb183faf82` only if asked) | 23:30 | `spotify_skip_digest_wrapper.py` | playground |
 
 Not cron: **`spotify-sampler.service`** (systemd user unit, launcher
 `~/.hermes/scripts/spotify_sampler.py`) runs continuously — `export
@@ -170,9 +166,8 @@ entrypoint. Job IDs / output contract / updating a job: `references/cron-wrapper
 
 ## Token
 
-`auth.get_access_token()`: `~/.hermes/auth.json` first, SQLite `oauth_token`
-fallback. 401 in cron output → check the job uses
-the wrapper. Refresh token dead → `hermes auth spotify` (browser PKCE flow;
+`auth.get_access_token()`: `auth.json` first, SQLite `oauth_token` fallback.
+401 in cron output → check the job uses the wrapper. Refresh token dead → `hermes auth spotify` (browser PKCE flow;
 `--no-browser` times out). Scopes and failure modes: `references/cron-wrappers.md`.
 
 ## Playlist writes (critical)
@@ -187,6 +182,9 @@ API call.
 
 ## Common operations
 
+- **Pause / resume profiling, ignore a playlist** — the user's `/profiling` costs
+  no turn; if asked in chat, run `python3 ~/.hermes/scripts/spotify_profiling.py
+  <same args>` and relay its one line.
 - **Add a track-name filter** — test cases first, then the regex + helper in
   `composer.py` via `_passes_output_filters`: `references/filters.md`.
 - **Exclude an album / artist** — `config.yaml` → `exclude.albums` (track IDs,
@@ -197,8 +195,7 @@ API call.
 - **"Why isn't song X on the playlist?" / bring a song back** — from `src/`:
   `python3 rotation.py show` (loved / retired / rested, longest-buried),
   `rotation.py retired`, `rotation.py unretire "<name or track id>"`.
-- **Check recent runs** — `SELECT * FROM run_log ORDER BY run_id DESC LIMIT 10`
-  (query in `references/troubleshooting.md`).
+- **Check recent runs** — `run_log` (query in `references/troubleshooting.md`).
 - **"Why did the playlist barely change?"** — read `changed` and
   `llm.throwback` / `throwback_pool` in the refresh detail, then `inactive`,
   the `fallback` share and `llm_pool` vs `llm_target`. Full order + queries:
@@ -209,8 +206,7 @@ API call.
   then read `skip_signal` for the window (names from `play_segment`). Venv
   Python only — no `sqlite3` CLI on the Pi.
 - **DeepSeek picks** — from `src/`: `python3 llm_discovery.py show` (latest
-  batch, every row + why it was dropped), `stats --days 7` (finished share per
-  playlist source vs the 26% discovery baseline), `python3 llm_report.py`
+  batch + drop reasons), `stats --days 7` (finished share per source), `python3 llm_report.py`
   (tonight's skip report, DB only), `run --dry-run` (writes nothing — night
   only), `run --force` (a batch now). Style / angles / blocked names:
   `config.yaml` → `llm_discovery`. Rollback: `llm_discovery.enabled: false`.
@@ -221,6 +217,7 @@ API call.
 |---|---|
 | `references/scoring-and-composition.md` | ms_played inference, migration, scoring tables, composition/picker, caching, dry_run, stage budgets, client retry policy |
 | `references/filters.md` | output filters, category + album exclusions, adding a filter, regex/patch pitfalls |
+| `references/profiling.md` | v2.27 profiling pause: why windows, what is hidden / still heard, commands, plugin install, backdating caveats |
 | `references/rotation.md` | v2.26 favourites rotation: why, loved library, throwbacks, retirement, never-reached picks, ops, rollback |
 | `references/schema.md` | SQLite tables, run_log detail shapes, config.yaml (what is / isn't read) |
 | `references/cron-wrappers.md` | cron jobs + IDs, wrapper behavior/output, token source, re-auth, scopes |
@@ -231,10 +228,7 @@ API call.
 | `references/llm-discovery.md` | v2.19 DeepSeek discovery: probe evidence, flow, new-artist / no-J-pop / matching rules, run safety, ops, rollback, cost |
 | `references/skip-signals.md` | v2.18 skip detection: sampler, fallback tiers, cooldown/demote/bans, digest + labels, acceptance gates, service ops |
 | `references/skip-detection-limitation.md` | why recently-played misses skips (history); manual blocklist |
-| `references/artist-avoidance-decay.md` | avoided artists linger; decay options |
-| `references/polling-data-loss.md` | poll coverage / schedule analysis (May 2026) |
-| `references/discovery-underfill-diagnosis.md` | non-standard artist IDs, v1.2 self-heal |
-| `references/spec-compliance-audit.md`, `references/spec-impl-findings.md`, `references/post-full-run-findings.md` | historical audits (dated correction notes at top) |
+| `references/artist-avoidance-decay.md`, `polling-data-loss.md`, `discovery-underfill-diagnosis.md`, `spec-compliance-audit.md`, `spec-impl-findings.md`, `post-full-run-findings.md` | history: avoided-artist decay, poll coverage (May 2026), artist-ID underfill, old audits (dated notes at top) |
 | `CHANGELOG.md` | what changed and why, per version |
 
 Test posts go to the playground `1501742338639401071` only.

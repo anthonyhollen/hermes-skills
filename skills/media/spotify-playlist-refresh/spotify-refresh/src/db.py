@@ -235,12 +235,50 @@ CREATE TABLE IF NOT EXISTS artist_name (
     source     TEXT,                 -- segment | artist_cache | search | api
     updated_at INTEGER
 );
+
+-- ── v2.27 profiling pause (src/profiling_pause.py, /profiling) ───────────────────
+-- Plays inside a pause window (or from an ignored playlist) are hidden from every
+-- taste reader (profiled_play_events + the skip_signal rebuild filter); recording
+-- itself never stops, so deleting a window brings its plays back.
+CREATE TABLE IF NOT EXISTS profiling_pause (
+    pause_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_ms   INTEGER NOT NULL,
+    end_ms     INTEGER,              -- NULL = until turned on; a future value = automatic resume
+    created_at INTEGER NOT NULL,
+    origin     TEXT,                 -- discord | cli | agent
+    note       TEXT
+);
+CREATE TABLE IF NOT EXISTS profiling_rule (
+    rule_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,        -- 'context' (a playlist / album / artist URI)
+    value      TEXT NOT NULL,        -- e.g. spotify:playlist:<id>
+    label      TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE (kind, value)
+);
 """
+
+# Taste readers use this view instead of play_events (profiling_pause.py). A play is
+# hidden when any part of it [played_at − listened, played_at] overlaps a pause
+# window, or its context is an ignored one. Column order = play_events (positional
+# readers such as _row_to_event keep working).
+PROFILED_VIEW_SQL = (
+    "CREATE VIEW profiled_play_events AS SELECT e.* FROM play_events e "
+    "WHERE NOT EXISTS (SELECT 1 FROM profiling_pause p WHERE e.played_at > p.start_ms "
+    "AND e.played_at - COALESCE(e.ms_played, e.duration_ms, 0) < COALESCE(p.end_ms, 9000000000000000000)) "
+    "AND (e.context_uri IS NULL OR e.context_uri NOT IN "
+    "(SELECT value FROM profiling_rule WHERE kind = 'context'))"
+)
 
 
 def _open(timeout: float = 30):
+    new_db = not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0
     conn = sqlite3.connect(DB_PATH, timeout=timeout)
-    conn.execute("PRAGMA auto_vacuum = INCREMENTAL")  # must be set before any tables exist
+    if new_db:
+        # Must be set before any tables exist; on an existing DB it is a no-op that
+        # still waits for the write lock (v2.27: every connection — even a read —
+        # used to queue behind any writer for up to `timeout`).
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -288,6 +326,25 @@ def _migrate(conn):
         _add_column(conn, "ALTER TABLE playlist_version_track ADD COLUMN name TEXT")
     if "artists" not in cols:
         _add_column(conn, "ALTER TABLE playlist_version_track ADD COLUMN artists TEXT")
+    # 2026-12-10 (v2.27): the profiled view, (re)created only when its SQL changed —
+    # DDL on every init_db would invalidate other processes' statements for nothing.
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='view' AND name='profiled_play_events'").fetchone()
+    if not row or row[0] != PROFILED_VIEW_SQL:
+        # DROP + CREATE in ONE transaction: a reader in another process never sees the
+        # view missing; the re-check under the write lock settles concurrent init_dbs.
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE type='view' "
+                               "AND name='profiled_play_events'").fetchone()
+            if not row or row[0] != PROFILED_VIEW_SQL:
+                conn.execute("DROP VIEW IF EXISTS profiled_play_events")
+                conn.execute(PROFILED_VIEW_SQL)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 def _add_column(conn, sql: str):
@@ -361,21 +418,29 @@ def update_ms_played(track_id: str, played_at: int, ms_played: int):
             (ms_played, track_id, played_at)
         )
 
-def get_events_since(after_ms: int) -> list[dict]:
+def _events_table(profiled: bool) -> str:
+    return "profiled_play_events" if profiled else "play_events"
+
+
+def get_events_since(after_ms: int, profiled: bool = False) -> list[dict]:
+    """profiled=True (v2.27) hides plays made while profiling was paused or from an
+    ignored context — use it for every TASTE reader; skip inference / matching
+    and the "heard" novelty filters need the raw plays (profiled=False)."""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM play_events WHERE played_at > ? ORDER BY played_at ASC",
+            f"SELECT * FROM {_events_table(profiled)} WHERE played_at > ? ORDER BY played_at ASC",
             (after_ms,)
         ).fetchall()
     return [_row_to_event(r) for r in rows]
 
-def get_last_event_ms() -> int | None:
+def get_last_event_ms(profiled: bool = False) -> int | None:
     """Timestamp (ms) of the most recent recorded play, or None with no history.
     Drives the inactivity anchor (scorer.taste_anchor): a listener who hasn't
     played anything for a whole scoring window is travelling / away, and the
-    playlist is built from the last known taste instead of an empty window."""
+    playlist is built from the last known taste instead of an empty window.
+    profiled=True: the last play that profiling counted (v2.27)."""
     with get_conn() as conn:
-        row = conn.execute("SELECT MAX(played_at) FROM play_events").fetchone()
+        row = conn.execute(f"SELECT MAX(played_at) FROM {_events_table(profiled)}").fetchone()
     return row[0] if row and row[0] else None
 
 def get_recent_events(limit: int = 50) -> list[dict]:
@@ -618,15 +683,25 @@ def get_historical_likes(since_ms: int, min_affinity: float = 1.0) -> list[dict]
     affinity_snapshot keeps every refresh's non-zero scores for 90 days, so this
     is the "last known liked" pool used by composer's fallback when the current
     window cannot fill the playlist (listening gap / a thin week). Observability
-    data is read-only here."""
+    data is read-only here.
+
+    v2.27: a snapshot taken before a profiling pause / ignore rule existed may hold a
+    like earned only by now-hidden plays — a track whose plays in the window (+ the
+    7-day scoring reach) are ALL hidden is left out. With no pauses / rules the view
+    equals play_events and nothing changes."""
+    reach = since_ms - 7 * 86400 * 1000
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT track_id, MAX(affinity) AS best, MAX(computed_at) AS last_liked
-               FROM affinity_snapshot
-               WHERE affinity >= ? AND computed_at >= ?
-               GROUP BY track_id
+            """SELECT s.track_id, MAX(s.affinity) AS best, MAX(s.computed_at) AS last_liked
+               FROM affinity_snapshot s
+               WHERE s.affinity >= ? AND s.computed_at >= ?
+                 AND NOT (EXISTS (SELECT 1 FROM play_events e
+                                  WHERE e.track_id = s.track_id AND e.played_at >= ?)
+                          AND NOT EXISTS (SELECT 1 FROM profiled_play_events p
+                                          WHERE p.track_id = s.track_id AND p.played_at >= ?))
+               GROUP BY s.track_id
                ORDER BY last_liked DESC, best DESC""",
-            (min_affinity, since_ms)).fetchall()
+            (min_affinity, since_ms, reach, reach)).fetchall()
     return [{"track_id": r[0], "best_affinity": r[1], "last_liked_ms": r[2]} for r in rows]
 
 

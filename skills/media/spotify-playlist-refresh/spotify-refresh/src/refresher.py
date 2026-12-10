@@ -150,6 +150,17 @@ def _refresh_playlist():
             retired_names = [cached.get(t, {}).get("name") or t for t in rot_changes["retired"]]
         except Exception:
             retired_names = list(rot_changes["retired"])
+    # v2.27 profiling pause: the banner's ⏸ line (+ whether away mode came from hidden plays)
+    prof = {}
+    try:
+        import profiling_pause as profiling
+        prof = profiling.banner_info()
+        if inactive:
+            raw_last = db.get_last_event_ms()
+            prof["inactive_hidden"] = bool(raw_last and raw_last > anchor_ms)
+    except Exception as e:
+        prof = {"error": f"{type(e).__name__}: {e}"}
+        print(f"⚠️  profiling status failed: {e}", file=sys.stderr)
     detail = {
         "snapshot_id_before": snapshot_id,
         "snapshot_id_after": snapshot_after,
@@ -162,6 +173,7 @@ def _refresh_playlist():
         "ban_exempt_loved": len(exempt),
         "retired_new": rot_changes.get("retired", []),
         "retired_cleared": rot_changes.get("cleared", []),
+        "profiling": prof,
     }
     if llm_info:
         detail["llm"] = llm_info
@@ -207,7 +219,7 @@ def _refresh_playlist():
             "throwbacks": llm_info.get("throwback", 0),
             "throwback_names": [t.get("name") for t in tracks if t.get("source") == "throwback" and t.get("name")][:2],
             "changed": changed, "newly_retired": retired_names,
-            "retire_skip_days": _retire_days()}
+            "retire_skip_days": _retire_days(), "profiling": prof}
 
 
 # ── internal ─────────────────────────────────────────────────────────────────

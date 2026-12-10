@@ -1,5 +1,60 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.27.0 — 2026-12-10 (profiling pause: /profiling off | on, ignored playlists)
+
+Requested: "pause Spotify song profiling so that whatever songs I listen to would not be
+considered as a candidate for the daily 3am playlist refresh, until I turn the profiling
+back on" — zero tokens, ideally a no_agent script. User decisions (12-10): skips while
+paused are ignored completely; a `/profiling` plugin command; build the per-playlist
+ignore rule too. Design + rationale: `references/profiling.md`.
+
+- **Windows, not a flag.** Polls lag up to ~3 h and every refresh re-scores 7 days, so
+  pauses are stored as windows (`profiling_pause`) and ignored playlists as rules
+  (`profiling_rule`), applied when data is READ. Recording never stops; `undo` /
+  `unignore` make the plays count again; a timed pause resumes by itself (no job).
+  State lives in spotify.db (config.yaml is git-tracked — every toggle would commit).
+- **Hidden from every taste reader** (overlap rule: any part of a play inside a window):
+  new view `profiled_play_events` + `db.get_events_since/get_last_event_ms(profiled=True)`
+  for favourites / away anchor / blocklist baseline (scorer), the loved library (rotation),
+  the DeepSeek favourites + profile anchor, and `_recorded_full_plays` / `negative_days` /
+  `day_outcomes`. `rebuild_signals` still computes on ALL plays (the fallback needs every
+  position) and then drops rows of hidden listening (`profiling_pause.filter_signals`, summary
+  `hidden`) — cooldown, demotion, bans, retirement, scoring overrides, DeepSeek feedback /
+  encores and the skip report follow. Persisted `rotation_verdict` rows are filtered on
+  read; versions overlapping a pause aren't judged for never-reached picks.
+- **Still "heard":** the composer / DeepSeek heard sets, known-artist filter and library
+  lists stay on raw plays, so paused songs and artists never come back as new music.
+- **`src/profiling_pause.py`** (stdlib only): mask, state, strict SGT parser, CLI
+  (`off [3h | until 21:00] [since 30m] [note …]`, `on [since 20m]`, `status`, `log`,
+  `undo`, `ignore <link> [label]`, `unignore`); the DJ Hermes playlist can't be ignored;
+  backdating ≤ 30 days and it lists bans / retirements already made (not reverted).
+- **Control:** new wrapper `~/.hermes/scripts/spotify_profiling.py` and Hermes user plugin
+  `hermes-plugin/dj-profiling/` (`/profiling` slash command with an args box; sync handler
+  → subprocess `/usr/bin/python3`, argv only, minimal env, 25 s timeout; no agent turn).
+  Installed by copy to `~/.hermes/plugins/dj-profiling/` + `plugins.enabled` + a gateway
+  restart. Hermes `quick_commands` were rejected: no arguments, not in Discord's picker.
+- **Visible:** 03:00 banner `⏸ Profiling off since … · N plays ignored — /profiling on to
+  resume` (daily reminder) or `⏸ N plays ignored (profiling off a–b)` for a window that
+  ended in the last 24 h; away-mode text when the silence is hidden listening; a 23:30
+  report footer; `run_log.detail.profiling`.
+- **Independent review (2 reviewers) fixes:** hidden sampler exposures stay in
+  `skip_signals.heard_ids` (a paused skim could otherwise return as new music);
+  `db.get_historical_likes` drops snapshot likes earned only by now-hidden plays (an
+  ignore rule applies to the past); the 01:20 DeepSeek job rebuilds `skip_signal` first;
+  stored unrecorded verdicts honour ignored playlists (context from their segment);
+  `off 1h 30m` / `since 2h 30m` merge durations and a second end / start is refused;
+  notes on a running pause are kept; replies describe what was stored; `log` ≤ 1,900
+  chars; `cmd_off` checks + writes in one `BEGIN IMMEDIATE`; the view's DROP + CREATE
+  run in one transaction; the module is `profiling_pause.py` (Python 3.15 adds a stdlib
+  `profiling`).
+- **`db._open`:** `PRAGMA auto_vacuum = INCREMENTAL` now runs only on a new DB file. On
+  the existing DB (already incremental) it was a no-op that still waited for the write
+  lock — every connection, even a read, queued behind any writer (measured: `status`
+  5.2 s behind a held write).
+- **Tests:** `scripts/test_profiling.py` (new, 111 checks: parser, flow, ignore rules, view
+  overlap, every taste reader, heard stays raw, banner / counts, wrapper + plugin end to
+  end). All other suites unchanged and passing. SKILL.md trimmed to stay ≤ 15k.
+
 ## 2.26.1 — 2026-12-10 (token refresh retries network failures)
 
 Reported: "the 3am Spotify refresh run failed". The 03:00 run (and the 12-09 16:00

@@ -14,6 +14,10 @@ schedule / token / re-auth detail relocated here from SKILL.md.
 | DeepSeek skip report (v2.21) | 23:30 | `spotify_deepseek_report_wrapper.py` → `rebuild_signals()` + `llm_report.build_report()` | Discord playground `1501742338639401071` |
 | ~~Skip digest~~ — **paused 2026-10-12** | 23:30 | `spotify_skip_digest_wrapper.py` | playground |
 
+Not cron (v2.27): `spotify_profiling.py` — the `/profiling` command's entry point
+(Hermes plugin `dj-profiling` runs it with `/usr/bin/python3`; stdlib only, no token,
+no network). Usage and semantics: `references/profiling.md`.
+
 DeepSeek discovery job ID: `56b1d25e4c69` (`20 1,2 * * *`, no_agent, deliver local; created 2026-10-06).
 
 DeepSeek skip report (v2.21, created 2026-10-12): no_agent job "Spotify DeepSeek

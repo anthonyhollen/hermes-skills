@@ -252,6 +252,19 @@ def build_report(now_ms: int | None = None) -> str:
                        f"({b['used'] / 1000:.0f}k of {b['cap'] / 1000:.0f}k tokens used).")
     except Exception:
         pass
+    try:                            # v2.27: say when paused listening is missing from today's numbers
+        import profiling_pause as profiling
+        lo = days[-1]["day_start"]
+        spans = sorted((max(lo, w["start_ms"]), min(now, w["end_ms"] or now)) for w in profiling.windows())
+        off, reach = 0, lo
+        for a, b in spans:                      # union: overlapping windows count once
+            a = max(a, reach)
+            if b > a:
+                off, reach = off + (b - a), b
+        if off >= 60000:
+            out.append(f"-# ⏸ Profiling was off for {profiling.fmt_span(off)} today — songs played then aren't counted.")
+    except Exception:
+        pass
     out.append("-# Counted: new DeepSeek songs you finished (past 90%) or skipped; stops and pass-throughs aren't.")
     return "\n".join(out)
 

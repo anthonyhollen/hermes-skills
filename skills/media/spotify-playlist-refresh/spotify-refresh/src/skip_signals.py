@@ -178,9 +178,15 @@ def rebuild_signals(now_ms: int | None = None) -> dict:
             rows.append({"track_id": e["track_id"], "at_ms": e["played_at"], "kind": "coverage_miss",
                          "source": "sampler", "played_at": e["played_at"],
                          "duration_ms": e.get("duration_ms"), "score_ms": None})
+    # v2.27 profiling pause: everything above runs on ALL plays (the fallback needs
+    # every position); rows tied to paused / ignored-context listening are dropped
+    # here, so cooldown, demotion, bans, retirement, heard / skipped, scoring and the
+    # DeepSeek feedback never see them. Undoing a window restores them on the next rebuild.
+    import profiling_pause as profiling
+    rows, hidden = profiling.filter_signals(rows, events)
     db.replace_skip_signals(rows)
     return {"segments": len(segs), "signals": len(rows), "inferred": len(inferred),
-            "unknown": len(unknown), "matched": len(matched)}
+            "unknown": len(unknown), "matched": len(matched), "hidden": hidden}
 
 
 # ── policy readers (flag on) ─────────────────────────────────────────────────
@@ -221,7 +227,7 @@ def _recorded_full_plays(since_ms: int, rows: list[dict]) -> dict[str, list[int]
     """Recorded full listens (≥90%) no signal claimed — for clearing demotions."""
     claimed = _claimed(rows)
     out: dict[str, list[int]] = {}
-    for e in db.get_events_since(since_ms):
+    for e in db.get_events_since(since_ms, profiled=True):
         dur, ms = e.get("duration_ms") or 0, e.get("ms_played")
         if (e["track_id"], e["played_at"]) in claimed or ms is None or not dur:
             continue
@@ -298,6 +304,14 @@ def heard_ids(now_ms: int | None = None) -> set[str]:
     for r in db.get_skip_signals_since(now - REBUILD_DAYS * DAY_MS):
         if r["source"] == "sampler" and r["kind"] != "coverage_miss":
             out |= _ids(r)
+    # v2.27: exposures hidden by a profiling pause / ignored playlist were dropped from
+    # skip_signal but still count as HEARD (they must never return as new music)
+    import profiling_pause as profiling
+    mask = profiling.load_mask()
+    if mask:
+        for s in db.get_segments_since(now - REBUILD_DAYS * DAY_MS):
+            if mask.hides(s.get("first_seen") or s["exit_hi"], s["exit_hi"], s.get("context_uri")):
+                out |= {s.get("track_id"), s.get("linked_from")} - {None}
     return out
 
 
@@ -319,7 +333,7 @@ def negative_days(track_id: str, since_ms: int) -> int:
     claimed = _claimed(rows)
     days = {_listening_day(r["at_ms"]) for r in rows
             if track_id in _ids(r) and r["source"] == "sampler" and r["kind"] in SKIP_KINDS}
-    for e in db.get_events_since(since_ms):
+    for e in db.get_events_since(since_ms, profiled=True):
         if e["track_id"] != track_id or (e["track_id"], e["played_at"]) in claimed:
             continue
         dur, ms = e.get("duration_ms") or 0, e.get("ms_played")
@@ -373,7 +387,7 @@ def day_outcomes(version: dict, until_ms: int | None = None) -> dict:
     hi = until_ms or _now_ms()
     lo, hi = version["applied_at"], (hi if end is None else min(hi, end))
     rows = [r for r in db.get_skip_signals_since(lo) if r["at_ms"] < hi]
-    events = [e for e in db.get_events_since(lo) if e["played_at"] < hi]
+    events = [e for e in db.get_events_since(lo, profiled=True) if e["played_at"] < hi]
     names = {tid: (c.get("name") or tid) for tid, c in db.get_cached_tracks(version["tracks"]).items()}
     names.update({tid: n for tid, n in zip(version["tracks"], version.get("names") or []) if n})
     pos_of = {tid: i + 1 for i, tid in enumerate(version["tracks"])}

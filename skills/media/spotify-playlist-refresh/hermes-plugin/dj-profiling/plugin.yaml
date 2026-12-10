@@ -1,0 +1,15 @@
+name: dj-profiling
+label: DJ Hermes profiling
+kind: standalone
+version: 1.0.0
+author: Ham (spotify-playlist-refresh 2.27)
+description: >
+  The /profiling slash command: pause / resume Spotify song profiling for the
+  DJ Hermes playlist (spotify-playlist-refresh), ignore whole playlists, and
+  show the status — without an agent turn or any LLM call. Runs
+  ~/.hermes/scripts/spotify_profiling.py and replies with its one-line answer.
+  Source of truth: ~/.hermes/skills/media/spotify-playlist-refresh/hermes-plugin/dj-profiling/
+  (installed here by copy — re-copy after editing it there).
+requires_hermes: ">=1.0.0"
+provides_tools: []
+provides_hooks: []

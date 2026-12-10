@@ -40,6 +40,12 @@ first for the summary, cron jobs and operations; the detail is in `references/`
 - **Rotation (v2.26, `rotation.py`, `references/rotation.md`):** liked songs
   are hidden only by skips (3 skip days → retired until a full play); loved
   songs are exempt from the affinity ban. Rollback `rotation.enabled: false`.
+- **Profiling pause (v2.27, `profiling_pause.py`):** TASTE readers use
+  `profiled_play_events` / `get_events_since(profiled=True)`; skip inference and
+  the "heard" / known-artist filters stay on raw `play_events`. Hidden plays'
+  `skip_signal` rows are dropped in `rebuild_signals`. State lives in the DB,
+  never config.yaml. Plugin source `hermes-plugin/dj-profiling/` → copy to
+  `~/.hermes/plugins/` + gateway restart after editing.
 - **Skip signals** live only in derived tables (`skip_signal` is rebuilt).
   - Never write synthetic `play_events`.
   - Only the user flips `skip_signals.enabled`.
@@ -51,7 +57,7 @@ first for the summary, cron jobs and operations; the detail is in `references/`
 
 ## Before deploying
 - Run every `scripts/test_*.py` (llm_discovery, skip_signals, rotation,
-  track_name_filters, taste_anchor, new_music_layout, token_refresh) with the venv python.
+  track_name_filters, taste_anchor, new_music_layout, token_refresh, profiling) with the venv python.
 - Drift-guard the live files (sha256) first: other sessions and the
   post-session curator edit skill files.
 - Bump the `version` in `SKILL.md` and add a `CHANGELOG.md` entry.

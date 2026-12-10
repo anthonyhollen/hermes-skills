@@ -90,6 +90,18 @@ call it every run.
   TTL (`DELETE WHERE computed_at < now − 90·86400·1000`). Weekly
   `PRAGMA incremental_vacuum` on Sunday **SGT** (`vacuum_weekday`). Not comparable
   across 2026-09-23 (ms_played migration).
+- **profiling_pause** (v2.27) — `pause_id, start_ms, end_ms` (NULL = until turned on;
+  a future value = automatic resume, no job), `created_at, origin, note`. Written only
+  by `profiling_pause.py` (`/profiling`).
+- **profiling_rule** (v2.27) — `rule_id, kind` (`'context'`), `value` (a playlist /
+  album / artist URI), `label, created_at`; UNIQUE(kind, value).
+- **profiled_play_events** (v2.27, VIEW) — `play_events` minus plays that overlap a
+  pause window (`(played_at − ms_played, played_at]`, `duration_ms` when unknown) or
+  come from an ignored context; same columns, same order. Recreated by `init_db`
+  only when `db.PROFILED_VIEW_SQL` changes. Taste readers use it; skip inference and
+  the "heard" filters read `play_events`. Refresh `run_log.detail.profiling` =
+  `profiling_pause.banner_info()` (`paused, since_ms, until_ms, plays, recent[], rules,
+  inactive_hidden`); `rebuild_signals()` reports `hidden`.
 
 ## config.yaml — what is actually read
 

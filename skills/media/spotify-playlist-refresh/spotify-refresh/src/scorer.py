@@ -59,7 +59,9 @@ def compute_affinity(window_days: int = WINDOW_DAYS, now_ms: int | None = None,
         use_signals = skip_signals.enabled()
 
     # Load events in window
-    events = db.get_events_since(cutoff_ms)
+    # v2.27: plays made while profiling was paused / from an ignored context are hidden
+    # (profiling_pause.py); the derived sampler events come from the already-filtered skip_signal.
+    events = db.get_events_since(cutoff_ms, profiled=True)
     if use_signals:
         overrides, derived = skip_signals.scoring_inputs(cutoff_ms)
         for ev in events:
@@ -146,7 +148,7 @@ def taste_anchor(now_ms: int | None = None, window_days: int | None = None) -> t
     if now_ms is None:
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     window_days = WINDOW_DAYS if window_days is None else window_days
-    last = db.get_last_event_ms()
+    last = db.get_last_event_ms(profiled=True)      # v2.27: a long pause counts as away
     if last is None or last > now_ms - window_days * 86400 * 1000:
         return now_ms, False
     return last, True

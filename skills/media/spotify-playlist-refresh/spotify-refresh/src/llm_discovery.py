@@ -193,7 +193,7 @@ def taste_now(now_ms: int, cfg: dict) -> int:
     silent (away / vacation). Otherwise real now. Keeps the nightly picks seeded
     by the last known taste instead of an empty profile — the playlist itself
     stays on favourites while the listener is away (composer away mode)."""
-    last = db.get_last_event_ms()
+    last = db.get_last_event_ms(profiled=True)      # v2.27: paused listening is not taste
     if last is not None and last <= now_ms - input_days(cfg) * DAY_MS:
         return last
     return now_ms
@@ -474,7 +474,7 @@ def build_profile(now_ms: int | None = None, cfg: dict | None = None, summary: d
     t_score: dict[str, float] = {}
     with db.get_conn() as conn:
         events = conn.execute(
-            "SELECT track_id, played_at, ms_played, duration_ms FROM play_events "
+            "SELECT track_id, played_at, ms_played, duration_ms FROM profiled_play_events "
             "WHERE played_at >= ? AND ms_played IS NOT NULL AND duration_ms > 0",
             (now - input_days(cfg, cfg["profile_window_days"]) * DAY_MS,)).fetchall()
     for tid, played_at, ms, dur in events:
@@ -1925,6 +1925,14 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
             return {"status": "skipped", "batch_id": None, "summary": "inside the 03:00 refresh window"}
         if already_ran(cfg, now):
             return {"status": "skipped", "batch_id": None, "summary": "an ok batch already exists"}
+    if not dry_run:
+        # v2.27: the feedback reads skip_signal — rebuild it so a profiling pause / ignore /
+        # undo issued since the last poll is reflected tonight (DB only, best-effort)
+        try:
+            import skip_signals
+            skip_signals.rebuild_signals()
+        except Exception as e:
+            print(f"⚠️  skip-signal rebuild failed, using the last one: {e}", file=sys.stderr)
     budget = _Budget(cfg["job_budget_s"])
     try:
         fb_summary = feedback_summary(now, cfg)

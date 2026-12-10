@@ -121,7 +121,19 @@ def main():
                     + " — play one to the end to bring it back.")
         if result.get("llm_note"):   # v2.19: DeepSeek supply failed / stale (never model text)
             msg += f"\n\nℹ️ {result['llm_note']}"
-        if result.get("inactive"):   # v2.25: no play in the whole scoring window
+        prof = result.get("profiling") or {}
+        try:                         # v2.27 profiling pause (never costs the banner)
+            import profiling_pause as profiling
+            line = profiling.banner_line(prof)
+            if line:
+                msg += f"\n\n{line}"
+            hidden = profiling.inactive_text(prof, result.get("taste_anchor_ms")) if result.get("inactive") else ""
+        except Exception:
+            hidden = ""
+        if result.get("inactive") and hidden:
+            extra = result.get("history_fill") or 0
+            msg += f"\n\n{hidden}" + (f" ({extra} topped up from your likes history)" if extra else "")
+        elif result.get("inactive"):   # v2.25: no play in the whole scoring window
             t = result.get("taste_anchor_ms")
             when = ""
             if isinstance(t, int):
