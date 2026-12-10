@@ -53,11 +53,13 @@ first for the summary, cron jobs and operations; the detail is in `references/`
   - Restart it after changing a module it imports (`db`, `client`, `skipsig`,
     `skip_signals`, `sampler`, `auth`).
   - Over SSH, run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` first.
+- **Auto-tuner (v2.28, `tuner.py`, `references/supply-and-tuner.md`):** state in
+  spotify.db, not config. Only the user switches `tuner.mode` (shadow → auto); it
+  never touches taste rules or the DeepSeek budget. Undo: `python3 tuner.py revert`.
 - Test posts go to the Discord playground `1501742338639401071` only.
 
 ## Before deploying
-- Run every `scripts/test_*.py` (llm_discovery, skip_signals, rotation,
-  track_name_filters, taste_anchor, new_music_layout, token_refresh, profiling) with the venv python.
+- Run every `scripts/test_*.py` with the venv python.
 - Drift-guard the live files (sha256) first: other sessions and the
   post-session curator edit skill files.
 - Bump the `version` in `SKILL.md` and add a `CHANGELOG.md` entry.

@@ -235,10 +235,18 @@ for t in favs + [pick, heard_pick, pick2]:
 PL = skip_signals.PLAYLIST_URI
 
 
-def listened_version(applied, extra, srcs, reach=3, heard=(), context=PL):
-    vid = version(favs + extra, ["core"] * 5 + srcs, applied)
+tail = tid_("vtail", 0)
+add_track(tail, tail[:8], "artTail")
+
+
+def listened_version(applied, extra, srcs, reach=3, heard=(), context=PL, deep=True):
+    """deep: listening also reached a favourite AFTER the picks (v2.28: only a pick
+    at or before the deepest position reached counts as never reached)."""
+    vid = version(favs + extra + ([tail] if deep else []), ["core"] * 5 + srcs + (["core"] if deep else []), applied)
     for p in range(1, reach + 1):
         signal(favs[p - 1], applied + p * 200_000, "completed", version_id=vid, position=p, context=context)
+    if deep:
+        signal(tail, applied + 20 * 200_000, "completed", version_id=vid, position=6 + len(extra), context=context)
     for t in heard:
         signal(t, applied + 9 * 200_000, "skip", version_id=vid, position=5 + extra.index(t) + 1, context=context)
     return vid
@@ -254,6 +262,12 @@ un = rotation.unreached_pick_ids(now, days=8)
 check("3 listened days, never reached → dropped", pick in un, sorted(un))
 check("days without playing the playlist itself don't count", pick2 not in un)
 check("a reached pick is not dropped", heard_pick not in un)
+pick3 = tid_("pick3", 0)
+add_track(pick3, pick3[:8], "artPick3")
+for d in (5.3, 4.3, 1.3):           # served beyond where listening stopped, on 3 listened days
+    listened_version(now - d * DAY, [pick3], ["llm"], deep=False)
+un = rotation.unreached_pick_ids(now, days=8)
+check("v2.28: a pick beyond the deepest position reached is not dropped", pick3 not in un, sorted(un))
 
 # ── 6. composition ───────────────────────────────────────────────────────────
 print("6. composition")
@@ -299,13 +313,15 @@ out = composer._apply_layout(pool, use_llm=True)
 tpos = [i + 1 for i, t in enumerate(out) if t["source"] == "throwback"]
 check("layout keeps every track", sorted(t["track_id"] for t in out) == sorted(t["track_id"] for t in pool))
 check("throwbacks are interleaved, not at the end", tpos[0] <= 6 and tpos[4] <= 22, tpos)
-check("first 3 positions are favourites", all(t["source"] in ("core", "throwback") for t in out[:3]))
+check("first 2 positions are favourites (v2.28 front layout)",
+      all(t["source"] in ("core", "throwback") for t in out[:composer.FRONT_LEAD]))
 
-_tb = composer.THROWBACK_COUNT
-composer.THROWBACK_COUNT = 0
+_tb = composer._BASE["throwback"]          # v2.28: compose re-derives the counts from _BASE
+composer._BASE["throwback"] = 0
 pl0 = composer.compose_playlist(scores, dry_run=True, library=lib)
-check("throwback: 0 still hides retired songs", retired_old not in {t["track_id"] for t in pl0})
-composer.THROWBACK_COUNT = _tb
+check("throwback: 0 still hides retired songs", retired_old not in {t["track_id"] for t in pl0}
+      and composer.THROWBACK_COUNT == 0, composer.THROWBACK_COUNT)
+composer._BASE["throwback"] = _tb
 
 out2 = composer._apply_layout(pool, use_llm=False)
 tpos2 = [i + 1 for i, t in enumerate(out2) if t["source"] == "throwback"]

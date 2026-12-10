@@ -48,8 +48,49 @@ TOP_ARTISTS_N   = 10   # how many liked artists to iterate for discovery/wildcar
 # wildcards come from the top-10 artists, block order.
 _llm_flag = _llm_cfg.get("enabled", False)
 LLM_ENABLED = _llm_flag if isinstance(_llm_flag, bool) else str(_llm_flag).strip().lower() in ("true", "yes", "on", "1")
-NEW_MUSIC_LAYOUT = _cfg.get("new_music_layout", "block")   # mix | block
+NEW_MUSIC_LAYOUT = _cfg.get("new_music_layout", "block")   # front | mix | block
 MIX_LEAD_CORE    = 3      # mix layout: favourites before the first new song
+# v2.28 front layout (user 2026-12-10): new songs where an in-order listener is
+# fresh and actually gets to — positions FRONT_LEAD+1 … FRONT_WINDOW, one new song
+# then FRONT_SPACING favourites; any left over are spread through the rest.
+_front = _cfg.get("front_layout", {}) or {}
+FRONT_LEAD    = int(_front.get("lead", 2))
+FRONT_WINDOW  = int(_front.get("window", 22))
+FRONT_SPACING = int(_front.get("spacing", 1))
+# Config values; compose_playlist() re-derives the live counts from these plus any
+# applied auto-tuner levers (src/tuner.py) on every run.
+_BASE = {"core": CORE_COUNT, "throwback": THROWBACK_COUNT, "llm": LLM_COUNT, "wildcard": WILDCARD_COUNT,
+         "front_window": FRONT_WINDOW, "spacing": FRONT_SPACING}
+LEVERS: dict = {}         # the tuner levers the last compose applied ({} = config as is)
+
+
+def _apply_levers() -> dict:
+    """Set the section counts / front-layout knobs for this compose: config values,
+    overridden by the auto-tuner's APPLIED levers (tuner.levers() is {} in shadow
+    mode or off). The playlist size never changes: core absorbs the difference."""
+    global CORE_COUNT, THROWBACK_COUNT, LLM_COUNT, WILDCARD_COUNT, FRONT_WINDOW, FRONT_SPACING, LEVERS
+    CORE_COUNT, THROWBACK_COUNT = _BASE["core"], _BASE["throwback"]
+    LLM_COUNT, WILDCARD_COUNT = _BASE["llm"], _BASE["wildcard"]
+    FRONT_WINDOW, FRONT_SPACING = _BASE["front_window"], _BASE["spacing"]
+    lv: dict = {}
+    try:
+        import tuner
+        lv = tuner.levers() or {}
+    except Exception as e:      # the tuner is a bonus — config values on any failure
+        print(f"⚠️  auto-tuner levers unavailable ({type(e).__name__}: {e}); using config", file=sys.stderr)
+        lv = {}
+    if "new" in lv or "throwback" in lv:
+        if "new" in lv:          # ≥ 1 while DeepSeek slots exist (0 would switch to the artist graph)
+            LLM_COUNT = max(1 if _BASE["llm"] > 0 else 0, int(lv["new"]) - WILDCARD_COUNT)
+        if "throwback" in lv:
+            THROWBACK_COUNT = max(0, int(lv["throwback"]))
+        CORE_COUNT = max(0, TARGET_SIZE - DISCOVERY_COUNT - WILDCARD_COUNT - LLM_COUNT - THROWBACK_COUNT)
+    if "front_window" in lv:
+        FRONT_WINDOW = int(lv["front_window"])
+    if "spacing" in lv:
+        FRONT_SPACING = int(lv["spacing"])
+    LEVERS = dict(lv)
+    return LEVERS
 LAST_INFO: dict = {}      # the last compose_playlist's new-music counts / batch status (refresher logs it)
 
 # ── Live version filter ──────────────────────────────────────────────────────
@@ -375,6 +416,11 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
         heard_base = ld.heard_base_sigs(heard_ids)
         rctx = {"known": known, "positive": positive, "cfg": cfg, "last_heard": ld.artist_last_heard(),
                 "now": int(datetime.now(timezone.utc).timestamp() * 1000)}
+        try:                    # v2.28: a liked artist's new release skips the known-artist cool-off
+            rctx["liked"] = set(ld.liked_artists_ranked(rctx["now"], cfg))
+        except Exception:
+            rctx["liked"] = set()
+        scout_min = _parse_release_ms(str(cfg.get("scout_min_release") or "2025-01-01"))
 
         def usable(c: dict, release: bool = False) -> bool:
             # a release by a known artist is OK once they have been unheard for the cool-off
@@ -403,7 +449,8 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
             adjacent = [c for c in group if c.get("fit") == "adjacent" and c.get("tier") != "major"]
             ordered += _spread(close, adjacent) + [c for c in group if c.get("tier") == "major"]
         releases = [c for c in ld.load_candidates("new_release", cfg["new_release_max_age_days"])
-                    if usable(c, release=True) and _parse_release_ms(c.get("release_date", "")) >= cutoff
+                    if usable(c, release=True)
+                    and _parse_release_ms(c.get("release_date", "")) >= (scout_min if c.get("origin") == "scout" else cutoff)
                     and (not c.get("_artist_id") or _primary_artist(c) == c["_artist_id"])]   # not a feature
         releases = _round_robin(_dedupe_tracks(releases), _primary_artist)
         try:
@@ -443,6 +490,17 @@ def _llm_note(n_llm: int, n_wild: int, status: dict) -> str | None:
             f"({reason}); topped up with favourites")
 
 
+def _history_fill(pool: list, picker, hist_ids: list, history_filled: int):
+    """Top up from the last known liked tracks (HISTORY_LIKE_DAYS) — (pool, hist_ids, filled)."""
+    need = TARGET_SIZE - len(pool)
+    hist = db.get_historical_likes(
+        int(datetime.now(timezone.utc).timestamp() * 1000) - HISTORY_LIKE_DAYS * 86400 * 1000,
+        scorer.LIKE_THRESHOLD)
+    hist_ids = [h["track_id"] for h in hist if h["track_id"] not in picker.ids]
+    added = picker.fill(_fetch_track_metadata(hist_ids), need, section_cap=None, source="fallback")
+    return pool + added, hist_ids, history_filled + len(added)
+
+
 def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
                      inactive: bool = False, library: dict | None = None) -> list[dict]:
     """
@@ -457,6 +515,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     retired songs are hidden like the blocklist; never-reached DeepSeek picks are
     dropped; the fallback tops up from the library before the 90-day snapshot.
     """
+    _apply_levers()
     liked    = scorer.get_liked_tracks(affinity_scores)
     neutral  = scorer.get_neutral_tracks(affinity_scores)
     blocked  = set(db.get_blocklist())
@@ -571,6 +630,9 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
             if len(encore) + len(llm) < LLM_COUNT:      # picks ran short: more encores before favourites
                 encore += picker.fill(enc_cands, LLM_COUNT - len(encore) - len(llm), section_cap=1,
                                       source="encore", counts=enc_counts)
+            if len(encore) + len(llm) < LLM_COUNT:      # v2.28: then more new releases / scouted songs
+                wildcard += picker.fill(wild_cands, LLM_COUNT - len(encore) - len(llm), section_cap=1,
+                                        source="wildcard", counts=new_artists)
         else:
             wildcard = picker.fill(wild_cands, WILDCARD_COUNT, source="wildcard")
             encore, llm = [], []
@@ -584,6 +646,10 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         need = TARGET_SIZE - len(pool)
         liked_meta = _fetch_track_metadata([tid for tid, _ in liked if tid not in picker.ids])
         pool += picker.fill(liked_meta, need, section_cap=None, source="fallback")
+    # v2.28: a new-song shortfall is topped up with recent (90-day) favourites before
+    # throwbacks — throwbacks were skipped 39% vs favourites 7% (2–9 Dec 2026).
+    if len(pool) < TARGET_SIZE and not inactive:
+        pool, hist_ids, history_filled = _history_fill(pool, picker, hist_ids, history_filled)
     if len(pool) < TARGET_SIZE and rot_on and lib:
         if inactive:                # away mode: the rotation tops up the last known favourites
             try:
@@ -596,15 +662,8 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
                             section_cap=None, source="throwback")
         pool += added
         history_filled += len(added)
-    if len(pool) < TARGET_SIZE:
-        need = TARGET_SIZE - len(pool)
-        hist = db.get_historical_likes(
-            int(datetime.now(timezone.utc).timestamp() * 1000) - HISTORY_LIKE_DAYS * 86400 * 1000,
-            scorer.LIKE_THRESHOLD)
-        hist_ids = [h["track_id"] for h in hist if h["track_id"] not in picker.ids]
-        added = picker.fill(_fetch_track_metadata(hist_ids), need, section_cap=None, source="fallback")
-        pool += added
-        history_filled += len(added)
+    if len(pool) < TARGET_SIZE and inactive:
+        pool, hist_ids, history_filled = _history_fill(pool, picker, hist_ids, history_filled)
     if len(pool) < TARGET_SIZE:
         need = TARGET_SIZE - len(pool)
         neutral_meta = _fetch_track_metadata([tid for tid, _ in neutral if tid not in picker.ids])
@@ -652,6 +711,8 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         LAST_INFO = {"llm": len(llm), "more_from": sum(1 for t in llm if t.get("_more_from")),
                      "encore": len(encore), "llm_target": LLM_COUNT, "wildcard": len(wildcard),
                      "wildcard_target": WILDCARD_COUNT, "llm_pool": len(llm_cands), "encore_pool": len(enc_cands),
+                     "scouted": sum(1 for t in wildcard if t.get("origin") == "scout"),
+                     "levers": dict(LEVERS), "throwback_target": THROWBACK_COUNT, "front_window": FRONT_WINDOW,
                      "release_pool": len(wild_cands), "batch_status": llm_status.get("status"),
                      "batch_age_h": llm_status.get("age_h"), "layout": NEW_MUSIC_LAYOUT,
                      "note": _llm_note(len(llm) + len(encore), len(wildcard), llm_status)}
@@ -675,7 +736,7 @@ def _apply_layout(pool: list[dict], inactive: bool = False, use_llm: bool = Fals
     if inactive:
         favs = [t for t in pool if t.get("source") == "core"]
         rest = [t for t in pool if t.get("source") != "core"]
-        if NEW_MUSIC_LAYOUT == "mix":
+        if NEW_MUSIC_LAYOUT in ("mix", "front"):   # away mode has no new songs: front = mix
             return favs[:MIX_LEAD_CORE] + _spread(favs[MIX_LEAD_CORE:], rest, lead_extra=True)
         return favs + rest
     if not use_llm:
@@ -688,7 +749,7 @@ def _apply_layout(pool: list[dict], inactive: bool = False, use_llm: bool = Fals
     favs = _spread([t for t in pool if t.get("source") in ("core", "fallback")],
                    [t for t in pool if t.get("source") == "throwback"])
     rest = [t for t in pool if t.get("source") not in fav_src + new_src]
-    if NEW_MUSIC_LAYOUT != "mix":
+    if NEW_MUSIC_LAYOUT not in ("mix", "front"):
         return (favs + [t for t in pool if t.get("source") in ("encore", "llm")]
                 + [t for t in pool if t.get("source") == "wildcard"] + rest)
     # Positions 1–MIX_LEAD_CORE favourites, then every new song (DeepSeek picks
@@ -697,7 +758,41 @@ def _apply_layout(pool: list[dict], inactive: bool = False, use_llm: bool = Fals
     # stores the final order, so skip inference holds.
     new = _spread([t for t in pool if t.get("source") in ("encore", "llm")],   # encores first
                   [t for t in pool if t.get("source") == "wildcard"])
+    if NEW_MUSIC_LAYOUT == "front":
+        return _front_layout(favs, _strongest_first(pool), rest)
     return favs[:MIX_LEAD_CORE] + _spread(favs[MIX_LEAD_CORE:], new + rest, lead_extra=True)
+
+
+_TIER_RANK = {"rookie": 0, "midsize": 1, None: 1, "major": 2}
+
+
+def _strongest_first(pool: list[dict]) -> list[dict]:
+    """The new songs, most likely to be finished first (v2.28): encores (finished
+    before), then DeepSeek picks — more songs by finished artists, then by tier
+    (rookie picks were finished most: 34–40% skipped vs midsize 46–53%, Oct–Nov
+    2026) — with the new releases / scouted songs spread through them."""
+    enc = [t for t in pool if t.get("source") == "encore"]
+    picks = sorted((t for t in pool if t.get("source") == "llm"),
+                   key=lambda t: (0 if t.get("_more_from") else 1, _TIER_RANK.get(t.get("tier"), 1)))
+    return enc + _spread(picks, [t for t in pool if t.get("source") == "wildcard"])
+
+
+def _front_layout(favs: list[dict], new: list[dict], rest: list[dict]) -> list[dict]:
+    """Positions 1–FRONT_LEAD favourites; then one new song + FRONT_SPACING
+    favourites while inside FRONT_WINDOW; new songs left over (and `rest`) are
+    spread through the remaining favourites. 2–9 Dec 2026: positions 5–20 were
+    reached on 86–100% of listening days, 35–40 on 14%; new songs were skipped
+    26–30% as tracks 1–3 of a session vs 45–73% from track 9 on."""
+    lead = max(0, FRONT_LEAD)
+    out, fi, ni = list(favs[:lead]), lead, 0
+    while ni < len(new) and len(out) < FRONT_WINDOW:
+        out.append(new[ni])
+        ni += 1
+        for _ in range(max(0, FRONT_SPACING)):
+            if fi < len(favs) and len(out) < FRONT_WINDOW:
+                out.append(favs[fi])
+                fi += 1
+    return out + _spread(favs[fi:], new[ni:] + rest)
 
 
 def _pick_core_favorites(liked: list[tuple[str, float]]) -> list[dict]:

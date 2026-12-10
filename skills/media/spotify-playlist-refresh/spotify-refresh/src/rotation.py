@@ -394,7 +394,8 @@ def unreached_pick_ids(now_ms: int | None = None, cfg: dict | None = None,
     """DeepSeek picks (playlist source 'llm') left unreached on `unreached_max`
     different listening days on which the listener played the playlist itself
     (an exposure with the playlist as context, or a positional inference) — but
-    never reached the pick. Judged with skip_signals.day_outcomes, the same
+    never reached the pick although listening got past its position (v2.28: a
+    pick beyond the deepest position reached that day is not counted). Judged with skip_signals.day_outcomes, the same
     per-position verdicts as the skip report and `llm_discovery.py stats`. The
     live version is skipped until it is ~a day old (a midday manual refresh must
     not judge a half-listened day). Needs skip signals; never raises."""
@@ -427,10 +428,15 @@ def unreached_pick_ids(now_ms: int | None = None, cfg: dict | None = None,
             if not from_playlist:
                 continue                   # the playlist itself was not played from this version
             section = {p: skip_signals._outcome(x)[0] for p, x in pos.items()}
+            # v2.28: only a pick at or before the deepest position reached counts as
+            # missed — the listener got past it. A pick beyond where listening
+            # stopped kept its slot for nothing, but that is placement, not a
+            # verdict, and dropping it drained a scarce pool (Dec 2026: 3–5 a day).
+            deepest = max((p for p, sec in section.items() if sec != "none"), default=0)
             reached: dict[str, bool] = {}
             for p, (tid, src) in enumerate(zip(v["tracks"], v["sources"]), 1):
                 if src == "llm":
-                    reached[tid] = reached.get(tid, False) or section.get(p) != "none"
+                    reached[tid] = reached.get(tid, False) or section.get(p) != "none" or p > deepest
             day = skip_signals._listening_day(v["applied_at"])
             for tid, ok in reached.items():
                 if not ok:

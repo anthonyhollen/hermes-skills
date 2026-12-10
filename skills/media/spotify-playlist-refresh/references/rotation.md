@@ -92,7 +92,9 @@ session-start grace, stopping playback and wrap-around replays are not skips):
 - Not playing a song never hides it.
 
 **Never-reached DeepSeek picks** — a pick (playlist source `llm`) left unreached
-on `unreached_max` (3) different listening days leaves the pick pool
+on `unreached_max` (3) different listening days — v2.28: only days on which listening
+got past its position (a pick beyond the deepest position reached is placement, not a
+verdict) — leaves the pick pool
 (`composer._llm_candidates(unreached=)`). A day counts only if the playlist
 itself was played from that version (a sampler / recorded play with the playlist
 as context, or a positional inference) and none of the pick's positions has an

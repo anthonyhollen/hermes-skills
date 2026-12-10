@@ -15,15 +15,23 @@ playlist:
   # read live by composer.py
   target_size: 40                       # doubled 2026-07-06 (was 20); ratio preserved
   composition:
-    core: 14                            # v2.26: 24 → 14 current favourites (7-day window) …
-    throwback: 10                       # … + 10 throwbacks: loved songs not played lately (src/rotation.py, user 2026-12-01)
+    core: 18                            # v2.28: 14 → 18 current favourites (7-day window) …
+    throwback: 6                        # … + 6 throwbacks (v2.28: 10 → 6 — 39% skipped vs favourites 7%, 2–9 Dec; user 2026-12-10)
     llm: 12                             # v2.19 (2026-10-06): DeepSeek picks — artists never heard (llm_discovery.py)
     discovery: 0                        # artist-graph discovery; was 12. With llm_discovery.enabled: false
                                         # the llm slots go back to discovery (exact v2.18 behaviour).
-    wildcard: 4                         # was 2; v2.19: new releases (≤30d) of DeepSeek-named similar artists
-  # v2.19: mix = positions 1–3 favourites, then the 16 new songs spread evenly
-  # through the rest (user choice 2026-10-06); block = favourites first, new songs after.
-  new_music_layout: mix
+    wildcard: 4                         # new releases (≤30d) of similar / liked artists + v2.28 fan-playlist scout
+                                        # songs; they also fill DeepSeek slots left empty (before any favourite)
+  # v2.28 (user 2026-12-10): front = new songs where an in-order listener is fresh and gets
+  # to: positions 1–lead favourites, then one new song + `spacing` favourites up to `window`,
+  # leftovers spread through the rest (strongest new songs first). mix = v2.19 (1–3
+  # favourites, new songs spread evenly to 40); block = favourites first. The auto-tuner
+  # (tuner block below) may move window / spacing and the counts when tuner.mode is auto.
+  new_music_layout: front
+  front_layout:
+    lead: 2
+    window: 22                          # Dec 2026: positions ≤ 20 reached on 86–100% of listening days
+    spacing: 1
   constraints:
     max_tracks_per_artist: 3            # per-section cap (core / discovery / wildcard each)
     max_tracks_per_artist_combined: 4   # cap across the merged pool (looser than per-section)
@@ -134,7 +142,7 @@ llm_discovery:
   close_share: 0.7             # ~70% "close" (the listener's lane), ~30% "adjacent"
   max_pick_age_days: 7         # unheard picks stay offerable this long
   new_release_max_age_days: 2  # wildcards come from the latest scan only
-  new_release_artists_max: 60  # artists considered for releases per run (v2.20.3: back to 60 — the 72 h cache makes most free)
+  new_release_artists_max: 80  # artists considered for releases per run (v2.28: 60 → 80 for liked artists; the 72 h cache makes most free)
   release_fetch_max: 30        # … of which at most this many are fetched fresh per run (the rest wait for later nights)
   similar_artist_days: 60      # earlier batches' similar artists are scanned after today's (cap new_release_artists_max)
   release_window_days: 30
@@ -156,9 +164,20 @@ llm_discovery:
   encore_max_days: 4           # … placed as an encore on at most this many listening days
   replay_skip_hours: 12        # a skip this soon after finishing the same song = playlist wrap-around, not a verdict
   positive_release_max: 8      # newest positive artists scanned first for releases (v2.20.3: 15 → 8 — similar artists have the releases)
-  more_from_max_slots: 3       # v2.20.3 (user choice 2026-10-08): ≤ 3 of the 12 llm slots for more songs by finished artists
+  more_from_max_slots: 6       # v2.28 (user 2026-12-10: wider "new"): 3 → 6 of the 12 llm slots for more songs by finished artists
   known_release_cooloff_days: 60   # a heard, non-positive artist's NEW releases may be tried again once unheard this long
   library_list_max: 400        # LIBRARY_ARTISTS in the prompt: heard in the last input_max_days, most recent first
+  # v2.28 supply (user 2026-12-10 — Dec: 1–5 new songs a day; 95% of picks re-named earlier artists)
+  known_suggested_max: 150     # ALREADY_HEARD_ARTISTS: artists DeepSeek named before that you know (count-bounded; 0 = off)
+  liked_artist_days: 90        # liked artists = ≥ liked_min_full_plays full plays in this window: their NEW
+  liked_min_full_plays: 3      # releases are new songs (no known-artist cool-off) …
+  liked_release_max: 20        # … the top this-many scanned for releases after the positive artists
+  scout_enabled: true          # fan-playlist scout: 2025+ songs by unheard artists from public girl-group fan
+                               # playlists (0 DeepSeek tokens; 2 guarded searches + ~12 playlist reads a night)
+  scout_min_release: "2025-01-01"   # past DeepSeek's knowledge
+  scout_searches_per_night: 2
+  scout_playlists_per_night: 3
+  scout_max_tracks: 30
   adaptive:                    # the close/adjacent mix and the daily angle follow the finish rates
     enabled: true
     min_judged: 8              # verdicts per fit (and across angles) before anything moves
@@ -186,6 +205,21 @@ llm_discovery:
     - "bright, high-tempo girl-group songs fans call underrated (Billlie / LIMELIGHT / HOT ISSUE lane)"   # v2.24: was K-R&B and Korean bands (1/8)
     - "girl-crush, hip-hop-leaning acts (XG / BABYMONSTER / KISS OF LIFE lane)"
     - "free choice: Korean acts casual fans don't know"
+
+tuner:
+  # v2.28 auto-tuner (src/tuner.py, run by the 23:30 report wrapper; user 2026-12-10). At most one
+  # bounded lever step a night, only when the 95% range of a section's skip share clears its target.
+  # shadow = report "would change …" and apply nothing; auto = the composer applies the levers
+  # (state in spotify.db, undo: `python3 tuner.py revert` from src/); off = no tuning.
+  mode: shadow
+  evidence_since: "2026-12-11"   # v2.28's first playlist — earlier listening was the starved old composition
+  window_days: 14
+  min_listening_days: 5
+  cooldown_days: 5
+  min_judged: 12
+  new: {min: 8, max: 16, skip_high: 0.50, skip_low: 0.30}
+  throwback: {min: 2, max: 10, skip_high: 0.25, skip_low: 0.10}
+  front_window: {min: 14, max: 30, reach_share: 0.7, min_change: 3}
 
 rotation:
   # v2.26 favourites rotation (src/rotation.py; read live). User 2026-12-01: "the playlist is too

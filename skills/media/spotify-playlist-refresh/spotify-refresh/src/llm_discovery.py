@@ -144,6 +144,27 @@ DEFAULTS = {
     "known_release_cooloff_days": 60, # a heard, non-positive artist's NEW releases may be tried again after this
     "replay_skip_hours": 12,          # a skip this soon after finishing the same song = a replay, not a verdict
     "library_list_max": 400,
+    # v2.28 supply (user 2026-12-10: "both" — wider "new" + a Spotify-side source past the model's cutoff)
+    "liked_artist_days": 90,          # liked artists = full plays (≥ 90%) in this window …
+    "liked_min_full_plays": 3,        # … at least this many; their NEW releases are offered (no cool-off) …
+    "liked_release_max": 20,          # … and the top this-many are scanned for releases after the positive artists
+    "known_suggested_max": 150,       # ALREADY_HEARD_ARTISTS: artists DeepSeek named before that the listener knows
+    "scout_enabled": True,            # fan-playlist scout (scout_new_songs): 2025+ songs by unheard artists, 0 tokens
+    "scout_queries": ["kpop girl group 2026", "kpop girl groups 2025", "5th gen kpop girl groups",
+                      "kpop rookie girl groups", "new kpop girl groups", "kpop girl group b-sides"],
+    "scout_searches_per_night": 2,    # guarded catalogue searches (playlist type) per night
+    "scout_playlists_per_night": 3,   # playlists read per night (playlist reads are not catalogue calls)
+    "scout_pages_per_playlist": 4,    # × 50 items
+    "scout_reread_days": 7,           # a playlist is read again at most this often
+    "scout_min_tracks": 20,           # playlists with fewer items are ignored
+    "scout_min_release": "2025-01-01",  # only songs released on/after this (past DeepSeek's knowledge)
+    "scout_max_tracks": 30,           # resolved scout candidates stored per night
+    # whole-word match (ASCII words) / substring (Korean): "gg" must not match "Biggest", "male" not "female"
+    "scout_include_words": ["girl", "girls", "gg", "ggs", "girlgroup", "girlgroups", "female", "걸그룹", "여자아이돌"],
+    "scout_exclude_words": ["boy", "boys", "male", "bg", "bgs", "boygroup", "boygroups", "coed", "co-ed", "mixed",
+                            "보이그룹", "남자", "jpop", "j-pop", "anime", "ballad", "ballads", "chill", "sleep",
+                            "acoustic", "lofi", "lo-fi", "sad", "slow", "rnb", "r&b", "ost", "drama"],
+    "scout_exclude_title_words": ["ballad", "acoustic", "piano", "lullaby", "slow", "ost", "orchestra", "unplugged"],
     "adaptive": {"enabled": True, "min_judged": 8, "min_per_angle": 5, "close_share_min": 0.5,
                  "close_share_max": 0.85, "feedback_days": 14},
     "core_scene": "lesser-known 4th/5th-generation K-pop girl groups and female soloists, upbeat tracks",
@@ -365,11 +386,39 @@ def artist_last_heard() -> dict[str, int]:
     return out
 
 
+def liked_artists_ranked(now_ms: int | None = None, cfg: dict | None = None) -> list[str]:
+    """v2.28: artists the listener likes — primary artists with at least
+    liked_min_full_plays full plays (≥ 90%) in the last liked_artist_days, most
+    full plays first (ties: most recent). Their NEW releases count as new songs
+    (user 2026-12-10) and skip the known-artist cool-off. Profiled plays only."""
+    cfg = cfg or load_config()
+    now = now_ms or _now_ms()
+    since = now - int(cfg["liked_artist_days"]) * DAY_MS
+    try:
+        with db.get_conn() as conn:
+            rows = conn.execute("SELECT track_id, played_at, ms_played, duration_ms FROM profiled_play_events "
+                                "WHERE played_at >= ? AND ms_played IS NOT NULL AND duration_ms > 0",
+                                (since,)).fetchall()
+    except Exception:
+        return []
+    full = [(tid, at) for tid, at, ms, dur in rows if ms / dur >= 0.9]
+    cached = db.get_cached_tracks(list({tid for tid, _ in full}))
+    score: dict[str, list] = {}
+    for tid, at in full:
+        aids = (cached.get(tid) or {}).get("artist_ids") or []
+        if aids:
+            s = score.setdefault(aids[0], [0, 0])
+            s[0] += 1
+            s[1] = max(s[1], at)
+    n = int(cfg["liked_min_full_plays"])
+    return [a for a, _ in sorted(score.items(), key=lambda kv: (-kv[1][0], -kv[1][1])) if score[a][0] >= n]
+
+
 def release_blocked_artist(aid: str, ctx: dict) -> bool:
     """A known, non-positive artist's new releases are skipped — until they have
     not been heard for known_release_cooloff_days (one early skip shouldn't shut
-    out every future comeback)."""
-    if aid not in ctx["known"] or aid in ctx["positive"]:
+    out every future comeback). v2.28: never a liked artist (ctx['liked'])."""
+    if aid not in ctx["known"] or aid in ctx["positive"] or aid in (ctx.get("liked") or ()):
         return False
     cutoff = ctx["now"] - int(ctx["cfg"]["known_release_cooloff_days"]) * DAY_MS
     return ctx["last_heard"].get(aid, ctx["now"]) > cutoff
@@ -546,7 +595,29 @@ def build_profile(now_ms: int | None = None, cfg: dict | None = None, summary: d
                                 ORDER BY batch_id DESC LIMIT 7)
                ORDER BY batch_id DESC, rank""", (since,))]
     library = library[:int(cfg["library_list_max"])]
-    dns, seen_dns = [], {compact(m) for m in more_from} | {compact(a) for a in library}   # no name twice
+    # v2.28: artists DeepSeek itself named before that the listener now knows (heard
+    # outside the 14-day window, or only skimmed). 95% of December's picks re-named
+    # earlier artists, and 98% of the known-artist rejections were NOT in the
+    # 14-day LIBRARY_ARTISTS list. Bounded by count, so the prompt cannot grow with
+    # the history (positive artists stay open: they are in MORE_FROM).
+    already, seen_lib = [], {compact(m) for m in more_from} | {compact(a) for a in library}
+    max_known = int(cfg.get("known_suggested_max") or 0)
+    if max_known > 0:
+        known_now, positive_now = known_artist_ids(), positive_artist_ids(now_ms=now)
+        with db.get_conn() as conn:
+            named = conn.execute(
+                "SELECT artist_id, MAX(artist), MAX(created_at) AS t FROM llm_pick "
+                "WHERE artist_id IS NOT NULL AND kind IN ('pick', 'similar') "
+                "GROUP BY artist_id ORDER BY t DESC").fetchall()
+        for aid, nm, _ in named:
+            if len(already) >= max_known:
+                break
+            if aid in known_now and aid not in positive_now:
+                nm = names.get(aid) or nm
+                if nm and not jp_artist(aid) and compact(nm) not in seen_lib:
+                    seen_lib.add(compact(nm))
+                    already.append(_clean(nm, 80))
+    dns, seen_dns = [], set(seen_lib)                                                    # no name twice
     for a in recent:
         if compact(a) not in seen_dns:
             seen_dns.add(compact(a))
@@ -557,6 +628,7 @@ def build_profile(now_ms: int | None = None, cfg: dict | None = None, summary: d
         "didnt_work": didnt[:int(cfg["feedback_items_max"])],
         "more_from": more_from[:30],
         "library_artists": library,
+        "already_heard": already,
         "do_not_suggest": dns[:150],
         "feedback_summary": summary if summary is not None else _safe_summary(now, cfg),
     }
@@ -728,7 +800,7 @@ SYSTEM_PROMPT = """You are a K-pop A&R scout choosing new music for ONE listener
 Recommend only songs you are certain exist on Spotify under EXACTLY the title and artist name you give (Spotify's official romanized / English spelling). If you are not sure of an exact title, choose a different song. Never invent songs.
 HARD RULES
 1. Korean music only. No Japanese music of any kind: no J-pop, J-rock, anime or Vocaloid acts, no Japan-based groups, no Japanese-language versions of Korean songs. "origin" must be "KR".
-2. Never suggest an artist listed in LIBRARY_ARTISTS or DO_NOT_SUGGEST. Exception: an artist in MORE_FROM may get ONE different song.
+2. Never suggest an artist listed in LIBRARY_ARTISTS, ALREADY_HEARD_ARTISTS or DO_NOT_SUGGEST. Exception: an artist in MORE_FROM may get ONE different song.
 3. Original studio recordings only: no remix, live, instrumental, sped-up, slowed, acoustic or re-recorded versions; no intros, outros, interludes or skits; no Netflix-series soundtracks; no children's or lullaby music.
 4. One song per artist.
 5. Avoid mega-hits. For the acts in MAJOR_BSIDES_ONLY, and any act with a #1 chart hit, pick fan-favourite b-sides only (title_track false). At least 70% of picks must be rookie or midsize acts.
@@ -839,17 +911,18 @@ def build_messages(profile: dict, cfg: dict, angle: str, close_share: float | No
                    info: dict | None = None) -> list[dict]:
     """The chat messages, held under prompt_chars_max: past it, the oldest
     feedback items go first (down to 10 each), then the oldest names of
-    DO_NOT_SUGGEST and LIBRARY_ARTISTS in turn. `info` gets what was trimmed."""
+    DO_NOT_SUGGEST, LIBRARY_ARTISTS and ALREADY_HEARD_ARTISTS in turn. `info` gets what was trimmed."""
     limit = int(cfg.get("prompt_chars_max") or 0)
     p = dict(profile)
     trimmed: dict[str, int] = {}
-    order = [("didnt_work", 10), ("worked", 10), ("do_not_suggest", 20), ("library_artists", 20)]
+    order = [("didnt_work", 10), ("worked", 10), ("do_not_suggest", 20), ("library_artists", 20),
+             ("already_heard", 20)]
     while True:
         msgs = _messages(p, cfg, angle, close_share)
         if not limit or sum(len(m["content"]) for m in msgs) <= limit:
             break
-        feedback = [(k, f) for k, f in order[:2] if len(p[k]) > f]
-        lists = [(k, f) for k, f in order[2:] if len(p[k]) > f]
+        feedback = [(k, f) for k, f in order[:2] if len(p.get(k) or []) > f]
+        lists = [(k, f) for k, f in order[2:] if len(p.get(k) or []) > f]
         if feedback:
             k, _ = max(feedback, key=lambda kf: len(p[kf[0]]))
         elif lists:
@@ -873,6 +946,7 @@ def _messages(profile: dict, cfg: dict, angle: str, close_share: float | None) -
         "DIDNT_WORK": profile["didnt_work"],
         "FEEDBACK_SUMMARY": profile.get("feedback_summary") or {},
         "LIBRARY_ARTISTS": profile["library_artists"],
+        "ALREADY_HEARD_ARTISTS": profile.get("already_heard") or [],
         "DO_NOT_SUGGEST": profile["do_not_suggest"],
         "MAJOR_BSIDES_ONLY": [_clean(a, 60) for a in (cfg.get("major_bsides_only") or [])],
     }
@@ -889,7 +963,7 @@ def _messages(profile: dict, cfg: dict, angle: str, close_share: float | None) -
         "shares by fit, tier, angle and kind. Lean toward what gets finished, away from what "
         "gets skipped early; small counts are weak evidence.\n"
         f"Then {int(cfg['similar_artists_requested'])} similar_artists — Korean acts (origin KR) not in "
-        "LIBRARY_ARTISTS whose NEW releases this listener would want — each with one real song "
+        "LIBRARY_ARTISTS / ALREADY_HEARD_ARTISTS whose NEW releases this listener would want — each with one real song "
         "of theirs (known_song) so they can be identified.\n"
         "DATA (json):\n" + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     )
@@ -1576,14 +1650,17 @@ def _older_similar_artists(days: int, now_ms: int, labelled_only: bool = False) 
 def release_sources(sim_rows: list[dict], pick_rows: list[dict], ctx: dict, cfg: dict,
                     now: int) -> list[tuple[str, str]]:
     """Artists to scan for new releases, best first: positive artists (their
-    DeepSeek songs got finished; the newest positive_release_max) → today's similar artists → earlier batches'
+    DeepSeek songs got finished; the newest positive_release_max) → liked artists
+    (v2.28, the top liked_release_max) → today's similar artists → earlier batches'
     similar artists (the net widens past the model's cutoff) → today's pick
     artists; capped at new_release_artists_max."""
     names = _artist_names()
     ranked = [a for a in positive_artists_ranked(now_ms=now) if a in ctx["positive"]]
     ranked += sorted(a for a in ctx["positive"] if a not in ranked)
     out, seen = [], set()
+    liked = [a for a in (ctx.get("liked_ranked") or []) if a not in ctx["positive"]]
     for aid, name in ([(a, names.get(a, "")) for a in ranked[:int(cfg["positive_release_max"])]]
+                      + [(a, names.get(a, "")) for a in liked[:int(cfg["liked_release_max"])]]
                       + [(r["artist_id"], (r.get("track") or {}).get("spotify_name") or r["artist"])
                          for r in sim_rows if r["status"] == "resolved"]
                       + _older_similar_artists(cfg["similar_artist_days"], now, labelled_only=taste_active(cfg))
@@ -1720,6 +1797,168 @@ def _releases_of(aid: str, name: str, token: str, market: str, ctx: dict, budget
             else:
                 _take(c, rctx)
             rows.append(row)
+
+
+# ── v2.28 fan-playlist scout ─────────────────────────────────────────────────
+# DeepSeek's knowledge stops around 2024 and, after ~60 nights, it had run out of
+# unheard artists in the lane (95% of December's picks re-named earlier artists).
+# The scout reads public fan-curated girl-group playlists and offers their 2025+
+# songs by artists the listener has never heard, as new-release candidates. Zero
+# DeepSeek tokens. Searches are guarded catalogue calls (2 a night); playlist reads
+# are not catalogue calls but are paced like every job call. The playlist names
+# carry the lane (girl groups = female-led); tempo is unknown, so the skip
+# feedback (report + auto-tuner) judges these songs like any new release.
+
+def _has_word(text: str, words) -> bool:
+    """Whole-word match for ASCII words (so "gg" ≠ "Biggest", "male" ≠ "female"),
+    substring match for non-ASCII (Korean) words."""
+    t = (text or "").lower()
+    for w in words or []:
+        w = str(w).lower().strip()
+        if not w:
+            continue
+        if w.isascii():
+            if re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", t):
+                return True
+        elif w in t:
+            return True
+    return False
+
+
+def _scout_word_ok(name: str, cfg: dict) -> bool:
+    return (_has_word(name, cfg.get("scout_include_words"))
+            and not _has_word(name, cfg.get("scout_exclude_words")))
+
+
+def _scout_total(p: dict) -> int:
+    for k in ("tracks", "items"):
+        v = p.get(k)
+        if isinstance(v, dict) and isinstance(v.get("total"), int):
+            return v["total"]
+    return 0
+
+
+def scout_find_playlists(token: str, cfg: dict, now: int, dry_run: bool = False) -> dict:
+    """Guarded playlist searches (scout_searches_per_night, rotating through
+    scout_queries by day); keeps lane-named public playlists with enough items."""
+    queries = [q for q in (cfg.get("scout_queries") or []) if q]
+    out = {"searches": 0, "found": 0, "errors": 0}
+    if not queries:
+        return out
+    day = int((now + 8 * 3600 * 1000) // DAY_MS)
+    for k in range(int(cfg["scout_searches_per_night"])):
+        q = queries[(day * int(cfg["scout_searches_per_night"]) + k) % len(queries)]
+        r = _paced_get("search?" + urllib.parse.urlencode({"q": q, "type": "playlist", "limit": 10}),
+                       token, cfg["search_gap_s"])
+        out["searches"] += 1
+        if not isinstance(r, dict) or "error" in r:
+            out["errors"] += 1
+            if ((r or {}).get("error") or {}).get("status") == 429 or "local guard" in str(r):
+                break
+            continue
+        for pl in _dicts((r.get("playlists") or {}).get("items")):
+            pid, name = pl.get("id"), pl.get("name") or ""
+            owner = (pl.get("owner") or {}).get("id") or ""
+            if not pid or not _BASE62_22.match(pid) or owner == "spotify":
+                continue                      # editorial playlists are not readable by this app
+            if _scout_total(pl) < int(cfg["scout_min_tracks"]) or not _scout_word_ok(name, cfg):
+                continue
+            if dry_run:
+                out["found"] += 1
+                continue
+            with db.get_conn(timeout=10) as conn:
+                cur = conn.execute("INSERT OR IGNORE INTO scout_playlist (playlist_id, name, owner, total, query, "
+                                   "found_at) VALUES (?,?,?,?,?,?)", (pid, _clean(name, 120), owner,
+                                                                      _scout_total(pl), q, now))
+                out["found"] += cur.rowcount or 0
+    return out
+
+
+def scout_new_songs(token: str, market: str, ctx: dict, budget: "_Budget", dry_run: bool = False) -> tuple[list, dict]:
+    """(rows, info): new_release rows (origin 'scout') from the least recently read
+    scout playlists. Only songs released on/after scout_min_release, by an artist
+    the listener has never heard, passing every guard of a DeepSeek pick
+    (_reject_reason: heard, J-pop, version, output filters, one per artist).
+    MAJOR_BSIDES_ONLY acts and titles with slow / OST markers are skipped (a
+    playlist says neither what is a b-side nor the tempo). A playlist cut off
+    before its first page is not marked read; one that yields nothing on 3 reads
+    (or keeps failing) retires."""
+    cfg = ctx["cfg"]
+    info = {"enabled": _truthy(cfg.get("scout_enabled")), "read": [], "items": 0, "resolved": 0, "filtered": {}}
+    if not info["enabled"]:
+        return [], info
+    now = ctx["now"]
+    try:
+        info.update(scout_find_playlists(token, cfg, now, dry_run))
+    except Exception as e:
+        info["search_error"] = f"{type(e).__name__}: {e}"[:120]
+    min_rel = composer._parse_release_ms(str(cfg["scout_min_release"]))
+    majors = {compact(a) for a in (cfg.get("major_bsides_only") or [])} - {""}
+    with db.get_conn() as conn:
+        pls = conn.execute(
+            "SELECT playlist_id, name FROM scout_playlist WHERE (last_read_at IS NULL OR last_read_at < ?) "
+            "AND NOT (reads >= 3 AND yielded = 0) "                 # dead / barren playlists retire
+            "ORDER BY (last_read_at IS NOT NULL), 1.0 * yielded / MAX(reads, 1) DESC, last_read_at, found_at DESC LIMIT ?",
+            (now - int(cfg["scout_reread_days"]) * DAY_MS, int(cfg["scout_playlists_per_night"]))).fetchall()
+    rows: list[dict] = []
+    fields = "items(item(id,uri,name,duration_ms,is_playable,artists(id,name),album(name,release_date,album_type))),total"
+    for pid, pname in pls:
+        got, attempted = 0, False
+        for page in range(int(cfg["scout_pages_per_playlist"])):
+            if budget.left() < 45 or len(rows) >= int(cfg["scout_max_tracks"]):
+                break
+            attempted = True
+            r = _paced_get(f"playlists/{pid}/items?" + urllib.parse.urlencode(
+                {"market": market, "limit": 50, "offset": 50 * page, "fields": fields}), token, cfg["search_gap_s"])
+            if not isinstance(r, dict) or "error" in r:
+                info["filtered"]["read_error"] = info["filtered"].get("read_error", 0) + 1
+                break
+            items = _dicts(r.get("items"))
+            for x in items:
+                t = x.get("item") if isinstance(x.get("item"), dict) else (x.get("track") if isinstance(x.get("track"), dict) else None)
+                if not t or not t.get("id"):
+                    continue                  # region-blanked (market) or a podcast episode
+                info["items"] += 1
+                t = _sane_track(t)
+                album = t.get("album") or {}
+                if composer._parse_release_ms(album.get("release_date") or "") < min_rel:
+                    info["filtered"]["old"] = info["filtered"].get("old", 0) + 1
+                    continue
+                c = composer._candidate(t, album.get("name", ""), "wildcard")
+                if not c or not c.get("artist_ids"):
+                    continue
+                if _has_word(c.get("name", ""), cfg.get("scout_exclude_title_words")) \
+                        or _has_word(c.get("album_name", ""), cfg.get("scout_exclude_title_words")):
+                    info["filtered"]["slow_word"] = info["filtered"].get("slow_word", 0) + 1
+                    continue                  # no tempo data: drop obvious slow / OST markers
+                if any(compact(n) in majors for n in (c.get("artist_names") or [])):
+                    info["filtered"]["major_act"] = info["filtered"].get("major_act", 0) + 1
+                    continue                  # MAJOR_BSIDES_ONLY acts: b-sides only, and a playlist can't tell
+                c.update(release_date=album.get("release_date") or "", album_type=album.get("album_type") or "",
+                         taste_gate=True, origin="scout", scout_playlist=_clean(pname, 80))
+                why = _reject_reason(c, ctx)
+                if why:
+                    info["filtered"][why] = info["filtered"].get(why, 0) + 1
+                    continue
+                if len(rows) >= int(cfg["scout_max_tracks"]):
+                    break
+                _take(c, ctx)
+                name0 = (c.get("artist_names") or [""])[0]
+                rows.append({"kind": "new_release", "rank": 0, "artist": name0, "title": c["name"],
+                             "norm_key": norm_key(name0, c["name"]), "track": c, "track_id": c["track_id"],
+                             "artist_id": c["artist_ids"][0], "status": "resolved", "reason": None})
+                got += 1
+            if len(items) < 50:
+                break
+        if not attempted:
+            break                             # out of time / quota: leave the rest unread for tomorrow
+        info["read"].append({"name": _clean(pname, 60), "new": got})
+        if not dry_run:
+            with db.get_conn(timeout=10) as conn:
+                conn.execute("UPDATE scout_playlist SET last_read_at=?, reads=reads+1, yielded=yielded+? "
+                             "WHERE playlist_id=?", (now, got, pid))
+    info["resolved"] = len(rows)
+    return rows, info
 
 
 def refresh_artist_names(token: str | None, max_api: int, budget: _Budget | None = None,
@@ -1875,9 +2114,11 @@ def _context(cfg: dict, now: int) -> dict:
     known_names = {compact(names[a]) for a in known - positive if a in names} - {""}
     positive_names = {compact(names[a]) for a in positive if a in names} - {""}
     known_names -= positive_names     # a name shared with a positive artist stays open
+    liked = liked_artists_ranked(now, cfg)
     return {"cfg": cfg, "now": now, "heard_ids": heard, "heard_sigs": heard_sigs, "heard_base": heard_base_sigs(heard),
             "known": known, "positive": positive, "known_names": known_names, "positive_names": positive_names,
             "last_heard": artist_last_heard(),
+            "liked_ranked": liked, "liked": set(liked),
             "blocked": set(db.get_blocklist()), "blocked_names": _blocked_names(cfg),
             "taken_ids": set(), "taken_sigs": set(), "taken_artists": set()}
 
@@ -1962,6 +2203,7 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
         profile = build_profile(profile_now, cfg, fb_summary)
         detail["profile"] = {"favourites": len(profile["favourite_artists"]), "worked": len(profile["worked"]),
                              "didnt_work": len(profile["didnt_work"]), "library": len(profile["library_artists"]),
+                             "already_heard": len(profile.get("already_heard") or []),
                              "more_from": len(profile["more_from"]), "do_not_suggest": len(profile["do_not_suggest"]),
                              "input_days": input_days(cfg)}
         if profile_now != now:
@@ -1999,6 +2241,19 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
             stage_errors["similar"] = f"{type(e).__name__}: {e}"[:200]
         detail["timings"]["resolve_s"] = round(time.monotonic() - t1, 1)
 
+        # v2.28: the fan-playlist scout runs BEFORE the release scan — the release scan
+        # runs until ~30 s are left, and the scout is the only source past the model's
+        # cutoff (2 guarded searches + ~12 paced reads). Its rows are saved after the
+        # release rows (ranked after them → offered after a liked artist's release).
+        scout_rows = []
+        t3 = time.monotonic()
+        try:
+            if budget.left() > 60:
+                scout_rows, detail["scout"] = scout_new_songs(token, market, ctx, budget, dry_run)
+        except Exception as e:
+            stage_errors["scout"] = f"{type(e).__name__}: {e}"[:200]
+        detail["timings"]["scout_s"] = round(time.monotonic() - t3, 1)
+
         t2 = time.monotonic()
         try:
             sources = release_sources(sim_rows, pick_rows, ctx, cfg, now)
@@ -2010,6 +2265,14 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
         detail["timings"]["releases_s"] = round(time.monotonic() - t2, 1)
         detail["release_artists_scanned"] = len(sources)
 
+        try:
+            base = len(rel_rows)
+            for i, r in enumerate(scout_rows, 1):
+                r["rank"] = base + i
+            save(scout_rows)
+        except Exception as e:
+            stage_errors["scout_save"] = f"{type(e).__name__}: {e}"[:200]
+
         if not dry_run and budget.left() > 30:
             try:
                 detail["names_filled"] = refresh_artist_names(token, cfg["name_backfill_per_run"], budget,
@@ -2019,7 +2282,9 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
         n_pick = sum(1 for r in pick_rows if r["status"] == "resolved")
         n_rel = sum(1 for r in rel_rows if r["status"] == "resolved")
         n_sim = sum(1 for r in sim_rows if r["status"] == "resolved")
-        detail["funnel"] = {"pick": _funnel(pick_rows), "similar": _funnel(sim_rows), "new_release": _funnel(rel_rows)}
+        n_scout = len(scout_rows)
+        detail["funnel"] = {"pick": _funnel(pick_rows), "similar": _funnel(sim_rows), "new_release": _funnel(rel_rows),
+                            "scout": n_scout}
         detail["timings"]["total_s"] = round(time.monotonic() - t0, 1)
         known_rej = sum(1 for r in pick_rows if r.get("reason") == "known_artist")
         detail["known_artist_share"] = round(known_rej / max(1, len(pick_rows)), 2)
@@ -2033,7 +2298,8 @@ def run(token: str, force: bool = False, dry_run: bool = False, now_ms: int | No
         if not dry_run:
             _finish_batch(batch_id, status, detail, thinking=None if not parsed else int(parsed["thinking"]))
         summary = (f"batch {batch_id or 'dry-run'} {status}: {len(pick_rows)} picks → {n_pick} usable, "
-                   f"{n_sim} similar artists, {n_rel} new-release tracks, {detail['timings']['total_s']:.0f}s, "
+                   f"{n_sim} similar artists, {n_rel} new-release tracks, {n_scout} scouted, "
+                   f"{detail['timings']['total_s']:.0f}s, "
                    f"${detail['cost_usd']:.4f}")
         if detail.get("llm_error"):
             summary += f" (DeepSeek failed: {detail['llm_error'][:120]})"

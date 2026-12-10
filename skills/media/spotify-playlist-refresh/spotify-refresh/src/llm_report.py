@@ -265,8 +265,44 @@ def build_report(now_ms: int | None = None) -> str:
             out.append(f"-# ⏸ Profiling was off for {profiling.fmt_span(off)} today — songs played then aren't counted.")
     except Exception:
         pass
+    try:                            # v2.28: where the new songs come from, and the auto-tuner
+        out += supply_and_tuner_lines(now)
+    except Exception as e:
+        out.append(f"-# (supply / auto-tune unavailable: {type(e).__name__})")
     out.append("-# Counted: new DeepSeek songs you finished (past 90%) or skipped; stops and pass-throughs aren't.")
     return "\n".join(out)
+
+
+def supply_and_tuner_lines(now: int) -> list[str]:
+    """v2.28: one supply line (the 2026-12 collapse went unseen for weeks: the
+    known-artist warning only reached the discovery job's local log) plus the
+    auto-tuner's lines (its decision, and its supply alarm)."""
+    import tuner
+    sup = tuner.supply(now, tuner.load_config())
+    out = []
+    if sup.get("new_in_playlist"):
+        share = sup.get("known_artist_share")
+        out.append(f"-# New-song supply: today's playlist has {sup['new_in_playlist'][0]} new songs · last night "
+                   f"DeepSeek {sup['picks_usable']} usable picks"
+                   + (f" ({round(100 * share)}% were artists you know)" if isinstance(share, (int, float)) else "")
+                   + f", {sup['releases']} new releases, {sup['scouted']} from fan playlists.")
+    out += tuner.report_lines(now)
+    return out
+
+
+def standalone_lines(now_ms: int | None = None) -> str:
+    """When nothing was judged today (no report), still post an auto-tune change /
+    proposal or a supply alarm — never the quiet "no change" line."""
+    now = now_ms or skip_signals._now_ms()
+    try:
+        import tuner
+        lines = tuner.report_lines(now)
+    except Exception:
+        return ""
+    if not any(not l.startswith("-#") for l in lines):     # only a quiet "no change" → no post
+        return ""
+    when = datetime.fromtimestamp(now / 1000, SGT).strftime("%a %-d %b")
+    return "\n".join([f"## 🎧 DJ Hermes auto-tune — {when}", ""] + lines)
 
 
 if __name__ == "__main__":

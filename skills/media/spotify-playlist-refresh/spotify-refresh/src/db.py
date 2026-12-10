@@ -256,6 +256,41 @@ CREATE TABLE IF NOT EXISTS profiling_rule (
     created_at INTEGER NOT NULL,
     UNIQUE (kind, value)
 );
+
+-- ── v2.28 supply + auto-tuner ───────────────────────────────────────────────────
+-- Fan-curated lane playlists the nightly scout found (llm_discovery.scout); their
+-- 2025+ songs by unheard artists become new-release candidates (no DeepSeek tokens).
+CREATE TABLE IF NOT EXISTS scout_playlist (
+    playlist_id  TEXT PRIMARY KEY,
+    name         TEXT,
+    owner        TEXT,
+    total        INTEGER,
+    query        TEXT,
+    found_at     INTEGER NOT NULL,
+    last_read_at INTEGER,
+    reads        INTEGER NOT NULL DEFAULT 0,
+    yielded      INTEGER NOT NULL DEFAULT 0
+);
+-- Auto-tuner (src/tuner.py): current lever values (key 'levers', JSON) and every
+-- proposal / change with its evidence. Kept here, not in config.yaml, so a tuning
+-- step is not a git commit (config.yaml is tracked by the hermes-skills sync).
+CREATE TABLE IF NOT EXISTS tuner_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT,
+    updated_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS tuner_log (
+    log_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    mode        TEXT NOT NULL,       -- shadow | auto | manual
+    lever       TEXT,                -- new | throwback | front_window | spacing | NULL (no change / alarm)
+    old_value   INTEGER,
+    new_value   INTEGER,
+    applied     INTEGER NOT NULL DEFAULT 0,   -- 1 = the composer uses it (auto / manual)
+    reason      TEXT,
+    metrics     TEXT,                -- JSON evidence
+    reverted_at INTEGER
+);
 """
 
 # Taste readers use this view instead of play_events (profiling_pause.py). A play is

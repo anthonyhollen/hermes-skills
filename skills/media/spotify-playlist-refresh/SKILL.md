@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
-description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (14 current favourites + 10 throwbacks from the loved-songs library + 16 DeepSeek-picked new songs), with sampler-based skip detection (cooldown / demotion / retirement after 3 skip days). Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.27.0
+description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (18 current favourites + 6 throwbacks + 16 new songs: DeepSeek picks, liked artists' new releases, fan-playlist scout finds; front-loaded), sampler-based skip detection (cooldown / demotion / retirement after 3 skip days) and a nightly auto-tuner. Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
+version: 2.28.0
 platforms: [linux]
 prerequisites:
   python: "3.11+"
@@ -83,22 +83,19 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   exempt since v2.26). Baby-sleep /
   category exclusions are dropped before scoring (`references/filters.md`).
 - **Compose (03:00, DB only — no API calls)** — 40 tracks:
-  - **14 current favourites** (`core`, 7-day window) + **10 throwbacks** (loved
-    songs not played lately, v2.26) + 16 new songs: **12 DeepSeek picks** (`llm`,
-    incl. up to 3 `encore` re-plays and 3 "more from" songs) and **4 wildcards**
-    (≤ 30-day releases by DeepSeek-named similar artists);
-  - `mix` layout (1–3 favourites, throwbacks interleaved with the favourites,
-    new songs spread through them);
+  - **18 favourites** (`core`) + **6 throwbacks** + 16 new songs: **12 DeepSeek
+    picks** (`llm`; ≤ 3 `encore`, ≤ 6 "more from") + **4 wildcards** (similar /
+    liked artists' ≤ 30-day releases, fan-playlist scout songs), which also fill
+    empty DeepSeek slots;
+  - `front` layout (v2.28): 1–2 favourites, then new + favourite to position 22,
+    strongest new songs first;
   - every guardrail applied while picking (`_Picker`).
-  Short → `⚠️ n/40` in the banner. The fallback fill (liked → loved library →
-  snapshot likes → neutral → leftovers) runs in **normal mode too**: a `fallback`
-  slot is not evidence of away mode (read `run_log.detail.inactive`).
-- **Rotation (v2.26)** — loved = played to the end on ≥ 2 days, ever.
-  Throwbacks: weighted by full-listen days and idle time, 14-day rest after an
-  unfinished serving. **Hidden only by skips:** 3 skip days since the last full
-  play retire a loved song until it is played to the end (no affinity ban for
-  loved songs). DeepSeek picks never reached on 3 played playlists leave the
-  pool. Rollback `rotation.enabled: false`. → `references/rotation.md`.
+  Short → `⚠️ n/40` in the banner. Fallback fill: liked → 90-day likes →
+  loved library → neutral → leftovers (normal mode too; `run_log.detail.inactive`).
+- **Supply + auto-tuner (v2.28)** → `references/supply-and-tuner.md`.
+- **Rotation (v2.26)** — loved = played to the end on ≥ 2 days. **Hidden only
+  by skips** (3 skip days → retired until a full play). Picks passed over on 3
+  played days leave the pool. Rollback `rotation.enabled: false`. → `references/rotation.md`.
 - **Away mode (v2.25)** — no counted play in the 7-day window (travel, or a
   ≥ 7-day profiling pause): score the last active 7 days (`scorer.taste_anchor`),
   fill all 40 from the last known favourites, **no new music** (90-day snapshot
@@ -120,8 +117,8 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
     angle.
   - Detail: `references/llm-discovery.md`.
 - **DeepSeek skip report (23:30)** — DeepSeek songs' skip share vs the
-  artist-graph benchmark (74% skipped) + last night's tokens. Prints **nothing**
-  on a day with zero DeepSeek verdicts (normal). Checks: `references/troubleshooting.md`.
+  artist-graph benchmark (74% skipped), tokens, supply, auto-tune. Prints
+  **nothing** on a quiet day (no verdicts, no tuner change / alarm). Checks: `references/troubleshooting.md`.
 - **Skip signals** — the resident sampler (`spotify-sampler.service`) measures
   real exposure. User rule: leaving before 90% is a skip. Any skip → a
   3-refresh cooldown; 2 in 14 days → out until a full play; a loved song
@@ -218,6 +215,7 @@ API call.
 | `references/scoring-and-composition.md` | ms_played inference, migration, scoring tables, composition/picker, caching, dry_run, stage budgets, client retry policy |
 | `references/filters.md` | output filters, category + album exclusions, adding a filter, regex/patch pitfalls |
 | `references/profiling.md` | v2.27 profiling pause: why windows, what is hidden / still heard, commands, plugin install, backdating caveats |
+| `references/supply-and-tuner.md` | v2.28: the Dec 2026 supply collapse, wider "new", fan-playlist scout, front layout, auto-tuner (modes, levers, revert) |
 | `references/rotation.md` | v2.26 favourites rotation: why, loved library, throwbacks, retirement, never-reached picks, ops, rollback |
 | `references/schema.md` | SQLite tables, run_log detail shapes, config.yaml (what is / isn't read) |
 | `references/cron-wrappers.md` | cron jobs + IDs, wrapper behavior/output, token source, re-auth, scopes |

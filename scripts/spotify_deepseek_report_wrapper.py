@@ -8,8 +8,10 @@ Rebuilds the derived skip signals (as the digest did, so the 01:20 DeepSeek
 batch learns from the evening's listening), then prints what share of the
 DeepSeek songs the listener skipped — today, per day and since DeepSeek
 started — against the artist-graph discovery benchmark (src/llm_report.py).
-Prints NOTHING when no DeepSeek song was finished or skipped today (empty
-stdout = no message). DB only: no Spotify or DeepSeek calls.
+v2.28: runs the auto-tuner (src/tuner.py) first; its decision and supply alarm
+are part of the report. Prints NOTHING when no DeepSeek song was finished or
+skipped today and the tuner has no change / alarm (empty stdout = no message).
+DB only: no Spotify or DeepSeek calls.
 """
 import os, sys, traceback
 
@@ -27,7 +29,12 @@ def main():
     db.DB_PATH = DB_PATH
     db.init_db()
     skip_signals.rebuild_signals()
-    out = llm_report.build_report()
+    try:        # v2.28 auto-tuner: tonight's step (shadow = proposal only); never costs the report
+        import tuner
+        tuner.run_nightly()
+    except Exception as e:
+        print(f"auto-tuner failed: {type(e).__name__}: {e}", file=sys.stderr)
+    out = llm_report.build_report() or llm_report.standalone_lines()
     if out:
         print(out)
     return 0

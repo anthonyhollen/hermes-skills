@@ -119,6 +119,18 @@ def main():
                     f"{', '.join(retired[:3])}"
                     + (f" (+{len(retired) - 3} more)" if len(retired) > 3 else "")
                     + " — play one to the end to bring it back.")
+        try:                         # v2.28: an auto-tune step applied since last night's report
+            import tuner, db as _db
+            if tuner.load_config()["mode"] != "auto":
+                raise RuntimeError("not auto")      # nothing was applied
+            with _db.get_conn() as conn:
+                rows = conn.execute("SELECT lever, old_value, new_value FROM tuner_log WHERE applied=1 AND "
+                                    "reverted_at IS NULL AND at_ms > ?",
+                                    (int(datetime.now(timezone.utc).timestamp() * 1000) - 6 * 3600 * 1000,)).fetchall()
+            for lever, old, new in rows:
+                msg += f"\n\n🔧 Auto-tune: {tuner._NAMES.get(lever, lever)} {old} → {new} (see last night's report)"
+        except Exception:
+            pass
         if result.get("llm_note"):   # v2.19: DeepSeek supply failed / stale (never model text)
             msg += f"\n\nℹ️ {result['llm_note']}"
         prof = result.get("profiling") or {}

@@ -492,6 +492,11 @@ with db.get_conn() as conn:
 scores = {tid: 3.0 - i * 0.01 for i, tid in enumerate(liked_ids)}
 
 
+# v2.28: these composition checks pin the v2.19 mix layout (still the one-line
+# rollback); the front layout has its own suite (test_new_music_layout.py).
+composer.NEW_MUSIC_LAYOUT = "mix"
+
+
 def compose():
     graph_calls.clear()
     return composer.compose_playlist(scores, dry_run=True)
@@ -879,7 +884,8 @@ check("LAST_INFO reports more_from", composer.LAST_INFO.get("more_from") == 3, c
 mf_pos = [i for i, t in enumerate(llm_mf) if t.get("_more_from")]
 check("more-from picks are interleaved, not first", mf_pos != [0, 1, 2], mf_pos)
 composer._llm_candidates = _lc_orig
-check("prompt limits MORE_FROM picks", "At most 5 picks may be by MORE_FROM" in L.build_messages(prof, LCFG, "x")[1]["content"])
+check("prompt limits MORE_FROM picks", f"At most {int(LCFG['more_from_max_slots']) + 2} picks may be by MORE_FROM"
+      in L.build_messages(prof, LCFG, "x")[1]["content"])
 calls63 = []
 def pg63(endpoint, token, gap_s):
     calls63.append(endpoint)

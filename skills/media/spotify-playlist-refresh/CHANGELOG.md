@@ -1,5 +1,78 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.28.0 — 2026-12-10 (new-song supply, front layout, auto-tuner)
+
+Reported: "since 3 Dec the skip % has been high (87.5%, higher than the old benchmark)
+and the number of DeepSeek songs I listen to per day is low (< 3)" — positioning,
+composition, or just listening less? Plus: "a design that could dynamically adjust
+these levers when the skip % trends up". User decisions the same day: both supply
+fixes, throwbacks 10 → 6, front-load, auto-tuner (shadow first). Analysis and design:
+`references/supply-and-tuner.md`.
+
+- **Root cause: supply, not listening.**
+  - New songs per playlist: 14.3/day in Oct → 3.4 on 2–9 Dec. Usable DeepSeek picks per night:
+    11–15 → 1–5. Wildcards: 0 since ≥ 1 Nov.
+  - DeepSeek re-named earlier artists: 49% → 87% → 95% (lane exhausted).
+  - 98% of known-artist rejections were outside the 14-day LIBRARY_ARTISTS list.
+  - Listening: 129 → 83 min/day (minor).
+  - The 87.5% was 7 of 8; lifetime 45%.
+  - Throwbacks were skipped 39% vs favourites 7%. New songs were skipped more late in a session.
+- **Supply (`llm_discovery.py`):**
+  - Liked artists (≥ 3 full plays in 90 days): their new releases are scanned and skip the
+    known-artist cool-off.
+  - `more_from_max_slots` 3 → 6.
+  - ALREADY_HEARD_ARTISTS: artists DeepSeek named before that you know, count-bounded at 150.
+  - **Fan-playlist scout:** 2025+ songs by unheard artists from public girl-group fan playlists.
+    2 guarded searches a night, `scout_playlist` table, `MAJOR_BSIDES_ONLY` acts skipped, 0 tokens.
+- **Composer:**
+  - 18 favourites / 6 throwbacks / 16 new.
+  - Empty DeepSeek slots are filled with wildcards first.
+  - Fallback: 90-day likes before throwbacks.
+  - **`front` layout:** 1–2 favourites, then new + favourite to position 22, strongest new songs
+    first (`mix` / `block` stay as rollbacks).
+- **Never-reached rule:** only counts a pick at or before the deepest position reached.
+- **Auto-tuner (`src/tuner.py`, new tables `tuner_state` / `tuner_log`):**
+  - Run nightly by the 23:30 report wrapper. One bounded lever a night (new 8–16, throwbacks
+    2–10, front window 14–30, spacing 1–2).
+  - Moves only when the 95% Wilson range clears the target, with ≥ 12 verdicts, a 5-listening-day
+    cooldown, and evidence since `evidence_since` 2026-12-11.
+  - Frozen on little listening or a paused profiling.
+  - `shadow` mode (default) reports "would change"; `auto` applies via `composer._apply_levers`,
+    announced in the report + banner. `tuner.py revert`.
+  - Supply alarm line.
+- **Report:** a nightly new-song supply line plus the tuner's lines. On a day without verdicts, a
+  tuner change / alarm still posts (`standalone_lines`).
+- **Preview on a DB copy (12-10, live scout, dry-run compose):**
+  - 13 lane playlists, 390 items, 22 usable.
+  - Composition 18 / 6 / 2 DeepSeek + 14 scouted, new songs at 3, 5 … 21 + spread.
+  - Prompt 10.2k chars with 136 already-heard names.
+- **Independent review (2 reviewers, 12-10):** no blocking defects; failure isolation confirmed.
+  - **Tuner:**
+    - a revert now restarts the cooldown (it was re-applied the next night);
+    - one step per night even on a rerun;
+    - evidence starts the day after a change;
+    - spacing has its own cooldown;
+    - the supply check is strict (`avg_new < target`);
+    - the window moves ≤ 4 a night and is measured from plays from the playlist only;
+    - shadow mode reports from the config values;
+    - an override is dropped if its config value was edited;
+    - log + lever are written in one transaction;
+    - no supply alarm while away;
+    - LLM_COUNT stays ≥ 1.
+  - **Scout:**
+    - whole-word name matching ("gg" ≠ "Biggest", "male" ≠ "female"), more excluded words;
+    - a title filter for slow / OST markers;
+    - it runs before the release scan;
+    - barren playlists retire, and a playlist cut off before page 1 isn't marked read.
+  - The 03:00 banner checks the tuner mode.
+  - `test_rotation`'s throwback-0 check patches `_BASE` (it had been neutralised by `_apply_levers`).
+  - **Known limit, documented:** scout songs and liked releases carry no tempo / vocal label.
+- **Tests:**
+  - `scripts/test_tuner_supply.py` (new, 54 checks).
+  - The front layout in `test_new_music_layout.py`.
+  - `test_rotation.py`: depth-aware never-reached.
+  - `test_llm_discovery.py`: its composition checks pin the `mix` layout.
+
 ## 2.27.0 — 2026-12-10 (profiling pause: /profiling off | on, ignored playlists)
 
 Requested: "pause Spotify song profiling so that whatever songs I listen to would not be
