@@ -1,0 +1,21 @@
+{
+  "_comment": "Overrides for DEFAULT_CONFIG in scripts/upgrade_monitor.py. Thresholds are documented in SKILL.md.",
+  "alert_channel": "1499972245437550602",
+  "test_channel": "1501742338639401071",
+  "units": ["hermes-gateway", "spotify-sampler", "restartgw-bot"],
+  "cap_days": 8,
+  "smoke": {
+    "extra_paths": [
+      "~/.hermes/hermes-agent",
+      "~/.hermes/scripts/.venv-scripts/lib/python3.11/site-packages",
+      "~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/src",
+      "~/.hermes/plugins/spotify"
+    ],
+    "ignore_modules": ["render_tables"]
+  },
+  "job_overrides": {},
+  "rss_reference_seed": {
+    "_comment": "Gateway RSS (MB) by uptime (h) measured after the v1.0.0 upgrade (2026-12-09/10/24); used until sentinel samples cover the same uptime.",
+    "v1.0.0": [[1, 407], [2, 397], [3, 397], [333, 538]]
+  }
+}
