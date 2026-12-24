@@ -88,6 +88,7 @@ is asked in Discord (see "Unsure path" below). Categorization runs as an ordered
 2. **READ_LATER gate** (`READ_LATER_EMAILS` addresses + `READ_LATER_DOMAINS` domains) → ReadLater
 2b. **READ_LATER sender+subject gate** (`READ_LATER_SUBJECT_RULES`) → ReadLater
 3. **`.gov.sg` gate** (sender *domain* is `gov.sg` or a subdomain) → ReadLater (security/billing → Action), excluding `GOV_AD_SENDERS`
+3a. **Explicit Auto-filed sender gate** (`AUTO_FILED_SENDERS`, 2026-12-24) → Auto-filed (bulk marketing addresses; above the ambiguity and subject-level alert gates)
 4. **Ambiguity gate** → Unsure (two-tier; see below)
 4b. **Subject-level alerts** (2026-09-28): security/billing subject → Action; if not `CATEGORY_PROMOTIONS`:
     renewal subject (`RENEWAL_SUBJECT_RE`, not promo-worded, not `GOV_AD_SENDERS`) → ReadLater, and

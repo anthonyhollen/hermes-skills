@@ -97,6 +97,15 @@ GOV_AD_SENDERS = {
     "edm@experience.nlb.gov.sg": "NLB eDM (marketing blasts)",
 }
 
+# Explicit Auto-filed senders — bulk marketing addresses whose mail is always
+# Auto-filed regardless of wording. Hard gate ABOVE the ambiguity gate and the
+# subject-level security-alert gate. UOB's marketing@edm.uob.com.sg sends
+# scam/phishing-awareness eDMs whose body security words ("phishing", "scam")
+# tripped the ambiguity gate into Unsure (ham, 2026-12-24).
+AUTO_FILED_SENDERS = {
+    "marketing@edm.uob.com.sg": "UOB Singapore eDM marketing",
+}
+
 # Known real people ham corresponds with IRL but whose address the Sent-folder
 # harvest may not capture (e.g. inbound-only, or emailed from another account).
 # Allowlist — zero false-positive risk. Add addresses here as they come up.
@@ -526,6 +535,14 @@ def categorize(msg, body: str) -> str:
         if any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
             return "Action"
         return "ReadLater"
+    # ════════════════════════════════════════════════════════════════════════
+
+    # ══ EXPLICIT AUTO-FILE SENDER GATE (ham, 2026-12-24) ════════════════════
+    # Bulk marketing addresses that are always Auto-filed regardless of
+    # wording. Sits above the ambiguity gate and the subject-level alert gate
+    # so a scam-awareness eDM carrying security words never goes Unsure/Action.
+    if sender in AUTO_FILED_SENDERS:
+        return "Auto-filed"
     # ════════════════════════════════════════════════════════════════════════
 
     # ══ AUTO-REPLY GATE — machine-generated acknowledgement (2026-12-03) ═════

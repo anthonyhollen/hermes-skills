@@ -391,5 +391,22 @@ c = gt.categorize({**other, "subject": "Re: [New Service Order No. 1] screening 
                   "please confirm the appointment")
 check("unlisted sender with order-no reply still Unsure", c == "Unsure", f"got {c!r}")
 
+# ── gate lap 5: explicit auto-file senders (ham, 2026-12-24) ─────────────
+# UOB marketing@edm.uob.com.sg eDMs are always Auto-filed, even when the body
+# carries phishing/security language ("Scam alert: Beware of phishing emails
+# impersonating UOB") that tripped the ambiguity gate into Unsure.
+uob = {"from": "UOB Singapore <marketing@edm.uob.com.sg>", "snippet": "",
+       "labels": ["CATEGORY_PROMOTIONS", "UNREAD", "IMPORTANT", "INBOX"]}
+c = gt.categorize({**uob, "subject": "Scam alert: Beware of phishing emails impersonating UOB (ref: 39832)"},
+                  "We would like to alert our customers to phishing emails impersonating UOB. Never disclose your password or OTP.")
+check("UOB marketing eDM scam-awareness → Auto-filed (not Unsure)", c == "Auto-filed", f"got {c!r}")
+c = cat("UOB Singapore <marketing@edm.uob.com.sg>", "Security alert: phishing", [])
+check("UOB marketing hard gate beats subject-level security alert", c == "Auto-filed", f"got {c!r}")
+c = cat("UOB Singapore <marketing@edm.uob.com.sg>", "Your eStatement/eAdvice is ready for viewing", ["CATEGORY_UPDATES"])
+check("UOB marketing eDM ordinary subject → Auto-filed", c == "Auto-filed", f"got {c!r}")
+# Scope guard: look-alike addresses are NOT covered by the hard gate.
+c = cat("UOB <marketing@uob.com.sg>", "Security alert: unusual activity", ["CATEGORY_PROMOTIONS"])
+check("look-alike uob.com.sg marketing NOT matched (security → Unsure)", c == "Unsure", f"got {c!r}")
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

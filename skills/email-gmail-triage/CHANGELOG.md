@@ -1,5 +1,22 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.1.3 (2026-12-24) — explicit auto-file senders (UOB marketing)
+
+ham: "mark marketing emails from this UOB address as auto-filed in the future." Trigger:
+`UOB Singapore <marketing@edm.uob.com.sg>`, "Scam alert: Beware of phishing emails impersonating
+UOB (ref: 39832)" was deferred as Unsure — `CATEGORY_PROMOTIONS` (strong Auto-filed signal) plus
+body security words ("phishing", "password", "OTP" from the awareness text).
+
+- New `AUTO_FILED_SENDERS` hard gate (3a): exact sender addresses always → **Auto-filed**,
+  placed after the `.gov.sg` gate and **above** the ambiguity gate and subject-level alert gates
+  (so security words in a marketing eDM cannot escalate it to Unsure/Action).
+- Currently `marketing@edm.uob.com.sg` (UOB Singapore eDM marketing). Backtest over stored state:
+  4 emails from this address — 3 already Auto-filed, 1 Unsure (the trigger) → only the trigger flips.
+- Repaired the trigger: `Label_29` added, `INBOX,UNREAD` removed (archived + read); state entry set
+  to `Auto-filed`, original `triaged_at` kept; `unsure_pending` cleared.
+- Tests: gate lap 5 added to `test_gates.py` (scam-awareness case, security-subject hard gate,
+  ordinary subject, look-alike negative); all 4 suites green.
+
 ## Version 2.1.2 (2026-12-04) — human role inbox → ReadLater
 
 ham: "mark these as read later even though the sender comes from generic email address, the content

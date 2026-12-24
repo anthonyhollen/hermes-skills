@@ -9,6 +9,7 @@ This reference documents the rules for debugging categorization issues.
 2. **READ_LATER gate** (`READ_LATER_EMAILS` addresses + `READ_LATER_DOMAINS` domains) → ReadLater
 2b. **READ_LATER sender+subject gate** (`READ_LATER_SUBJECT_RULES`) → ReadLater
 3. **.gov.sg gate** (sender domain `gov.sg` or `*.gov.sg` — a domain test since 2026-09-28; it was a substring test, so `x@iras.gov.sg.phish.xyz` counted) → ReadLater (security/billing → Action), excluding `GOV_AD_SENDERS` which fall through
+3a. **Explicit Auto-filed sender gate** (`AUTO_FILED_SENDERS`, 2026-12-24) → Auto-filed: bulk marketing addresses, hard gate above the ambiguity gate and subject-level alerts
 3b. **Auto-reply gate** (2026-12-03) → Auto-filed: subject starts with a machine auto-reply marker (`AUTO_REPLY_SUBJECT_RE`); sits below VIP/READ_LATER hard gates, above the ambiguity gate
 3c. **Human role inbox** (`READ_LATER_AFTER_AUTOREPLY`, 2026-12-04) → ReadLater (security/billing language → Action); sits below the auto-reply gate, above the ambiguity gate
 4. **Ambiguity gate** → Unsure (two-tier; see *If unsure* below)
@@ -53,6 +54,12 @@ Matched on `normalize_subject()` (lowercase, punctuation → space, so `sign-in`
 - **OCBC transaction alert → ReadLater** (see Read Later above).
 
 Backtest over 1,406 real (from, subject) rows: 17 flips, all intended — 12 security alerts (Google, Yahoo, Reddit, Dropbox, Hilton, Ticketmaster) → Action, 5 renewals (GOMO "plan has renewed", Xiaomi "Token Plan Expiry") → ReadLater.
+
+## Explicit Auto-filed sender gate (gate 3a, 2026-12-24 — ham's decision)
+
+Bulk marketing addresses whose mail is always Auto-filed regardless of wording, short-circuited **above** the ambiguity gate and subject-level alert gates (so security words in the body/text cannot escalate them to Unsure or Action). Trigger: `UOB Singapore <marketing@edm.uob.com.sg>` "Scam alert: Beware of phishing emails impersonating UOB (ref: 39832)" — a `CATEGORY_PROMOTIONS` eDM whose body mentions phishing/password/OTP → security keywords ⇒ Unsure. ham: "mark marketing emails from this UOB address as auto-filed in the future."
+
+Currently: `marketing@edm.uob.com.sg` (UOB Singapore eDM marketing). Exact-address match only (extract_email); look-alikes such as `marketing@uob.com.sg` are unaffected. History backtest: 4 stored emails from this address — 3 already Auto-filed, 1 Unsure (the trigger) → flips only the trigger.
 
 ## Auto-reply gate (gate 3b, 2026-12-03 — ham's decision)
 
