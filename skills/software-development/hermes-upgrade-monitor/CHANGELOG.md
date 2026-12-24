@@ -1,5 +1,11 @@
 # Changelog — hermes-upgrade-monitor
 
+## 1.0.1 — 2026-12-24
+- Fix: "is `hermes update` still running" matched the gateway itself (it is launched as
+  `python -c <code>` whose text mentions "the update"), so a real upgrade would never have armed.
+  Now only a `hermes … update` argument or the updater's `'update','--…` form counts, and the
+  gateway's own pid is skipped. Found by the post-install live check of upgrade_settled().
+
 ## 1.0.0 — 2026-12-24
 - New skill: post-upgrade watch. Crontab sentinel (version-change detection, gateway sampling,
   config/plugin snapshots, scheduler watchdog) + two paused no-agent cron jobs (hourly check,

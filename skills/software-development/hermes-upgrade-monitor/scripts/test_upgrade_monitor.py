@@ -145,6 +145,14 @@ class Pure(unittest.TestCase):
         self.assertTrue(um.is_weekly({"schedule": {"kind": "interval"}}))
         self.assertFalse(um.is_weekly({"schedule": {"kind": "once"}}))
 
+    def test_update_cmdline_detection(self):
+        self.assertTrue(um.is_update_cmdline(["/home/amh/.hermes/hermes-agent/.hermes/bin/hermes", "update", "--yes"]))
+        self.assertTrue(um.is_update_cmdline(["python3", "-I", "-c", "import x; main(['hermes_cli','update','--yes'])"]))
+        self.assertFalse(um.is_update_cmdline(["python3", "-c", "import hermes\n# launch again once the update that owns it finishes"]))
+        self.assertFalse(um.is_update_cmdline(["apt", "update"]))
+        self.assertFalse(um.is_update_cmdline(["/usr/bin/python3", "upgrade_monitor.py", "update"]))
+        self.assertFalse(um.is_update_cmdline(["hermes", "cron", "list"]))
+
     def test_ref_at_interpolates(self):
         ref = [[1, 400], [3, 400], [333, 540]]
         self.assertEqual(um.ref_at(ref, 0.5), 400)

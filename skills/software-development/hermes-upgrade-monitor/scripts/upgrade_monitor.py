@@ -43,7 +43,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(SKILL_DIR, "config.json")
 
@@ -700,16 +700,31 @@ def gateway_info(cfg):
     return info
 
 
-def update_running():
+_UPDATER_ARGS = re.compile(r"""['"]update['"]\s*,\s*['"]--""")
+
+
+def is_update_cmdline(argv):
+    """argv (list) of a running `hermes update`: the CLI (`hermes ... update ...` as its own
+    argument) or the detached updater (`python3 -I -c ... 'update','--yes'`). Not a process whose
+    inline code merely mentions the word (the gateway is started as `python -c <code>`)."""
+    joined = " ".join(argv)
+    if "upgrade_monitor" in joined or "hermes" not in joined:
+        return False
+    if "update" in argv[1:] and any("hermes" in os.path.basename(x) for x in argv[:3]):
+        return True
+    return any(_UPDATER_ARGS.search(x) for x in argv)
+
+
+def update_running(skip_pids=()):
     for d in glob.glob("/proc/[0-9]*"):
+        if int(os.path.basename(d)) in skip_pids:
+            continue
         try:
             with open(d + "/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+                argv = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
         except OSError:
             continue
-        if "upgrade_monitor" in cmd or "hermes" not in cmd:
-            continue
-        if re.search(r"(^|\s)update(\s|$)", cmd) or "'update'" in cmd:
+        if argv and is_update_cmdline(argv):
             return True
     return False
 
@@ -1784,12 +1799,12 @@ def trigger_run(cfg, job_id):
 
 
 def upgrade_settled(cfg, cur):
-    if update_running():
+    gw = gateway_info(cfg)
+    if update_running(skip_pids=(gw.get("pid") or 0, os.getpid())):
         return False, "the update is still running"
     m = update_markers()
     if m:
         return False, "the update looks unfinished (%s)" % ", ".join(os.path.basename(p) for p in m)
-    gw = gateway_info(cfg)
     if not gw.get("active") or not gw.get("start"):
         return False, "the gateway isn't running"
     moved = cur.get("head_moved_at") or 0

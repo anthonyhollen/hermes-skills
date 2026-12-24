@@ -1,7 +1,7 @@
 ---
 name: hermes-upgrade-monitor
 category: software-development
-version: 1.0.0
+version: 1.0.1
 description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted, and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
 author: ham
 triggers:
