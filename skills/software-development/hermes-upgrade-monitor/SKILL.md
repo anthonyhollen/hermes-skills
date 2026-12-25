@@ -1,7 +1,7 @@
 ---
 name: hermes-upgrade-monitor
 category: software-development
-version: 1.0.1
+version: 1.1.0
 description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted, and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
 author: ham
 triggers:
@@ -61,6 +61,13 @@ monitor.log, sentinel.log). Not mirrored to git.
    At most 10 lines per check; the rest follow next hour. 23:30: always posts while armed.
    A new error-looking output line, once reported, is learned for that job, so a benign new line
    doesn't keep the job from counting as clean.
+
+   **Layout:** every message is a Discord embed in the same tile style — a row of small inline tiles
+   (e.g. 👀 Watching · ⏳ Ends by · 🧪 Pre-flight; 🧭 Coverage · 📆 Day · 📋 Next summary), then issues
+   grouped under emoji headers (❌ Failed or stuck · 🤫 Silent failures · 🧪 Pre-flight · 📜 Hermes
+   logs · 🐢 Performance · 🖥️ System · ⚙️ Monitor), each line `🔴 **Job** · what happened`. The 23:30
+   summary opens with six tiles (🏃 Runs today · 🧭 Coverage · 🚨 Open issues · 🤖 LLM today · 💾 Host ·
+   🔄 Restarts); sentinel posts are a red 🚨 embed.
 
    **Delivery:** every post goes through the bot's REST API (to #alerts; #playground for a test
    watch), so alerts don't depend on the Hermes delivery path being monitored. If a post fails,

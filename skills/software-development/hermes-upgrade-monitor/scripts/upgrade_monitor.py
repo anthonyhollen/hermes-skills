@@ -43,7 +43,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(SKILL_DIR, "config.json")
 
@@ -1865,61 +1865,106 @@ def watchdog(st, cfg, jobs, now):
 
 # ---------------------------------------------------------------- messages
 
-def start_notice(st, cfg, now):
+CATEGORIES = [
+    ("❌ Failed or stuck", ("fail", "delivery", "overdue", "stuck", "update")),
+    ("🤫 Silent failures", ("missed", "silent", "short", "marker", "newerr")),
+    ("🧪 Pre-flight", ("import",)),
+    ("📜 Hermes logs", ("log", "lograte")),
+    ("🐢 Performance", ("slow", "late", "rss", "rss_slope", "cpu", "tokens")),
+    ("🖥️ System", ("disk", "mem", "svc_down", "svc_restart")),
+    ("⚙️ Monitor", ("monitor",)),
+]
+
+
+def tile(name, value):
+    return {"name": name[:250], "value": (str(value) or "—")[:1024], "inline": True}
+
+
+def issue_line(f, with_since=False):
+    """'🔴 **Gmail Hourly Triage** · the 14:00 run failed (…)' — the subject in bold."""
+    title = f["title"]
+    head, sep, rest = title.partition(": ")
+    text = "**%s** · %s" % (head, rest) if sep and len(head) <= 60 else title
+    if f.get("count", 1) > 1 and f.get("kind") in ("log", "fail", "missed"):
+        text += " (×%d)" % f["count"]
+    if f.get("resolved_at"):
+        text += " · ✅ cleared %s" % hhmm(f["resolved_at"])
+    elif with_since:
+        text += " · since %s" % dshort(f["first_seen"])
+    return "%s %s" % (EMOJI[f["sev"]], text)
+
+
+def grouped_fields(findings, with_since=False):
+    """(issue fields — one per category, serious first inside each —, the findings actually shown)."""
+    fields, used, shown = [], set(), []
+    for name, kinds in CATEGORIES + [("🔍 Other", None)]:
+        fs = [f for f in findings if id(f) not in used and (kinds is None or f.get("kind") in kinds)]
+        if not fs:
+            continue
+        used.update(id(f) for f in fs)
+        fs.sort(key=lambda f: (-SEV_RANK[f["sev"]], f.get("first_seen") or 0))
+        lines = [issue_line(f, with_since) for f in fs]
+        fields.append(field(name, lines))
+        shown += fs[:fit_count(lines)]
+    return fields, shown
+
+
+def spacer():
+    return {"name": "\u200b", "value": "\u200b", "inline": False}
+
+
+def start_embed(st, cfg, now, alerts):
     w = st["watch"]
     weekly, monthly, _, _ = coverage_info(w, load_jobs(), cfg)
     tag = "[TEST] " if w.get("test") else ""
     if w.get("prev"):
-        head = "%s🔁 Post-upgrade watch restarted: Hermes %s → %s (code switched %s; the %s watch was on day %d)" % (
-            tag, w["prev"]["to_version"], w["to_version"], hhmm(w["watch_start"]), w["prev"]["to_version"], w["prev"]["day"])
+        title = "%s🔁 Post-upgrade watch restarted" % tag
+        desc = "**Hermes %s → %s**\nThe %s watch was on day %d; this one starts over." % (
+            w["prev"]["to_version"], w["to_version"], w["prev"]["to_version"], w["prev"]["day"])
     elif w.get("reason") == "manual":
-        head = "%s🔎 Post-upgrade watch started by hand on Hermes %s" % (tag, w["to_version"])
+        title = "%s🔎 Post-upgrade watch started by hand" % tag
+        desc = "**Hermes %s**" % w["to_version"]
     else:
-        head = "%s🔎 Post-upgrade watch started: Hermes %s → %s (code switched %s)" % (
-            tag, w["from_version"], w["to_version"], hhmm(w["watch_start"]))
-    lines = [head, "Watching %d jobs that run at least weekly until each has had a clean run — %d days at most (until %s)."
-             % (len(weekly), cfg["cap_days"], dshort(w["cap_at"]))]
-    if monthly:
-        lines.append("Monthly jobs, import-checked only: %s." % ", ".join(j.get("name") or j["id"] for j in monthly))
-    pre = []
-    sm = w.get("smoke")
-    if sm:
-        pre.append("imports OK for %d/%d job scripts" % (sm["ok"], sm["total"]) if not sm["bad"]
-                   else "imports OK for %d/%d job scripts (failures below)" % (sm["ok"], sm["total"]))
+        title = "%s🔎 Post-upgrade watch started" % tag
+        desc = "**Hermes %s → %s**\nCode switched at %s" % (w["from_version"], w["to_version"], hhmm(w["watch_start"]))
+        gs = w.get("coverage_start")
+        if gs and gs > w["watch_start"] + 30:
+            desc += " · gateway back at %s" % hhmm(gs)
+    sm = w.get("smoke") or {}
     pf = w.get("perf") or {}
-    if pf.get("rss"):
-        pre.append("gateway %d MB, %d threads, up %s" % (pf["rss"], pf.get("threads") or 0, fmt_dur((pf.get("up_h") or 0) * 3600)))
-    if pre:
-        lines.append("Pre-flight: " + " · ".join(pre))
+    fields = [tile("👀 Watching", "**%d** weekly jobs\nuntil each runs cleanly" % len(weekly)),
+              tile("⏳ Ends by", "**%s**\n%d-day cap" % (dshort(w["cap_at"]), cfg["cap_days"])),
+              tile("🧪 Pre-flight", "%s imports %d/%d\n🧠 gateway %s MB" % (
+                  "✅" if not sm.get("bad") else "❌", sm.get("ok", 0), sm.get("total", 0),
+                  int(pf["rss"]) if pf.get("rss") else "?"))]
+    if monthly:
+        fields.append(field("📅 Monthly jobs · import-checked only", ["• %s" % (j.get("name") or j["id"]) for j in monthly]))
     if w.get("changes"):
-        ch = w["changes"]
-        lines.append("Changed with the upgrade: " + "; ".join(ch[:6]) + (" (+%d more in the summary)" % (len(ch) - 6) if len(ch) > 6 else ""))
-    lines.append("Silent unless something needs you · summary daily at 23:30.")
-    return lines
+        fields.append(field("🔧 Changed with the upgrade", ["• %s" % c for c in w["changes"]]))
+    if alerts:
+        fields.append({"name": "🚨 Needs a look right away", "value": "\u200b", "inline": False})
+        fields += grouped_fields(alerts)[0]
+    color = COLORS["red"] if any(f["sev"] == "red" for f in alerts) else (COLORS["amber"] if alerts else COLORS["blue"])
+    return {"title": title, "description": desc, "color": color, "fields": budget_fields(fields),
+            "footer": {"text": "🔕 Silent unless something needs you · 📋 summary daily at 23:30"},
+            "timestamp": iso_utc(now)}
 
 
-def alert_lines(st, alerts, cfg, now, first):
+def alert_embed(st, alerts, cfg, now):
     w = st["watch"]
-    th = cfg["thresholds"]
-    if not alerts:
-        return []
     reds = sum(1 for f in alerts if f["sev"] == "red")
-    if first:
-        lines = ["Needs a look right away:"]
-    else:
-        lines = ["%s%s Post-upgrade watch · Hermes %s · day %d — %d new issue%s" % (
-            "[TEST] " if w.get("test") else "", "🔴" if reds else "🟡", w["to_version"], day_n(w, now),
-            len(alerts), "" if len(alerts) == 1 else "s")]
-    for f in alerts[:th["max_alert_lines"]]:
-        cnt = " (×%d)" % f["count"] if f.get("count", 1) > 1 and f["kind"] in ("log", "fail", "missed") else ""
-        cleared = " — cleared %s" % hhmm(f["resolved_at"]) if f.get("resolved_at") else ""
-        lines.append("%s %s%s%s" % (EMOJI[f["sev"]], f["title"], cnt, cleared))
-    if len(alerts) > th["max_alert_lines"]:
-        lines.append("+%d more — in the next hourly check" % (len(alerts) - th["max_alert_lines"]))
-    if not first:
-        weekly, _, cov, _ = coverage_info(w, load_jobs(), cfg)
-        lines.append("Coverage %d/%d weekly jobs · summary at 23:30" % (len(cov), len(weekly)))
-    return lines
+    weekly, _, cov, _ = coverage_info(w, load_jobs(), cfg)
+    title = "%s%s Post-upgrade watch · %d new issue%s" % ("[TEST] " if w.get("test") else "", "🔴" if reds else "🟡",
+                                                         len(alerts), "" if len(alerts) == 1 else "s")
+    fields = grouped_fields(alerts)[0]
+    fields += [spacer(),
+               tile("🧭 Coverage", "**%d/%d** weekly jobs" % (len(cov), len(weekly))),
+               tile("📆 Day", "**%d** of ≤%d" % (day_n(w, now), cfg["cap_days"])),
+               tile("📋 Next summary", "**23:30**")]
+    return {"title": title, "description": "Hermes **%s** · checked %s" % (w["to_version"], hhmm(now)),
+            "color": COLORS["red"] if reds else COLORS["amber"], "fields": budget_fields(fields),
+            "footer": {"text": "Each issue is reported once · it re-alerts only if it gets worse or comes back"},
+            "timestamp": iso_utc(now)}
 
 
 def _perf_lines(w, bl, runs, cfg, jmap):
@@ -1993,57 +2038,56 @@ def build_eod(st, bl, cfg, now):
     runs = [r for r in w["runs"] if r["end"] >= day0]
     bad = [r for r in runs if not r["clean"]]
     weekly, monthly, cov, todo = coverage_info(w, jobs, cfg)
-    open_f, issue_lines, issue_refs = _issue_lines(w, day0)
+    open_f, _, issue_refs = _issue_lines(w, day0)
     worst = "red" if any(f["sev"] == "red" for f in open_f) else ("amber" if open_f else "green")
     n = len(open_f)
-    desc = {"green": "🟢 Nothing needs your attention today.",
-            "amber": "🟡 %d open issue%s to look at." % (n, "" if n == 1 else "s"),
-            "red": "🔴 %d open issue%s, including serious ones." % (n, "" if n == 1 else "s")}[worst]
-    fields = []
-    lines = ["%d runs · %d clean · %d with issues" % (len(runs), len(runs) - len(bad), len(bad))]
-    for r in bad[:6]:
-        later = any(x["job"] == r["job"] and x["clean"] and x["end"] > r["end"] for x in w["runs"])
-        lines.append("• %s %s — %s%s" % (jname(jmap, r["job"]), hhmm(r["t"]),
-                                         ", ".join(KIND_WORDS.get(k, k) for k in r["kinds"]) or r["status"],
-                                         " (ran cleanly later)" if later else ""))
-    fields.append(field("Jobs today", lines))
-    lines = ["%d/%d weekly jobs have run cleanly since the upgrade" % (len(cov), len(weekly))]
+    desc = {"green": "🟢 **Nothing needs your attention today.**",
+            "amber": "🟡 **%d open issue%s to look at.**" % (n, "" if n == 1 else "s"),
+            "red": "🔴 **%d open issue%s, including serious ones.**" % (n, "" if n == 1 else "s")}[worst]
+    desc += "\nHermes %s → **%s** · upgraded %s" % (w.get("from_version"), w["to_version"], dshort(w["watch_start"]))
+    tt, tb = w.get("tokens_today") or {}, (bl or {}).get("tokens") or {}
+    s = w.get("sys") or {}
+    restarts = [f for f in w["findings"].values() if f.get("kind") in ("svc_restart", "svc_manual", "svc_down")]
+    fields = [tile("🏃 Runs today", "**%d**\n%s" % (len(runs), "all clean ✅" if not bad else "%d clean · %d ⚠️" % (len(runs) - len(bad), len(bad)))),
+              tile("🧭 Coverage", "**%d/%d**\nweekly jobs done" % (len(cov), len(weekly))),
+              tile("🚨 Open issues", "**%d**\n%s" % (n, "none ✅" if not n else "see below")),
+              tile("🤖 LLM today", "**%s** tokens · $%.3f\nusual ~%s/day" % (fmt_num(tt.get("tok")), tt.get("usd") or 0, fmt_num(tb.get("tok_mean")))),
+              tile("💾 Host", "%s GB disk free\n%s GB RAM free" % ("%.1f" % s["disk_gb"] if s.get("disk_gb") is not None else "?",
+                                                                 "%.1f" % ((s.get("mem_mb") or 0) / 1024.0))),
+              tile("🔄 Restarts", "%d since upgrade\n%s" % (sum(1 for f in restarts if f["kind"] != "svc_down"),
+                                                         "⚠️ a service is down" if any(f["kind"] == "svc_down" and not f.get("resolved_at") for f in restarts) else "services up ✅"))]
+    if bad:
+        lines = []
+        for r in bad[:6]:
+            later = any(x["job"] == r["job"] and x["clean"] and x["end"] > r["end"] for x in w["runs"])
+            lines.append("• **%s** %s · %s%s" % (jname(jmap, r["job"]), hhmm(r["t"]),
+                                                ", ".join(KIND_WORDS.get(k, k) for k in r["kinds"]) or r["status"],
+                                                " · ✅ ran cleanly later" if later else ""))
+        fields.append(field("⚠️ Runs with problems today", lines))
+    gf, shown = grouped_fields(issue_refs, with_since=True)
+    if gf:
+        fields.append(spacer())
+        fields += gf
+    w["_eod_shown"] = shown
     todo.sort(key=lambda j: parse_ts(j.get("next_run_at")) or 9e18)
     if todo:
-        lines.append("Still to run: " + ", ".join("%s (%s)" % (j.get("name"), dshort(parse_ts(j.get("next_run_at")))) for j in todo[:8])
-                     + (" +%d more" % (len(todo) - 8) if len(todo) > 8 else ""))
+        fields.append(field("⏭️ Still to run cleanly", ["• %s · %s" % (j.get("name"), dshort(parse_ts(j.get("next_run_at")))) for j in todo]))
     if monthly:
         bad_imports = set((w.get("smoke") or {}).get("bad") or [])
-        lines.append("Monthly, import-checked: " + ", ".join(
-            "%s (%s, next %s)" % (j.get("name"), "imports FAILED" if j.get("name") in bad_imports else "imports OK",
-                                  dshort(parse_ts(j.get("next_run_at")))) for j in monthly))
-    fields.append(field("Coverage", lines))
-    fields.append(field("Issues", issue_lines or ["None"]))
-    w["_eod_shown"] = issue_refs[:fit_count(issue_lines)]
-    fields.append(field("Performance", _perf_lines(w, bl, runs, cfg, jmap)))
-    fields.append(field("Hermes logs", _log_lines(w)))
-    tt, tb = w.get("tokens_today") or {}, (bl or {}).get("tokens") or {}
-    fields.append(field("LLM usage", ["Today %s tokens, $%.3f (%d session%s) · before the upgrade ~%s tokens, $%.3f a day" % (
-        fmt_num(tt.get("tok")), tt.get("usd") or 0, tt.get("sessions") or 0, "" if tt.get("sessions") == 1 else "s",
-        fmt_num(tb.get("tok_mean")), tb.get("usd_mean") or 0)]))
-    s = w.get("sys") or {}
-    sysl = []
-    if s.get("disk_gb") is not None:
-        sysl.append("Disk %.1f GB free · RAM %.1f GB available" % (s["disk_gb"], (s.get("mem_mb") or 0) / 1024.0))
-    rest = [f["title"] for f in w["findings"].values() if f.get("kind") in ("svc_restart", "svc_manual", "svc_down")]
-    sysl.append("Service restarts: " + ("; ".join(rest) if rest else "none since the upgrade"))
-    for ev in w.get("events") or []:
-        if ev["t"] >= day0:
-            sysl.append("Sentinel %s: %s at %s" % ("alert" if ev["state"] == "alerted" else "recovered", ev["kind"], hhmm(ev["t"])))
-    fields.append(field("System", sysl))
+        fields.append(field("📅 Monthly · import-checked", ["• %s · %s · next %s" % (
+            j.get("name"), "❌ imports" if j.get("name") in bad_imports else "✅ imports", dshort(parse_ts(j.get("next_run_at")))) for j in monthly]))
+    fields.append(field("⚡ Performance", ["• " + x for x in _perf_lines(w, bl, runs, cfg, jmap)]))
+    fields.append(field("📜 Hermes logs", ["• " + x if not x.startswith("•") else x for x in _log_lines(w)]))
     other = []
     if not w.get("eod_count") and w.get("changes"):
         other += w["changes"]
     other += [f["title"] for f in w["findings"].values()
               if f.get("sev") == "info" and f.get("kind") not in ("svc_manual",) and (f.get("last_seen") or 0) >= day0]
+    other += ["Sentinel %s · %s at %s" % ("alert" if ev["state"] == "alerted" else "recovered", ev["kind"], hhmm(ev["t"]))
+              for ev in w.get("events") or [] if ev["t"] >= day0]
     if other:
-        fields.append(field("Other observations", other))
-    return {"title": "%s📋 Post-upgrade watch · Hermes %s · day %d" % ("[TEST] " if w.get("test") else "", w["to_version"], day_n(w, now)),
+        fields.append(field("🔍 Other observations", ["• " + x for x in other]))
+    return {"title": "%s📋 Post-upgrade watch · day %d" % ("[TEST] " if w.get("test") else "", day_n(w, now)),
             "description": desc, "color": COLORS[worst], "fields": budget_fields(fields),
             "footer": {"text": "Ends when every weekly job has run cleanly — %s at the latest · upgrade-monitor %s" % (dshort(w["cap_at"]), VERSION)},
             "timestamp": iso_utc(now)}
@@ -2057,44 +2101,48 @@ def build_wrapup(st, bl, cfg, now, why):
     runs = w["runs"]
     raised = [f for f in w["findings"].values() if f.get("sev") in ("amber", "red")]
     still = [f for f in raised if not f.get("resolved_at") and f.get("kind") != "log"]
-    took = fmt_dur(now - w["watch_start"])
     tag = "[TEST] " if w.get("test") else ""
     if why == "all":
-        title = "%s✅ Post-upgrade watch complete · Hermes %s" % (tag, w["to_version"])
-        desc = ("All %d weekly jobs ran cleanly within %s of the upgrade. Monitoring is paused and switches on again "
-                "at the next Hermes upgrade." % (len(weekly), took))
+        title = "%s✅ Post-upgrade watch complete" % tag
+        desc = "**Hermes %s → %s**\nAll %d weekly jobs ran cleanly. Monitoring is paused until the next upgrade." % (
+            w.get("from_version"), w["to_version"], len(weekly))
     else:
-        title = "%s⏹️ Post-upgrade watch ended at the %d-day cap · Hermes %s" % (tag, cfg["cap_days"], w["to_version"])
-        desc = ("%d/%d weekly jobs ran cleanly; not yet: %s. Monitoring is paused and switches on again at the next "
-                "Hermes upgrade." % (len(cov), len(weekly), ", ".join(j.get("name") or j["id"] for j in todo)))
+        title = "%s⏹️ Post-upgrade watch ended at the %d-day cap" % (tag, cfg["cap_days"])
+        desc = "**Hermes %s → %s**\n%d/%d weekly jobs ran cleanly. Monitoring is paused until the next upgrade." % (
+            w.get("from_version"), w["to_version"], len(cov), len(weekly))
     color = COLORS["green"] if (why == "all" and not still) else COLORS["amber"]
-    fields = [field("Whole watch", ["%d runs · %d clean · %d with issues · %d issue%s raised, %d still open"
-                                    % (len(runs), sum(1 for r in runs if r["clean"]), sum(1 for r in runs if not r["clean"]),
-                                       len(raised), "" if len(raised) == 1 else "s", len(still))])]
     since = w.get("last_eod_at") or w["watch_start"]
     recent = [r for r in runs if r["end"] >= since]
-    fields.append(field("Since the last summary", ["%d runs · %d clean" % (len(recent), sum(1 for r in recent if r["clean"]))]))
+    fields = [tile("⏱️ Took", "**%s**" % fmt_dur(now - w["watch_start"])),
+              tile("🏃 Runs", "**%d**\n%d clean" % (len(runs), sum(1 for r in runs if r["clean"]))),
+              tile("🚨 Issues", "**%d** raised\n%d still open" % (len(raised), len(still))),
+              tile("🕚 Since last summary", "%d runs · %d clean" % (len(recent), sum(1 for r in recent if r["clean"])))]
+    if todo:
+        fields.append(field("⏭️ Never ran cleanly", ["• %s" % (j.get("name") or j["id"]) for j in todo]))
     if still:
-        fields.append(field("Still open", ["%s %s" % (EMOJI[f["sev"]], f["title"]) for f in still]))
-    fields.append(field("Performance vs %s" % (w.get("from_version") or "before"), _perf_lines(w, bl, runs, cfg, jmap)))
+        gf, _ = grouped_fields(still)
+        fields += [spacer()] + gf
+    fields.append(field("⚡ Performance vs %s" % (w.get("from_version") or "before"), ["• " + x for x in _perf_lines(w, bl, runs, cfg, jmap)]))
     if monthly:
         bad_imports = set((w.get("smoke") or {}).get("bad") or [])
-        fields.append(field("Not exercised (monthly)", ["%s — next %s, imports %s" % (
-            j.get("name"), dshort(parse_ts(j.get("next_run_at"))), "FAILED" if j.get("name") in bad_imports else "OK") for j in monthly]))
+        fields.append(field("📅 Not exercised (monthly)", ["• %s · next %s · %s" % (
+            j.get("name"), dshort(parse_ts(j.get("next_run_at"))), "❌ imports" if j.get("name") in bad_imports else "✅ imports") for j in monthly]))
     return {"title": title, "description": desc, "color": color, "fields": budget_fields(fields),
-            "footer": {"text": "upgrade-monitor %s · %s → %s" % (VERSION, " → ".join(str(v) for v in (w.get("chain") or [])[:-1]) or "?", w["to_version"])},
+            "footer": {"text": "upgrade-monitor %s · re-arms automatically at the next Hermes upgrade" % VERSION},
             "timestamp": iso_utc(now)}
 
 
-def emit(w, cfg, text=None, embed=None, dry=False):
+def emit(w, cfg, text=None, embeds=(), dry=False):
     """Post via the bot's REST API (to #alerts, or #playground for a test watch), so alerts don't
     depend on the Hermes delivery path being monitored. If a post fails, its text goes to stdout,
     which the cron job delivers to #alerts as a backup."""
+    embeds = [e for e in (embeds or []) if e]
     if dry:
         if text:
             print(text)
-        if embed:
-            print(embed_to_text(embed, limit=6000))
+        for e in embeds:
+            print(embed_to_text(e, limit=6000))
+            print()
         return
     ch = out_channel(w, cfg)
     fallback = []
@@ -2103,14 +2151,14 @@ def emit(w, cfg, text=None, embed=None, dry=False):
         log("post text to %s: %s" % (ch, note))
         if not ok:
             fallback.append(text)
-    if embed:
-        ok, note = discord_post(ch, embed=embed)
+    for e in embeds:
+        ok, note = discord_post(ch, embed=e)
         log("post embed to %s: %s" % (ch, note))
         if not ok:
             room = max(600, 1900 - sum(len(x) + 2 for x in fallback))
-            fallback.append(embed_to_text(embed, limit=room))
+            fallback.append(embed_to_text(e, limit=room))
     if fallback and not w.get("test"):
-        print("\n\n".join(fallback))   # Hermes delivers stdout to #alerts as a backup path
+        print("\n\n".join(fallback)[:1990])   # Hermes delivers stdout to #alerts as a backup path
     sys.stdout.flush()
 
 
@@ -2171,7 +2219,10 @@ def cmd_sentinel(cfg):
     if trigger:
         trigger_run(cfg, trigger)   # after releasing the lock: the triggered check needs it
     for ch, msg in posts:
-        ok, note = discord_post(ch, content=msg)
+        body = re.sub(r"^🚨 Post-upgrade watch: ", "", msg)
+        ok, note = discord_post(ch, embed={"title": "🚨 Post-upgrade watch · sentinel", "description": body,
+                                           "color": COLORS["red"], "timestamp": iso_utc(time.time()),
+                                           "footer": {"text": "Posted directly by the crontab sentinel"}})
         log("sentinel direct post: %s — %s" % (note, msg[:80]))
     return 0
 
@@ -2196,13 +2247,11 @@ def cmd_check(cfg, dry=False):
         bl = load_json(BASELINE_FILE, {}, own=True)
         first = not w.get("start_notice_sent")
         evaluate(st, bl, cfg, now, smoke_due=True if first else None)
-        lines = start_notice(st, cfg, now) if first else []
-        alerts = pending_alerts(w)
-        lines += alert_lines(st, alerts, cfg, now, first)
-        alerts = alerts[:cfg["thresholds"]["max_alert_lines"]]
+        alerts = pending_alerts(w)[:cfg["thresholds"]["max_alert_lines"]]
+        embeds = [start_embed(st, cfg, now, alerts)] if first else ([alert_embed(st, alerts, cfg, now)] if alerts else [])
         done, why = completion_state(w, cfg, now)
         wrap = build_wrapup(st, bl, cfg, now, why) if done else None
-        mark_alerted(alerts, now, w)
+        mark_alerted(grouped_fields(alerts)[1], now, w)
         w["start_notice_sent"] = True
         w["last_check_at"] = now
         wsnap = dict(w)
@@ -2210,7 +2259,7 @@ def cmd_check(cfg, dry=False):
             finish_watch(st, why, now)
         if not dry:
             save_state(st)
-    emit(wsnap, cfg, text=fit_text(lines) if lines else None, embed=wrap, dry=dry)
+    emit(wsnap, cfg, embeds=embeds + ([wrap] if wrap else []), dry=dry)
     if done and not dry:
         _pause_jobs(cfg)
     return 0
@@ -2242,7 +2291,7 @@ def cmd_eod(cfg, force=False, dry=False):
         wsnap = dict(w)
         if not dry:
             save_state(st)
-    emit(wsnap, cfg, embed=embed, dry=dry)
+    emit(wsnap, cfg, embeds=[embed], dry=dry)
     return 0
 
 
@@ -2335,14 +2384,17 @@ def cmd_simulate(cfg, since, post_test=False, verbose=False):
         print("  logs: %d signatures over %.1f days · tokens/day %s · rss_ref %s · cpu_med %s" % (
             len(bl["logs"]["sigs"]), bl["logs"]["span_days"], fmt_num(bl["tokens"]["tok_mean"]), bl["rss_ref"], bl["cpu_med"]))
         print("== runs since %s: %d" % (dshort(ws), len(w["runs"])))
-    lines = start_notice(st, cfg, now) + alert_lines(st, pending_alerts(w), cfg, now, True)
-    print("== start notice + alerts that would fire\n" + fit_text(lines))
+    alerts = pending_alerts(w)[:cfg["thresholds"]["max_alert_lines"]]
+    first = start_embed(st, cfg, now, alerts)
+    print("== start notice (with the alerts that would fire)\n" + embed_to_text(first, limit=6000))
     embed = build_eod(st, bl, cfg, now)
     print("\n== EOD summary\n" + embed_to_text(embed, limit=6000))
     done, why = completion_state(w, cfg, now)
     print("\n== complete: %s %s" % (done, why or ""))
     if post_test:
-        print("post text:", discord_post(cfg["test_channel"], content=fit_text(lines)))
+        print("post start:", discord_post(cfg["test_channel"], embed=first))
+        if alerts:
+            print("post alert:", discord_post(cfg["test_channel"], embed=alert_embed(st, alerts, cfg, now)))
         print("post embed:", discord_post(cfg["test_channel"], embed=embed))
         if done:
             print("post wrap-up:", discord_post(cfg["test_channel"], embed=build_wrapup(st, bl, cfg, now, why)))

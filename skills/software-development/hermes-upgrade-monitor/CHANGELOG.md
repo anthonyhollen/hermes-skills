@@ -1,5 +1,14 @@
 # Changelog — hermes-upgrade-monitor
 
+## 1.1.0 — 2026-12-25
+- Readable messages (user request after the first live start notice was a wall of text): the start
+  notice, hourly alerts, sentinel posts and wrap-up are now embeds in the same tile layout as the
+  23:30 summary — inline tiles up top, issues grouped by type under emoji headers, one line per issue
+  with the job in bold, spacing between sections. The summary gains a six-tile headline row.
+- Only the alerts that actually fit in a message are marked as reported.
+- First live run: armed itself on the v1.0.0 → v1.1.1 upgrade (2026-12-25 10:37; the 10:22 tick
+  correctly waited for `source-completion-pending` to clear).
+
 ## 1.0.1 — 2026-12-24
 - Fix: "is `hermes update` still running" matched the gateway itself (it is launched as
   `python -c <code>` whose text mentions "the update"), so a real upgrade would never have armed.

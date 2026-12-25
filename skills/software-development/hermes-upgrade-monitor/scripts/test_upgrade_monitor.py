@@ -310,7 +310,7 @@ class WatchFlow(unittest.TestCase):
         with redirect_stdout(buf):
             um.cmd_check(CFG)
         self.stdout = buf.getvalue()
-        return "\n".join(p[1] or "" for p in self.posts[n:] if p[1])
+        return "\n".join((p[1] or "") + (um.embed_to_text(p[2], limit=6000) if p[2] else "") for p in self.posts[n:])
 
     def test_arm_start_notice_then_silence(self):
         st = self.arm()
@@ -318,8 +318,9 @@ class WatchFlow(unittest.TestCase):
         self.h.run("hourly", self.ws + 3600, ["Found 1 inbox email(s)", "Triage complete (3s)."], dur=3.0)
         self.h.flush()
         out = self.check()
-        self.assertIn("Post-upgrade watch started: Hermes v1.0.0 → v1.1.0", out)
-        self.assertIn("Watching 2 jobs", out)
+        self.assertIn("🔎 Post-upgrade watch started", out)
+        self.assertIn("Hermes v1.0.0 → v1.1.0", out)
+        self.assertIn("**2** weekly jobs", out)
         self.assertIn("SG Economy Barometer", out)
         self.assertEqual(self.check().strip(), "", "second check with nothing new must be silent")
 
@@ -329,8 +330,9 @@ class WatchFlow(unittest.TestCase):
         self.h.run("hourly", self.ws + 3600, status="failed", error="Script exited with code 1")
         self.h.flush()
         out = self.check()
-        self.assertIn("🔴 Gmail Hourly Triage: the", out)
-        self.assertIn("Coverage 0/2", out)
+        self.assertIn("🔴 **Gmail Hourly Triage** · the", out)
+        self.assertIn("❌ Failed or stuck", out)
+        self.assertIn("**0/2** weekly jobs", out)
         self.assertEqual(self.check().strip(), "")
         self.h.run("hourly", self.ws + 7200, ["Found 0 inbox email(s)", "Triage complete (2s)."], dur=3.0)
         self.h.flush()
@@ -365,6 +367,8 @@ class WatchFlow(unittest.TestCase):
         st = um.load_state()
         self.assertEqual(st["history"][-1]["why"], "cap")
         self.assertTrue(any(p[2] and "cap" in p[2]["title"] for p in self.posts))
+        wrap = [p[2] for p in self.posts if p[2] and "cap" in p[2]["title"]][0]
+        self.assertIn("⏭️ Never ran cleanly", [f["name"] for f in wrap["fields"]])
 
     def test_new_log_error_alerts_known_does_not(self):
         um.save_state(self.arm())
@@ -374,7 +378,8 @@ class WatchFlow(unittest.TestCase):
         self.h.log(NOW - 40, "WARNING", "cron.scheduler", "something new but only a warning")
         self.h.flush()
         out = self.check()
-        self.assertIn("New error in Hermes logs: cron.scheduler", out)
+        self.assertIn("**New error in Hermes logs** · cron.scheduler", out)
+        self.assertIn("📜 Hermes logs", out)
         self.assertNotIn("discord", out.lower())
         self.assertNotIn("only a warning", out)
 
@@ -388,7 +393,7 @@ class WatchFlow(unittest.TestCase):
         self.h.flush()
         out = self.check()
         self.assertIn("skipped (booked as missed)", out)
-        self.assertIn("Morning Brief: overdue", out)
+        self.assertIn("**Morning Brief** · overdue", out)
 
     def test_eod_summary_embed(self):
         um.save_state(self.arm())
@@ -399,10 +404,13 @@ class WatchFlow(unittest.TestCase):
         with redirect_stdout(buf):
             um.cmd_eod(CFG, force=True)
         embed = self.posts[-1][2]
-        self.assertIn("Post-upgrade watch · Hermes v1.1.0", embed["title"])
+        self.assertIn("Post-upgrade watch · day", embed["title"])
+        self.assertIn("v1.1.0", embed["description"])
         names = [f["name"] for f in embed["fields"]]
-        for n in ("Jobs today", "Coverage", "Issues", "Performance", "Hermes logs", "LLM usage", "System"):
+        for n in ("🏃 Runs today", "🧭 Coverage", "🚨 Open issues", "🤖 LLM today", "💾 Host", "🔄 Restarts",
+                  "⚡ Performance", "📜 Hermes logs"):
             self.assertIn(n, names)
+        self.assertEqual(sum(1 for f in embed["fields"][:6] if f["inline"]), 6)
         self.assertLessEqual(sum(len(f["value"]) + len(f["name"]) for f in embed["fields"]) + len(embed["title"]), 6000)
         self.assertTrue(all(len(f["value"]) <= 1024 for f in embed["fields"]))
         self.assertEqual(self.posts[-1][0], CFG["alert_channel"])
@@ -421,7 +429,7 @@ class WatchFlow(unittest.TestCase):
         self.check()
         self.assertEqual(self.stdout.strip(), "")
         self.assertTrue(self.posts and all(p[0] == CFG["test_channel"] for p in self.posts))
-        self.assertIn("[TEST]", self.posts[0][1])
+        self.assertIn("[TEST]", self.posts[0][2]["title"])
 
     def test_posts_go_to_alerts_and_stdout_only_on_failure(self):
         um.save_state(self.arm())
@@ -436,6 +444,7 @@ class WatchFlow(unittest.TestCase):
         with redirect_stdout(buf):
             um.cmd_check(CFG)
         self.assertIn("Gmail Hourly Triage", buf.getvalue())
+        self.assertLessEqual(len(buf.getvalue()), 2000)
 
     def test_failure_then_clean_before_check_still_alerts(self):
         um.save_state(self.arm())
