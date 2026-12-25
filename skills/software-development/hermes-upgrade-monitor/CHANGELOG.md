@@ -1,5 +1,10 @@
 # Changelog — hermes-upgrade-monitor
 
+## 1.1.1 — 2026-12-25
+- Start notice title says how the watch began: "started automatically" (the sentinel, after an
+  upgrade) or "started manually" (`arm`), instead of "started" / "started by hand".
+- New `resend-start [--dry-run]`: post the armed watch's start notice again (state untouched).
+
 ## 1.1.0 — 2026-12-25
 - Readable messages (user request after the first live start notice was a wall of text): the start
   notice, hourly alerts, sentinel posts and wrap-up are now embeds in the same tile layout as the

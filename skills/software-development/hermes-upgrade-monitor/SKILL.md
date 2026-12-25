@@ -1,7 +1,7 @@
 ---
 name: hermes-upgrade-monitor
 category: software-development
-version: 1.1.0
+version: 1.1.1
 description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted, and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
 author: ham
 triggers:
@@ -52,7 +52,8 @@ monitor.log, sentinel.log). Not mirrored to git.
    daily LLM tokens/cost; the previous version's gateway RSS-by-uptime curve and CPU. Both jobs
    are resumed (plain `hermes cron resume`) and the first hourly check is started at once with a
    detached `hermes cron run`.
-4. **Start notice.** The first hourly run posts one message: versions, how many jobs are watched,
+4. **Start notice.** The first hourly run posts one message — titled "started automatically" (sentinel,
+   after an upgrade) or "started manually" (`arm`): versions, how many jobs are watched,
    the 8-day cap, the monthly jobs that are import-checked only, the pre-flight import check,
    gateway size, and the config/plugin changes the upgrade made.
 5. **Watch.** Hourly: silent unless there is a *new* finding. Each issue alerts once; it alerts
@@ -125,6 +126,7 @@ M=~/.hermes/skills/software-development/hermes-upgrade-monitor/scripts/upgrade_m
 /usr/bin/python3 $M arm --test                 # real watch on the current version, every post to #playground
 /usr/bin/python3 $M disarm --reason "done testing"
 /usr/bin/python3 $M check --dry-run            # what the next hourly run would post (state untouched)
+/usr/bin/python3 $M resend-start [--dry-run]   # post the armed watch's start notice again
 /usr/bin/python3 $M eod --dry-run --force      # the summary, any time of day
 /usr/bin/python3 $M install [--dry-run]        # create both jobs (paused) + crontab line if missing
 ```

@@ -43,7 +43,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(SKILL_DIR, "config.json")
 
@@ -1922,10 +1922,10 @@ def start_embed(st, cfg, now, alerts):
         desc = "**Hermes %s → %s**\nThe %s watch was on day %d; this one starts over." % (
             w["prev"]["to_version"], w["to_version"], w["prev"]["to_version"], w["prev"]["day"])
     elif w.get("reason") == "manual":
-        title = "%s🔎 Post-upgrade watch started by hand" % tag
-        desc = "**Hermes %s**" % w["to_version"]
+        title = "%s🔎 Post-upgrade watch started manually" % tag
+        desc = "**Hermes %s**\nStarted with `upgrade_monitor.py arm` at %s" % (w["to_version"], hhmm(w["armed_at"]))
     else:
-        title = "%s🔎 Post-upgrade watch started" % tag
+        title = "%s🔎 Post-upgrade watch started automatically" % tag
         desc = "**Hermes %s → %s**\nCode switched at %s" % (w["from_version"], w["to_version"], hhmm(w["watch_start"]))
         gs = w.get("coverage_start")
         if gs and gs > w["watch_start"] + 30:
@@ -2330,6 +2330,22 @@ def cmd_disarm(cfg, reason):
     return 0
 
 
+def cmd_resend_start(cfg, dry=False):
+    """Post the current watch's start notice again (e.g. after a layout change). State untouched."""
+    st = load_state()
+    if st.get("phase") != "armed" or not st.get("watch"):
+        print("no watch is armed")
+        return 1
+    w = st["watch"]
+    embed = start_embed(st, cfg, time.time(), [])
+    if dry:
+        print(embed_to_text(embed, limit=6000))
+        return 0
+    ok, note = discord_post(out_channel(w, cfg), embed=embed)
+    print("resend start notice to %s: %s" % (out_channel(w, cfg), note))
+    return 0 if ok else 1
+
+
 def cmd_status(cfg):
     st = load_state()
     jobs = load_jobs()
@@ -2452,6 +2468,8 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true", help="run outside the 23:15-23:59 window")
     sub.add_parser("status")
+    p = sub.add_parser("resend-start", help="post the armed watch's start notice again")
+    p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("arm")
     p.add_argument("--test", action="store_true", help="send every post to the playground channel")
     p = sub.add_parser("disarm")
@@ -2472,6 +2490,8 @@ def main(argv=None):
         return cmd_eod(cfg, force=a.force, dry=a.dry_run)
     if a.cmd == "status":
         return cmd_status(cfg)
+    if a.cmd == "resend-start":
+        return cmd_resend_start(cfg, dry=a.dry_run)
     if a.cmd == "arm":
         return cmd_arm(cfg, test=a.test)
     if a.cmd == "disarm":

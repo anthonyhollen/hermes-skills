@@ -318,7 +318,7 @@ class WatchFlow(unittest.TestCase):
         self.h.run("hourly", self.ws + 3600, ["Found 1 inbox email(s)", "Triage complete (3s)."], dur=3.0)
         self.h.flush()
         out = self.check()
-        self.assertIn("🔎 Post-upgrade watch started", out)
+        self.assertIn("🔎 Post-upgrade watch started automatically", out)
         self.assertIn("Hermes v1.0.0 → v1.1.0", out)
         self.assertIn("**2** weekly jobs", out)
         self.assertIn("SG Economy Barometer", out)
