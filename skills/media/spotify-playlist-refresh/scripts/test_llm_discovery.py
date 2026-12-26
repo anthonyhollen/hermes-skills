@@ -529,8 +529,9 @@ check("mix: new songs spread (none of the last 10 runs > 2 in a row)",
       max(len(r) for r in "".join("N" if s in ("llm", "wildcard", "encore") else " " for s in src).split()) <= 2, src)
 new_artists = [composer._primary_artist(t) for t in pl if t["source"] in ("llm", "wildcard")]
 check("one song per new artist", len(new_artists) == len(set(new_artists)))
-check("no note when the latest batch is ok but supply is short", composer.LAST_INFO.get("note") is None,
-      composer.LAST_INFO)
+check("v2.30: favourites in new slots are said even when the batch is ok",     # 12 picks + 1 release of 16
+      composer.LAST_INFO.get("note") == "DeepSeek picks 12, new releases 1 today; favourites filled 3 of 16 new-song slots",
+      composer.LAST_INFO.get("note"))
 with db.get_conn() as conn:
     conn.execute("INSERT INTO llm_batch (created_at, status, detail) VALUES (?, 'partial', ?)",
                  (int(time.time() * 1000), json.dumps({"llm_error": "HTTP 503"})))
@@ -880,9 +881,46 @@ _lc = L.load_candidates
 L.load_candidates = lambda kind, *a, **k: [] if kind == "pick" else _lc(kind, *a, **k)
 _es = LCFG["encore_slots"]
 pl6b = composer.compose_playlist(scores6, dry_run=True)
-check("encore top-up when picks are short", [t["source"] for t in pl6b].count("encore") == 2
+check("picks short: both repeats placed, no picks", [t["source"] for t in pl6b].count("encore") == 2
       and [t["source"] for t in pl6b].count("llm") == 0, [t["source"] for t in pl6b])
 L.load_candidates = _lc
+
+# v2.30 — repeats are capped at encore_slots; a short night goes to releases / scouted songs, then favourites
+def fake_supply(n_picks, n_releases, n_encores):
+    return lambda *a, **k: {
+        "picks": [dict(lt(500 + i), fit="close", tier="rookie") for i in range(n_picks)],
+        "releases": [dict(lt(600 + i), source="wildcard") for i in range(n_releases)],
+        "encores": [dict(lt(700 + i), source="encore", _encore=True) for i in range(n_encores)],
+        "encore_slots": 3, "more_from_slots": 3, "status": {"status": "ok", "age_h": 1.0}}
+_lc2 = composer._llm_candidates
+def mix(*supply):
+    composer._llm_candidates = fake_supply(*supply)
+    pl = composer.compose_playlist(scores6, dry_run=True)
+    src = [t["source"] for t in pl]
+    return (len(pl), src.count("encore"), src.count("llm"), src.count("wildcard"),
+            sum(1 for t in pl if t["track_id"] in {lt(700 + i)["track_id"] for i in range(10)}))
+got = mix(2, 0, 10)
+check("10 repeats waiting, 2 picks, no releases → 3 repeats, favourites take the rest", got == (40, 3, 2, 0, 3), got)
+check("…and the banner counts the slots favourites took (repeats are not new)",
+      composer.LAST_INFO["note"] == "DeepSeek picks 2, new releases 0, repeats 3 today; favourites filled 11 of 16 new-song slots",
+      composer.LAST_INFO["note"])
+got = mix(2, 20, 10)
+check("releases take a pick shortfall before any favourite", got == (40, 3, 2, 11, 3), got)
+check("…no note: every new-song slot holds a new song or a planned repeat", composer.LAST_INFO["note"] is None,
+      composer.LAST_INFO["note"])
+got = mix(12, 4, 10)
+check("a full night keeps 3 repeats", got == (40, 3, 9, 4, 3), got)
+got = mix(0, 0, 10)
+check("nothing new at all → still only 3 repeats", got == (40, 3, 0, 0, 3), got)
+_info = composer.recount(dict(composer.LAST_INFO), [{"source": "core"}] * 14 + [{"source": "llm"}] * 9
+                         + [{"source": "encore"}] * 3 + [{"source": "wildcard"}] * 4)
+check("the note follows the list after a swap", _info["note"] is None, _info["note"])
+_info = composer.recount(dict(composer.LAST_INFO), [{"source": "core"}] * 15 + [{"source": "llm"}] * 8
+                         + [{"source": "encore"}] * 3 + [{"source": "wildcard"}] * 4)
+check("…a favourite swapped into a new slot is said",
+      _info["note"] == "DeepSeek picks 8, new releases 4, repeats 3 today; favourites filled 1 of 16 new-song slots",
+      _info["note"])
+composer._llm_candidates = _lc2
 
 # v2.20.3 — more-from cap (≤ 3 of the 12 llm slots), fetch cap, quiet guard-budget stop
 def mf_pick(n, more_from):
@@ -1304,9 +1342,12 @@ import composer as _C
 _st = {"status": "partial", "age_h": 2.0}
 check("banner: a healthy run with nothing usable says so",
       "found no usable songs" in _C._llm_note(0, 15, dict(_st, none_usable=True))
-      and "topped up with other new songs or favourites" in _C._llm_note(0, 15, dict(_st, none_usable=True)))
+      and "favourites filled 1 of 16 new-song slots" in _C._llm_note(0, 15, dict(_st, none_usable=True)))
+check("banner: releases covering a failed batch are still said",
+      _C._llm_note(0, 16, dict(_st, llm_failed=True)).endswith("; topped up with other new songs"))
 check("banner: a lookup failure still says so",
-      "Spotify lookups failed" in _C._llm_note(0, 0, _st) and _C._llm_note(0, 0, _st).endswith("topped up with favourites"))
+      "Spotify lookups failed" in _C._llm_note(0, 0, _st)
+      and _C._llm_note(0, 0, _st).endswith("favourites filled 16 of 16 new-song slots"))
 for names, rel, yr, want, label in (
         (["G"], "2017-12-31", None, True, "Spotify year below the floor"),
         (["G"], "2018-01-01", None, False, "Spotify year at the floor"),

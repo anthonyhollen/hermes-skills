@@ -282,7 +282,9 @@ def supply_and_tuner_lines(now: int) -> list[str]:
     out = []
     if sup.get("new_in_playlist"):
         share = sup.get("known_artist_share")
-        out.append(f"-# New-song supply: today's playlist has {sup['new_in_playlist'][0]} new songs · last night "
+        repeats = (sup.get("repeats_in_playlist") or [0])[0]
+        out.append(f"-# New-song supply: today's playlist has {sup['new_in_playlist'][0]} new songs"
+                   + (f" (+{repeats} repeats)" if repeats else "") + " · last night "
                    f"DeepSeek {sup['picks_usable']} usable picks"
                    + (f" ({round(100 * share)}% were artists you know)" if isinstance(share, (int, float)) else "")
                    + f", {sup['releases']} new releases, {sup['scouted']} from fan playlists.")

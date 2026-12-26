@@ -160,7 +160,7 @@ def day_records(now: int, days: int) -> list[dict]:
             lo, hi = max(v["applied_at"], ds), min(ends[v["version_id"]], ds + DAY_MS, now)
             if hi <= lo:
                 continue
-            rec["new_in_pl"] = max(rec["new_in_pl"], sum(1 for s in v["sources"] if s in NEW_SRC + ("encore",)))
+            rec["new_in_pl"] = max(rec["new_in_pl"], sum(1 for s in v["sources"] if s in NEW_SRC))
             o = skip_signals.day_outcomes(dict(v, applied_at=lo), hi)
             for pos, src in enumerate(v["sources"], 1):
                 x = o["positions"][pos]
@@ -204,13 +204,14 @@ def _quantile(xs: list[int], q: float) -> int:
 
 
 def supply(now: int, cfg: dict) -> dict:
-    """New songs in the last few playlists and what last night's batch produced."""
+    """New songs (first listens: picks + releases) and repeats (encores) in the
+    last few playlists, and what last night's batch produced."""
     n = int(cfg["supply_alarm"]["versions"])
     with db.get_conn() as conn:
         vids = [r[0] for r in conn.execute("SELECT version_id FROM playlist_version WHERE origin != 'bootstrap' "
                                            "ORDER BY version_id DESC LIMIT ?", (n,))]
-        per = [conn.execute("SELECT COUNT(*) FROM playlist_version_track WHERE version_id=? AND source IN "
-                            "('llm','wildcard','encore')", (v,)).fetchone()[0] for v in vids]
+        by_src = [dict(conn.execute("SELECT source, COUNT(*) FROM playlist_version_track WHERE version_id=? "
+                                    "GROUP BY source", (v,)).fetchall()) for v in vids]
         b = conn.execute("SELECT detail FROM llm_batch WHERE status != 'running' ORDER BY batch_id DESC LIMIT 1").fetchone()
     d = {}
     try:
@@ -218,7 +219,11 @@ def supply(now: int, cfg: dict) -> dict:
     except Exception:
         pass
     f = d.get("funnel") or {}
+    per = [sum(c.get(s, 0) for s in NEW_SRC) for c in by_src]
+    repeats = [c.get("encore", 0) for c in by_src]
     return {"new_in_playlist": per, "avg_new": round(sum(per) / len(per), 1) if per else 0.0,
+            "repeats_in_playlist": repeats,      # avg_filled: new-song slots not taken by a favourite
+            "avg_filled": round((sum(per) + sum(repeats)) / len(per), 1) if per else 0.0,
             "picks_usable": (f.get("pick") or {}).get("resolved", 0),
             "releases": (f.get("new_release") or {}).get("resolved", 0),
             "scouted": f.get("scout", 0) if isinstance(f.get("scout"), int) else 0,
@@ -297,7 +302,7 @@ def decide(recs: list[dict], cur: dict, cfg: dict, sup: dict, since: dict, now: 
                                   "more favourites between them"}
             notes.append(f"{lever}: high but at its minimum")
         elif hi < float(b["skip_low"]):
-            if lever == "new" and sup.get("avg_new", 0) < cur["new"]:
+            if lever == "new" and sup.get("avg_filled", sup.get("avg_new", 0)) < cur["new"]:
                 notes.append("new: few skips, but supply is the limit")
             elif cur[lever] + step <= int(b["max"]):
                 return {"lever": lever, "old": cur[lever], "new": cur[lever] + step, "evidence": ev,
@@ -346,7 +351,8 @@ def run_nightly(now_ms: int | None = None, dry: bool = False) -> dict | None:
     alarm = None
     recent = bool(recs) and max(r["ds"] for r in recs) >= _day_start(now) - 2 * DAY_MS   # listened in the last 3 days
     if recent and sup["new_in_playlist"] and sup["avg_new"] < float(cfg["supply_alarm"]["new_in_playlist_min"]):
-        alarm = (f"Only {sup['avg_new']:g} new songs per playlist lately (target {cur['new']}): last night "
+        alarm = (f"Only {sup['avg_new']:g} new songs per playlist lately (target {cur['new']}, repeats not "
+                 f"counted): last night "
                  f"DeepSeek {sup['picks_usable']} usable picks, {sup['releases']} new releases, "
                  f"{sup['scouted']} scouted.")
     totals = {g: list(_sum(recs, g)) for g in ("new", "throwback", "fav", "encore")}

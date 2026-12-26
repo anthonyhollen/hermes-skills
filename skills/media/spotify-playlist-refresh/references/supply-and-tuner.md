@@ -72,11 +72,13 @@ first).
   - **Preview (12-10, live Spotify, DB copy):** 13 lane playlists found, 390 items read, 22 usable.
     The playlist went from 2 to 16 new songs.
 - **Composer:** empty DeepSeek slots are filled with more wildcards before any favourite.
+  - v2.30: repeats (encores) never exceed `encore_slots`. Only first listens (`llm` + `wildcard`)
+    count as new, in the banner note, the tuner and the report.
   - The fallback order is now liked → **90-day likes → loved library** → neutral → leftovers. Away
     mode keeps the old order.
 - **Never-reached rule** (`rotation.unreached_pick_ids`): a pick counts as missed only at or before the
   deepest position reached that day.
-- **Report:** a "New-song supply" line every night: new songs in today's playlist, last night's usable
+- **Report:** a "New-song supply" line every night: new songs (and repeats) in today's playlist, last night's usable
   picks (+ known-artist share), releases, scouted.
 
 ## Front layout (`playlist.new_music_layout: front`, `playlist.front_layout`)
@@ -98,7 +100,7 @@ Then it moves **at most one lever** a night:
 
 | Lever | Bounds | Moves when |
 |---|---|---|
-| `new` (picks + wildcards) | 8–16, step 2 | 95% Wilson range of the new-song skip share entirely > `skip_high` 0.50 → −2; entirely < `skip_low` 0.30 and supply allows → +2 |
+| `new` (picks + wildcards) | 8–16, step 2 | 95% Wilson range of the new-song skip share entirely > `skip_high` 0.50 → −2; entirely < `skip_low` 0.30 and supply allows (no favourite in a new slot: `avg_filled`, repeats included) → +2 |
 | `spacing` | 1–2 | new still too high at its minimum → +1 |
 | `throwback` | 2–10, step 2 | range > 0.25 → −2; < 0.10 → +2 |
 | `front_window` | 14–30, ≤ 4 a night | the position reached on 70% of listening days (plays FROM the playlist) differs from it by ≥ 3 |
@@ -121,7 +123,7 @@ Then it moves **at most one lever** a night:
 
 Only the user switches the mode.
 
-**Supply alarm:** fewer than `supply_alarm.new_in_playlist_min` (8) new songs per playlist over the last
+**Supply alarm:** fewer than `supply_alarm.new_in_playlist_min` (8) new songs (repeats not counted) per playlist over the last
 3 versions raises "⚠️ Only N new songs …" — only if there was listening in the last 3 days (away mode has
 no new songs by design). The tuner never fixes supply by itself.
 

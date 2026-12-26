@@ -1,6 +1,6 @@
 # Changelog — spotify-playlist-refresh
 
-## 2.30.0 — 2026-12-26 (greyed-out songs)
+## 2.30.0 — 2026-12-26 (greyed-out songs, repeats)
 
 Reported: songs shown greyed out in Spotify kept landing on the playlist. Five were
 confirmed unplayable that day (Too Too, TA-DA!, MADELEINE, Crystal, Spies Demon Hunters);
@@ -27,6 +27,19 @@ Stored favourites and picks carry no playability field, so nothing checked them.
 - **Not verified:** what a dead row looks like in this read (all 40 rows were playable on
   the day); see `run_log.detail.playability.found` after the first real swap.
 - New suite `scripts/test_playability.py`.
+
+Reported: too many repeats. On short nights the composer filled empty DeepSeek slots with
+extra encores (21 Dec: 7 new songs and 9 repeats).
+
+- **Hard cap:** encores stay within `encore_slots` (3), including the last-resort fill. A
+  pick shortfall goes to releases / fan-playlist songs, then favourites.
+- **Only first listens count as new** (`llm` + `wildcard`): the banner note, the tuner's
+  supply figure, day records and alarm, and the report's supply line (repeats shown apart).
+  The tuner's "supply is the limit" test still counts repeats as filled slots, or planned
+  repeats would block every raise.
+- **Banner:** says whenever favourites filled new-song slots, also after a good batch.
+- A short night can now carry more new songs from releases and fan playlists, which have no
+  K-pop or tempo check.
 
 ## 2.29.0 — 2026-12-26 (new songs: K-pop acts, 2018 or later)
 

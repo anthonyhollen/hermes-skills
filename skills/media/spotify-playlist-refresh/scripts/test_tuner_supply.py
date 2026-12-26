@@ -262,6 +262,37 @@ check("no supply alarm when away (no listening in 3 days)", not o3.get("alarm"),
 tuner.day_records, tuner.supply = real_dr, real_sup
 tuner.load_config, tuner.base_levers = real_cfg, real_base
 
+print("\nrepeats are not new songs (v2.30)")
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM playlist_version_track")
+    conn.execute("DELETE FROM playlist_version")
+    conn.execute("DELETE FROM tuner_log")
+heavy = ["core"] * 24 + ["llm"] * 6 + ["wildcard"] * 1 + ["encore"] * 9       # 21 Dec: 7 new + 9 repeats
+for n in range(3):
+    db.save_playlist_version([(f"rep{n}{i:018d}", s) for i, s in enumerate(heavy)], now - (3 - n) * DAY)
+s = tuner.supply(now, CFG)
+check("supply counts first listens only", s["new_in_playlist"] == [7, 7, 7] and s["avg_new"] == 7.0
+      and s["repeats_in_playlist"] == [9, 9, 9] and s["avg_filled"] == 16.0, s)
+check("day records: repeats are not counted as new in the playlist",
+      [r["new_in_pl"] for r in tuner.day_records(now - DAY + 3600_000, 1)] in ([], [7]))
+real_dr = tuner.day_records
+tuner.day_records = lambda now_ms, days: recs(7, new=(1, 3))
+tuner.load_config = lambda full=None: dict(CFG, mode="shadow")
+o = tuner.run_nightly(now)
+tuner.day_records, tuner.load_config = real_dr, real_cfg
+check("an encore-heavy list raises the supply alarm", "Only 7 new songs" in (o.get("alarm") or ""), o.get("alarm"))
+d = tuner.decide(recs(7, new=(4, 0)), dict(CUR, new=12), CFG, {"avg_new": 9, "avg_filled": 12}, {}, now)
+check("planned repeats don't read as a supply limit", d["lever"] == "new" and d["new"] == 14, str(d))
+d = tuner.decide(recs(7, new=(4, 0)), dict(CUR, new=12), CFG, {"avg_new": 9, "avg_filled": 11}, {}, now)
+check("favourites in new slots do", d["lever"] != "new", str(d))
+import llm_report
+_sup = tuner.supply
+tuner.supply = lambda now_ms, cfg: {"new_in_playlist": [13], "repeats_in_playlist": [3], "picks_usable": 9,
+                                    "releases": 4, "scouted": 0, "known_artist_share": None}
+line = llm_report.supply_and_tuner_lines(now)[0]
+tuner.supply = _sup
+check("the report's supply line shows repeats apart", "has 13 new songs (+3 repeats)" in line, line)
+
 print(f"\n{checks - len(fails)}/{checks} checks passed")
 if fails:
     print("FAILED: " + ", ".join(fails))

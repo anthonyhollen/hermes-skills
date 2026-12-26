@@ -84,7 +84,7 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   category exclusions are dropped before scoring (`references/filters.md`).
 - **Compose (03:00, DB only — no API calls)** — 40 tracks:
   - **18 favourites** (`core`) + **6 throwbacks** + 16 new songs: **12 DeepSeek
-    picks** (`llm`; ≤ 3 `encore`, ≤ 6 "more from") + **4 wildcards** (similar /
+    picks** (`llm`; ≤ 3 `encore` repeats, ≤ 6 "more from") + **4 wildcards** (similar /
     liked artists' ≤ 30-day releases, fan-playlist scout songs), which also fill
     empty DeepSeek slots;
   - `front` layout (v2.28): 1–2 favourites, then new + favourite to position 22,

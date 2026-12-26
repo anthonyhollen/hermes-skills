@@ -169,8 +169,12 @@ skip cooldown still applies to it through the picker.
     withholds), has had fewer than `encore_max` (2) heard encores, was placed
     as an encore on fewer than `encore_max_days` (4) listening days, and isn't
     already liked.
-  - **Placement:** up to `encore_slots` (3) of the 12 llm slots, more when picks
-    run short, first in the new-music block. The artist may also get a new pick.
+  - **Placement:** up to `encore_slots` (3) of the 12 llm slots, first in the
+    new-music block. The artist may also get a new pick. v2.30 (user
+    2026-12-26, repeats): a hard cap — until then more encores filled short
+    nights (21 Dec: 7 new + 9 repeats). A pick shortfall now goes to releases /
+    scouted songs, then favourites, and the banner says when favourites filled
+    new-song slots.
   - **Outcome:** a second full listen makes it liked, so core takes over.
   - **Known limit (scorer, not changed):** "liked" lasts about a week without
     further plays, because the 7-day window and 7-day half-life apply to every

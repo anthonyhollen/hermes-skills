@@ -106,7 +106,9 @@ either boundary.
 > note when the batch failed / is stale), then reordered by `new_music_layout:
 > mix` (positions 1–3 favourites, the 16 new songs spread through the rest). v2.20:
 > up to 3 of the 12 llm slots go to `encore`s — finished, never-skipped DeepSeek
-> songs — placed first in the new-music block.
+> songs — placed first in the new-music block. v2.30: never more than
+> `encore_slots` of them (a pick shortfall goes to releases / scouted songs, then
+> favourites), and only `llm` + `wildcard` count as new.
 > **v2.25.1:** favourites for the layout are `core` **and** `fallback` — right
 > after a listening break the core section is empty and every favourite arrives
 > via the fallback fill; counting only `core` collapsed the mix into a block of
