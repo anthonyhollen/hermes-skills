@@ -14,6 +14,8 @@ playlists too. Covers:
   6. "heard" stays raw (paused songs never come back as new music)
   7. banner / away-mode wording, plays counted (recorded + not-yet-recorded)
   8. the wrapper script and the plugin handler end to end (subprocess)
+  9. v2.30 `/profiling slow`: now playing / last plays / number / undo, a slow
+     song kept out of every composition path, stdlib only
 
 Run:  python3 scripts/test_profiling.py     (exit 0 on success)
 Needs only the stdlib + PyYAML; no network, no live DB (a temp DB is created).
@@ -499,6 +501,193 @@ if wrapper.exists():
     check("plugin: a broken script gives a one-line error", out.startswith("⚠️"), out)
 else:
     print("  (wrapper not found — run from the hermes-skills repo for the end-to-end checks)")
+
+# ── 9. slow marks (v2.30) ────────────────────────────────────────────────────
+print("9. /profiling slow")
+import song_label  # noqa: E402
+
+
+def reset_slow():
+    reset()
+    with db.get_conn() as conn:
+        for t in ("song_label", "sampler_state", "playlist_version", "playlist_version_track", "blocklist"):
+            conn.execute(f"DELETE FROM {t}")
+
+
+def seg(t, name, artist, exit_at, listened=180000, linked=None):
+    return {"track_id": t, "linked_from": linked, "name": name, "artists": [artist + " Name"],
+            "artist_ids": [artist], "first_seen": exit_at - listened, "exit_hi": exit_at, "last_seen": exit_at,
+            "listened_hi": listened, "end_reason": "next"}
+
+
+def player(open_seg, status="playing", at=NOW - 10_000, last_ok=None):
+    db.set_sampler_state("segmenter", {"open": open_seg})
+    db.set_sampler_state("heartbeat", {"t": at, "last_ok": at if last_ok is None else last_ok, "status": status,
+                                       "open_track": (open_seg or {}).get("track_id")})
+
+
+def marked():
+    return {r["track_id"]: r["label"] for r in song_label.rows()}
+
+
+reset_slow()
+s_now, s_prev, s_older, s_tap = tid("slownow"), tid("slowprev"), tid("slowolder"), tid("slowtap")
+db.insert_segments([seg(s_older, "Older Song", "artOlder", NOW - 30 * MIN),
+                    seg(s_prev, "Previous Song", "artPrev", NOW - 5 * MIN),
+                    seg(s_tap, "Tapped Past", "artTap", NOW - 4 * MIN, listened=400)])
+player(dict(seg(s_now, "Now Song", "artNow", NOW), last_play_t=NOW - 10_000))
+code, out = run("slow")
+check("slow marks the song playing now", code == 0 and "Marked slow: Now Song — artNow Name" in out
+      and marked() == {s_now: "slow"}, out)
+code, out = run("slow", now=NOW + 1000)
+check("marking it twice says so and keeps one mark", "already marked slow" in out and len(marked()) == 1, out)
+code, out = run("slow", "undo", now=NOW + 2000)
+check("slow undo reverses the last mark", "No longer marked slow: Now Song" in out and marked() == {}, out)
+check("nothing left to undo", "Nothing to undo" in run("slow", "undo")[1])
+
+code, out = run("slow", now=NOW + 2 * MIN)           # heartbeat 130 s old
+check("a stale heartbeat lists the last plays instead", code == 0 and out.startswith("Nothing is playing")
+      and marked() == {}, out)
+check("newest first, the open song included, a tap-through left out",
+      [ln.split(". ", 1)[1].split(" — ")[0] for ln in out.splitlines()[1:]]
+      == ["Now Song", "Previous Song", "Older Song"], out)
+player(None, status="idle")
+check("idle player lists too", run("slow")[1].startswith("Nothing is playing"))
+player(seg(s_now, "Now Song", "artNow", NOW), at=NOW - 5000, last_ok=NOW - 5 * MIN)
+check("a fresh heartbeat over stale samples is not 'now'", run("slow")[1].startswith("Nothing is playing"))
+player(dict(seg(s_now, "Now Song", "artNow", NOW), last_play_t=NOW - 30 * MIN), status="paused")
+check("a song left paused is listed, not marked", run("slow")[1].startswith("Nothing is playing") and marked() == {})
+player(dict(seg(s_now, "Now Song", "artNow", NOW), last_play_t=NOW - 2 * MIN), status="paused")
+check("a song just paused is still the one playing", "Marked slow: Now Song" in run("slow")[1])
+run("slow", "undo")
+player(seg(s_now, "Now Song", "artNow", NOW), status="idle")     # stopped on it: the segment stays open
+run("slow")
+# a later play must not shift the numbers of the list already shown
+db.insert_segments([seg(tid("slowlater"), "Later Song", "artLater", NOW - MIN)])
+code, out = run("slow", "2", now=NOW + 5 * MIN)
+check("slow N marks the N-th of the list shown", "Previous Song" in out and marked() == {s_prev: "slow"}, out)
+code, out = run("slow", "9")
+check("a number past the list is refused", code == 2 and marked() == {s_prev: "slow"}, out)
+player(None, status="idle")
+code, out = run("slow", "1", now=NOW + 13 * HOUR)
+check("an old list is rebuilt", "Later Song" in out, out)
+run("slow", "undo", now=NOW + 13 * HOUR)
+check("undo takes the newest mark only", marked() == {s_prev: "slow"}, marked())
+check("the list shows what is marked", "Previous Song — artPrev Name (11:55) · marked slow" in run("slow")[1],
+      run("slow")[1])
+for bad in (["slow", "x"], ["slow", "1", "2"], ["slow", "undo", "1"], ["slow", "100"]):
+    code, out = run(*bad)
+    check(f"usage error: {' '.join(bad)}", code == 2 and marked() == {s_prev: "slow"}, out)
+
+# recorded plays the sampler missed are listed too (names from the caches)
+reset_slow()
+rec = tid("slowrec")
+add_track(rec, "Recorded Only", "artRec")
+db.upsert_artist_names([("artRec", "Rec Artist", "segment")])
+play(rec, NOW - HOUR)
+player(None, status="idle")
+out = run("slow")[1]
+check("a recorded play is listed with its artist", "1. Recorded Only — Rec Artist" in out, out)
+code, out = run("slow", "1")
+check("…and can be marked", marked() == {rec: "slow"}, out)
+
+# a relinked song: both IDs, one undo
+reset_slow()
+linked_new, linked_old = tid("relinknew"), tid("relinkold")
+player(seg(linked_new, "Relinked", "artRel", NOW, linked=linked_old))
+run("slow")
+check("a relinked song is marked under both IDs", set(marked()) == {linked_new, linked_old}, marked())
+run("slow", "undo")
+check("…and one undo reverses both", marked() == {}, marked())
+
+# an earlier 'ok' comes back on undo
+song = {"track_id": s_now, "name": "Now Song", "artist_ids": ["artNow"], "artist_names": []}
+song_label.mark_ok(song, NOW - HOUR)
+player(seg(s_now, "Now Song", "artNow", NOW))
+run("slow")
+check("slow overrides ok", marked() == {s_now: "slow"})
+code, out = run("slow", "undo")
+check("undo restores ok", marked() == {s_now: "ok"} and "approved again" in out, out)
+
+# a slow song is kept out of every composition path, under either release ID
+reset_slow()
+single, album_copy, other = tid("slowsingle"), tid("slowalbum"), tid("slowother")
+song_label.mark_slow([{"track_id": single, "name": "Ballad", "artist_ids": ["artB"],
+                                   "artist_names": ["B Name"]}], NOW)
+marks = song_label.load()
+
+
+def cand(t, name="Ballad", **kw):
+    return dict({"track_id": t, "name": name, "artist_ids": ["artB"], "artist_names": ["B Name"],
+                 "uri": f"spotify:track:{t}", "album_name": "Album"}, **kw)
+
+
+picker = composer._Picker(set(), None, marks)
+check("the picker refuses the track ID", not picker.try_add(cand(single)))
+check("…the same song under another release ID", not picker.try_add(cand(album_copy, "  BALLAD ")))
+check("…also without artist IDs", not picker.try_add(cand(album_copy, artist_ids=[])))
+check("a different song by the artist is fine", picker.try_add(cand(other, "Banger")))
+check("a version with another title is not the same song", picker.try_add(cand(album_copy, "Ballad (Sped Up)")))
+
+# end to end: favourites, fallbacks, away mode and the spares
+reset_slow()
+ids = [tid(f"fav{i:02d}x") for i in range(45)]
+slow_one, slow_twin = ids[0], tid("fav00twin")
+for i, t in enumerate(ids):
+    add_track(t, f"Fav {i}", f"artF{i:02d}")
+    play(t, NOW - DAY)
+add_track(slow_twin, "Fav 0", "artF00")
+play(slow_twin, NOW - DAY - HOUR)
+scores = {t: 3.0 for t in ids + [slow_twin]}
+_token, composer.client.get_token = composer.client.get_token, lambda: "tok"
+_llm, composer.LLM_ENABLED = composer.LLM_ENABLED, True
+_llmc = composer._llm_candidates
+new = [dict(cand(tid(f"new{i}"), f"Fresh {i}"), artist_ids=[f"artN{i}"], tier="rookie") for i in range(3)]
+new.append(cand(slow_twin, "Fav 0", artist_ids=["artF00"], artist_names=[]))
+composer._llm_candidates = lambda *a, **k: {"picks": [dict(c) for c in new], "releases": [dict(c) for c in new],
+                                           "encores": [dict(c) for c in new], "encore_slots": 3,
+                                           "more_from_slots": 0, "status": {"status": "ok", "age_h": 1}}
+pl_all = [composer.compose_playlist(dict(scores), dry_run=True) for _ in range(5)]
+check("unmarked: the song can be composed", any(slow_one in {t["track_id"] for t in p}
+                                                or slow_twin in {t["track_id"] for t in p} for p in pl_all))
+song_label.mark_slow([{"track_id": slow_one, "name": "Fav 0", "artist_ids": ["artF00"], "artist_names": []}], NOW)
+banned = {slow_one, slow_twin}
+for label, kw in (("normal", {}), ("away mode", {"inactive": True})):
+    pl = composer.compose_playlist(dict(scores), dry_run=True, **kw)
+    check(f"{label}: 40 tracks, the slow song under neither ID", len(pl) == 40
+          and not banned & {t["track_id"] for t in pl}, len(pl))
+    spares = []
+    while True:
+        spare = composer.substitute({"source": "llm" if label == "normal" else "core"})
+        if not spare:
+            break
+        spares.append(spare["track_id"])
+    check(f"{label}: never handed out as a spare", spares and not banned & set(spares), len(spares))
+# short supply: every fallback fill and the cooldown relax still refuse it
+few = {t: 3.0 for t in ids[:3] + [slow_twin]}
+pl = composer.compose_playlist(few, dry_run=True)
+check("underfilled: fallback fills refuse it too", not banned & {t["track_id"] for t in pl}, len(pl))
+_cool, composer.skip_signals.cooldown_state = composer.skip_signals.cooldown_state, lambda *a: {
+    "cooldown": {slow_one: NOW + DAY, ids[1]: NOW + DAY}, "demoted": {}, "recent24h": set()}
+_on, composer.skip_signals.enabled = composer.skip_signals.enabled, lambda: True
+pl = composer.compose_playlist(few, dry_run=True)
+got = {t["track_id"] for t in pl}
+check("cooldown relax lets a cooled song back, never the slow one", ids[1] in got and not banned & got, sorted(got))
+composer.skip_signals.cooldown_state, composer.skip_signals.enabled = _cool, _on
+composer._llm_candidates, composer.LLM_ENABLED, composer.client.get_token = _llmc, _llm, _token
+
+# the Pi runs /profiling on a python with no site-packages (no PyYAML)
+reset_slow()
+player(seg(s_now, "Now Song", "artNow", NOW), at=int(time.time() * 1000))
+code_ = ("import sys; sys.path.insert(0, sys.argv[1]); import db; db.DB_PATH = sys.argv[2]; db.init_db();"
+         "import profiling_pause as p; print(p.run(['slow'])[1]); print(p.run(['slow', 'undo'])[1]);"
+         "print(sorted(m for m in ('yaml', 'composer', 'llm_discovery') if m in sys.modules))")
+p = subprocess.run([sys.executable, "-S", "-c", code_, str(SRC), db.DB_PATH], capture_output=True, text=True,
+                   timeout=30)
+check("stdlib only: no yaml, composer or llm_discovery", p.returncode == 0 and "Marked slow: Now Song" in p.stdout
+      and "No longer marked slow" in p.stdout and p.stdout.strip().endswith("[]"), p.stdout + p.stderr[-400:])
+check("help names slow", "slow [number | undo]" in run("help")[1])
+reset_slow()
 
 print(f"\n{'✓ PASS' if not fails else '✗ FAIL'}: {checks - len(fails)}/{checks} checks")
 if fails:

@@ -62,6 +62,7 @@ off … note kids in the car                     optional note
 on | on since 20m          end now / in the past (a pause that began after that time is deleted)
 status | log [n] | undo    undo = delete the newest window
 ignore <playlist|album|artist link> [label]   unignore <link | number from log>
+slow | slow <number> | slow undo               never play a song again (below)
 ```
 - **Strict parser:** unknown words get a usage reply, so `2hr` never silently starts an open-ended
   pause.
@@ -71,6 +72,26 @@ ignore <playlist|album|artist link> [label]   unignore <link | number from log>
 - **Exit codes:** 0 = answered, 2 = usage error, 1 = failure (traceback on stderr).
 - **Play counts** are recorded plays in the window plus sampler exposures ≥ 5 s that Spotify hasn't
   recorded yet.
+
+## Slow songs (v2.30, `/profiling slow`)
+User 2026-12-26: slow songs make the driver sleepy. The mark is the user's own call; nothing marks a
+song automatically, and there is no tempo screen.
+
+```
+slow          the song playing now (sampler heartbeat < 90 s old, or paused < 10 min);
+              otherwise lists the last 10 plays
+slow 3        the third of that list (the list shown keeps its numbers for 12 h)
+slow undo     reverses the newest mark
+```
+
+- Stored in `song_label` by `src/song_label.py` (standard library only).
+- `composer._Picker` refuses a slow song, so every path does: favourites, throwbacks, every
+  fallback fill, the cooldown relax, greyed-out spares, encores, DeepSeek picks, releases / scout,
+  discovery and away mode.
+- Matched by track ID, and by name + artists (the same song on another release). A relinked song is
+  marked under both IDs. Another title (`(Sped Up)`) is another song.
+- Takes effect from the next refresh; today's playlist is not rewritten.
+- Taste is untouched: affinity, DeepSeek feedback, skips and retirement work as before.
 
 ## Where it shows
 - **03:00 banner:**
@@ -122,6 +143,7 @@ plays.
 - the command flow;
 - ignore rules;
 - the view and its overlap rule;
+- `slow` marks (now playing, list, number, undo) and every composition path, stdlib only;
 - every taste reader;
 - "heard" staying raw;
 - banner and counts;

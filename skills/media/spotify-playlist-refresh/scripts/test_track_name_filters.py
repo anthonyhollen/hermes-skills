@@ -35,6 +35,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "spotify-refresh" / "src"
 COMPOSER = SRC / "composer.py"
 EXCLUSIONS = SRC / "exclusions.py"
+SONG_LABEL = SRC / "song_label.py"
 
 
 def _extract(source_path, re_names, fn_names):
@@ -76,16 +77,14 @@ def _load_unplayable_filter():
 
 def _load_dedupe_helpers():
     """
-    Extract _normalize_track_name / _track_sig / _dedupe_tracks from composer.py
-    without importing the module (they only depend on `re`; exec order in the
-    shared namespace doesn't matter because functions resolve globals at call
-    time — all three land in ns before any is invoked).
+    _normalize_track_name / _track_sig (defined as norm_name / track_sig in
+    song_label.py, v2.30) and composer's _dedupe_tracks, without importing either
+    module (they only depend on `re`; functions resolve globals at call time).
     """
-    return _extract(
-        COMPOSER,
-        set(),
-        {"_normalize_track_name", "_track_sig", "_dedupe_tracks"},
-    )
+    sig = _extract(SONG_LABEL, set(), {"norm_name", "track_sig"})
+    ns = _extract(COMPOSER, set(), {"_dedupe_tracks"})
+    ns.update(_normalize_track_name=sig["norm_name"], _track_sig=sig["track_sig"])
+    return ns
 
 
 def _load_exclusions_module():

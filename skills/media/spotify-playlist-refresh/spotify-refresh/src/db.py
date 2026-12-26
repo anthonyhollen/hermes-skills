@@ -4,8 +4,8 @@ Schema: play_events, track_cache, blocklist, oauth_token, run_log, affinity_snap
 plus the v2.18 skip-signal tables (playlist_version*, player_sample, play_segment,
 sampler_coverage, sampler_state, skip_signal, skip_label) and the v2.19 DeepSeek
 discovery tables (llm_batch, llm_pick, artist_name, release_scan, album_tracks_cache) and
-the Spotify catalogue guard (api_call_log, api_guard), unplayable_track (v2.30) —
-see references/schema.md.
+the Spotify catalogue guard (api_call_log, api_guard), unplayable_track and
+song_label (v2.30) — see references/schema.md.
 WAL mode enabled on every connection. affinity_snapshot is write-only for observability.
 """
 
@@ -303,6 +303,21 @@ CREATE TABLE IF NOT EXISTS unplayable_track (
     first_seen INTEGER NOT NULL,
     last_seen  INTEGER NOT NULL,
     until_ms   INTEGER NOT NULL
+);
+
+-- ── v2.30 the listener's marks on songs (src/song_label.py) ─────────────────────
+-- 'slow' (/profiling slow): never composed again, under this ID or the same song
+-- (name + artists) on another release. 'ok' (rotation.py ok): approved for the
+-- buried-favourite slot. Only the listener's commands write here.
+CREATE TABLE IF NOT EXISTS song_label (
+    track_id     TEXT PRIMARY KEY,
+    label        TEXT NOT NULL,      -- slow | ok
+    prev_label   TEXT,               -- what '/profiling slow undo' restores (NULL = unmarked)
+    name         TEXT,
+    artist_ids   TEXT,               -- JSON array
+    artist_names TEXT,               -- JSON array
+    marked_at    INTEGER NOT NULL,   -- unix ms; one command = one stamp
+    origin       TEXT                -- discord | cli
 );
 """
 

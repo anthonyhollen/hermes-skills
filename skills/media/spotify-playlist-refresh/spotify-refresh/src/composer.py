@@ -9,7 +9,7 @@ while picking (see _Picker), then a fallback fill tops the playlist up to size.
 
 import math, random, re, os, sys
 from datetime import datetime, timezone
-import db, client, scorer, exclusions, skip_signals, rotation
+import db, client, scorer, exclusions, skip_signals, rotation, song_label
 
 # ── composition params — read live from config.yaml (playlist block) ───────────
 # (defaults below are the current production values; edit config.yaml to tune)
@@ -236,33 +236,12 @@ def _is_unplayable(track: dict) -> bool:
 # IDs — e.g. 'Shapeshifter' by Baby DONT Cry exists both as the standalone
 # single (0kkqkpgbkLFpopZqPAH1CO) and on 'The 1st Mini Album [AFTER CRY]'
 # (6ONjO8j2uE9Y9wPgbYR3fw). Discovery can surface the album copy while the
-# liked single sits in core, and both pass the track-ID check. These helpers
-# build a (normalized name, artist set) signature so the same song from the
-# same artist(s) is kept once, first occurrence wins (core favorites precede
+# liked single sits in core, and both pass the track-ID check. The (normalized
+# name, artist set) signature lives in song_label.py, so a song marked slow and a
+# duplicate mean the same "song"; first occurrence wins (core favorites precede
 # discovery/wildcard in the combined pool, so the liked/heard release is kept).
-def _normalize_track_name(name: str) -> str:
-    """Lowercase + collapse whitespace; enough to catch case/space variants
-    without merging distinct versions ('Song' vs 'Song (Sped Up)')."""
-    return re.sub(r"\s+", " ", (name or "").strip().lower())
-
-
-def _track_sig(track: dict):
-    """
-    Signature identifying 'the same song by the same artist(s)'.
-    Two tracks sharing a sig are duplicates even with different track IDs.
-    Returns None when the track has no usable name or no artist info —
-    such tracks (local files / regional entries) are never sig-deduped.
-    """
-    name = _normalize_track_name(track.get("name", ""))
-    if not name:
-        return None
-    artist_ids = [a for a in (track.get("artist_ids") or []) if a]
-    if artist_ids:
-        return (name, frozenset(artist_ids))
-    artist_names = frozenset(_normalize_track_name(a) for a in (track.get("artist_names") or []) if a)
-    if not artist_names:
-        return None
-    return (name, artist_names)
+_normalize_track_name = song_label.norm_name
+_track_sig = song_label.track_sig
 
 
 def _dedupe_tracks(pool: list[dict]) -> list[dict]:
@@ -337,9 +316,10 @@ class _Picker:
     no refill.) Tracks with no known artist ID are never bucketed under the caps.
     """
 
-    def __init__(self, blocked: set[str], cooldown=None):
+    def __init__(self, blocked: set[str], cooldown=None, marks=None):
         self.blocked = blocked
         self.cooldown = cooldown          # (ids, sigs) with skip signals on, else None
+        self.marks = marks                # song_label.Marks: 'slow' songs are never placed
         self.ids: set[str] = set()
         self.sigs: set = set()
         self.artist_counts: dict[str, int] = {}
@@ -348,6 +328,8 @@ class _Picker:
         tid = t.get("track_id") or ""
         if not tid or tid in self.ids:
             return False
+        if self.marks and self.marks.label(t) == song_label.SLOW:
+            return False  # every section, fallback, relax and spare goes through here
         sig = _track_sig(t)
         if sig is not None and sig in self.sigs:
             return False  # same song from same artist(s) already picked (different release ID)
@@ -596,7 +578,8 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         blocked |= playability.blocked_ids()    # greyed out lately (returns after retry_days)
     except Exception as e:
         print(f"⚠️  greyed-out memory unavailable ({type(e).__name__}: {e})", file=sys.stderr)
-    picker   = _Picker(blocked, cooldown)
+    marks    = song_label.load()    # v2.30 the listener's 'slow' / 'ok' marks
+    picker   = _Picker(blocked, cooldown, marks)
     core_counts, tb_counts, new_artists, enc_counts = {}, {}, {}, {}   # per-artist, per section
 
     # v2.19: DeepSeek picks + similar artists' new releases replace the artist

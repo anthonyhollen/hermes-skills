@@ -1,6 +1,6 @@
 # Changelog — spotify-playlist-refresh
 
-## 2.30.0 — 2026-12-26 (greyed-out songs, repeats)
+## 2.30.0 — 2026-12-26 (greyed-out songs, repeats, slow marks)
 
 Reported: songs shown greyed out in Spotify kept landing on the playlist. Five were
 confirmed unplayable that day (Too Too, TA-DA!, MADELEINE, Crystal, Spies Demon Hunters);
@@ -40,6 +40,17 @@ extra encores (21 Dec: 7 new songs and 9 repeats).
 - **Banner:** says whenever favourites filled new-song slots, also after a good batch.
 - A short night can now carry more new songs from releases and fan playlists, which have no
   K-pop or tempo check.
+
+Reported: slow songs make the driver sleepy.
+
+- **`/profiling slow`** marks the song playing now (sampler heartbeat under 90 s), else lists the
+  last 10 plays; `slow 3` marks the third, `slow undo` reverses the last mark. No plugin change.
+- **A marked song is never composed again**, under its track ID or the same song (name +
+  artists) on another release: every section, fallback fill, the cooldown relax, greyed-out
+  spares, encores, away mode (`composer._Picker`).
+- New module `src/song_label.py` (standard library only) and table `song_label`; composer's
+  duplicate signature moved there so both mean the same "song".
+- **Manual only:** no tempo or beat screen.
 
 ## 2.29.0 — 2026-12-26 (new songs: K-pop acts, 2018 or later)
 

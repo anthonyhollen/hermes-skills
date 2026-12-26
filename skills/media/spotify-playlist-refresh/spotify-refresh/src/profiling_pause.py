@@ -22,16 +22,19 @@ CLI (run from src/, or ~/.hermes/scripts/spotify_profiling.py; /profiling in Dis
   off [3h | for 90m | until 21:00] [since 17:40 | since 30m] [note <text>]
   on [since 20m]      status      log [n]      undo
   ignore <playlist link> [label]      unignore <link | number>
+  slow [number | undo]                v2.30: never play that song again (song_label.py)
 Stdlib only (no token, network or PyYAML): it must answer within the gateway's
 quick-command budget even when Spotify or the DB's other users are slow.
 """
 
+import json
 import re
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
 
 import db
+import song_label
 
 SGT = timezone(timedelta(hours=8))
 MIN_MS = 60 * 1000
@@ -43,6 +46,11 @@ PLAYLIST_ID = "4y4Fd7Pg52Ubi0zqJBNJnm"   # = refresher.PLAYLIST_ID (DJ Hermes �
 PLAYLIST_URI = f"spotify:playlist:{PLAYLIST_ID}"
 SEG_MIN_LISTEN_MS = 5000
 DISCORD_MAX = 1900                 # one Discord message (2000) with room to spare           # an exposure shorter than this is not "a play" in the counts
+NOW_PLAYING_MS = 90 * 1000         # an older sampler heartbeat says nothing about "now"
+PAUSED_NOW_MS = 10 * MIN_MS        # a song paused longer than this is no longer "the one playing"
+SLOW_LIST_N = 10                   # plays `slow` lists when nothing is playing
+SLOW_LIST_MIN_LISTEN_MS = 1000     # a song left after a second or two is still one you may mean
+SLOW_LIST_TTL_MS = 12 * HOUR_MS    # `slow 3` = the third of the list last shown, this long
 
 
 class UsageError(ValueError):
@@ -347,7 +355,105 @@ def inactive_text(info: dict | None, anchor_ms: int | None) -> str:
 
 
 HELP = ("Usage: /profiling off [3h | until 21:00] [since 17:40 | since 30m] [note <text>] · "
-        "on [since 20m] · status · log · undo · ignore <playlist link> [label] · unignore <link or number>")
+        "on [since 20m] · status · log · undo · ignore <playlist link> [label] · unignore <link or number> · "
+        "slow [number | undo] (the song playing now, or one of the last played: never play it again)")
+
+
+# ── slow songs (v2.30, song_label.py) ────────────────────────────────────────
+
+def _as_song(s: dict, at_ms: int) -> dict:
+    """A sampler segment (open or closed) as a markable song."""
+    return {"track_id": s.get("track_id"), "linked_from": s.get("linked_from"), "name": s.get("name"),
+            "artist_ids": [a for a in (s.get("artist_ids") or []) if a],
+            "artist_names": [a for a in (s.get("artists") or []) if a], "at_ms": at_ms}
+
+
+def _title(p: dict) -> str:
+    who = ", ".join((p.get("artist_names") or [])[:2])
+    name = (p.get("name") or p["track_id"])[:60]
+    return f"{name} — {who[:40]}" if who else name
+
+
+def now_playing(now: int) -> dict | None:
+    """The song on the player, only while the sampler's heartbeat is fresh."""
+    hb = db.get_sampler_state("heartbeat") or {}
+    seen = min(hb.get("t") or 0, hb.get("last_ok") or 0)    # last_ok: the newest sample that answered
+    if now - seen >= NOW_PLAYING_MS or hb.get("status") not in ("playing", "paused"):
+        return None
+    s = (db.get_sampler_state("segmenter") or {}).get("open")
+    if not s or not s.get("track_id"):
+        return None
+    if hb["status"] == "paused" and now - (s.get("last_play_t") or 0) > PAUSED_NOW_MS:
+        return None                                         # left paused: list instead
+    return _as_song(s, now)
+
+
+def recent_plays(n: int = SLOW_LIST_N) -> list[dict]:
+    """The last n different songs, newest first: the sampler's open and closed
+    exposures, plus recorded plays it missed. Raw (a paused play counts: the
+    mark is the listener's own call)."""
+    plays = []
+    s = (db.get_sampler_state("segmenter") or {}).get("open")
+    if s and s.get("track_id"):             # stopped on it: not closed for up to 2 h
+        plays.append(_as_song(s, s.get("last_play_t") or s.get("last_seen") or 0))
+    with db.get_conn() as conn:
+        segs = conn.execute("SELECT data FROM play_segment ORDER BY exit_hi DESC LIMIT ?", (n * 6,)).fetchall()
+        events = conn.execute("SELECT track_id, played_at FROM play_events ORDER BY played_at DESC LIMIT ?",
+                              (n * 6,)).fetchall()
+    for (data,) in segs:
+        d = json.loads(data)
+        if (d.get("listened_hi") or 0) >= SLOW_LIST_MIN_LISTEN_MS:
+            plays.append(_as_song(d, d.get("exit_hi") or 0))
+    stored = song_label.describe([t for t, _ in events])
+    plays += [dict(stored[t], linked_from=None, at_ms=at) for t, at in events if t in stored]
+    out, seen = [], set()
+    for p in sorted(plays, key=lambda p: -p["at_ms"]):
+        keys = {p["track_id"], p.get("linked_from"), song_label.track_sig(p)} - {None}
+        if not keys & seen:
+            out.append(p)
+        seen |= keys
+        if len(out) >= n:
+            break
+    return out
+
+
+def _mark_slow(p: dict, now: int, origin: str) -> str:
+    # a relinked song plays under one ID and sits on the playlist under the other
+    tracks = [p] + ([dict(p, track_id=p["linked_from"])] if p.get("linked_from") else [])
+    if not song_label.mark_slow(tracks, now, origin):
+        return f"🐢 {_title(p)} is already marked slow."
+    return (f"🐢 Marked slow: {_title(p)}. It won't be put on a playlist again (from the next refresh). "
+            "/profiling slow undo to reverse.")
+
+
+def cmd_slow(toks: list[str], now: int, origin: str) -> str:
+    word = toks[0].lower() if toks else ""
+    if len(toks) > 1 or not (word in ("", "undo") or re.fullmatch(r"\d{1,2}", word)):
+        raise UsageError("Use '/profiling slow', '/profiling slow 3' or '/profiling slow undo'.")
+    if word == "undo":
+        undone = song_label.undo_slow()
+        if not undone:
+            return "Nothing to undo — no song is marked slow."
+        back = " (approved again)" if undone[0]["prev_label"] == song_label.OK else ""
+        return f"↩️ No longer marked slow: {_title(undone[0])}{back}."
+    if not word:
+        playing = now_playing(now)
+        if playing:
+            return _mark_slow(playing, now, origin)
+        plays = recent_plays()
+        if not plays:
+            return "Nothing is playing and no plays are stored yet."
+        db.set_sampler_state("slow_list", {"at": now, "plays": plays})     # numbers stay put
+        marks = song_label.load()
+        return "\n".join(["Nothing is playing. Last songs played — /profiling slow <number> marks one:"]
+                         + [f"  {i}. {_title(p)} ({fmt_when(p['at_ms'], now)})"
+                            + (" · marked slow" if marks.label(p) == song_label.SLOW else "")
+                            for i, p in enumerate(plays, 1)])
+    shown = db.get_sampler_state("slow_list") or {}
+    plays = (shown.get("plays") if now - (shown.get("at") or 0) < SLOW_LIST_TTL_MS else None) or recent_plays()
+    if not 1 <= int(word) <= len(plays):
+        raise UsageError(f"There is no song {word}: {len(plays)} are listed.")
+    return _mark_slow(plays[int(word) - 1], now, origin)
 
 
 # ── commands ─────────────────────────────────────────────────────────────────
@@ -645,6 +751,8 @@ def run(argv: list[str], now_ms: int | None = None, origin: str = "cli") -> tupl
             return 0, cmd_log(rest, now)
         if verb == "undo":
             return 0, cmd_undo(now)
+        if verb == "slow":
+            return 0, cmd_slow(rest, now, origin)
         if verb == "ignore":
             return 0, cmd_ignore(rest, now)
         if verb in ("unignore", "unignore-playlist"):

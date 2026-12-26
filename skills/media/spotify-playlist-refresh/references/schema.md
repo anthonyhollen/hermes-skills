@@ -95,6 +95,11 @@ call it every run.
   TTL (`DELETE WHERE computed_at < now − 90·86400·1000`). Weekly
   `PRAGMA incremental_vacuum` on Sunday **SGT** (`vacuum_weekday`). Not comparable
   across 2026-09-23 (ms_played migration).
+- **song_label** (v2.30) — `track_id` PK, `label` `'slow'` | `'ok'`, `prev_label` (what
+  `slow undo` restores), `name, artist_ids, artist_names` (JSON; the same song on another
+  release), `marked_at, origin`. Written only by the user's commands (`song_label.py`:
+  `/profiling slow`, `rotation.py ok`). `sampler_state` key `slow_list` = the plays last listed
+  by `/profiling slow`.
 - **profiling_pause** (v2.27) — `pause_id, start_ms, end_ms` (NULL = until turned on;
   a future value = automatic resume, no job), `created_at, origin, note`. Written only
   by `profiling_pause.py` (`/profiling`).

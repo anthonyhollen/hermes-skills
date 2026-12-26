@@ -61,6 +61,7 @@ for PyYAML (cron's Hermes venv has none) — keep it in any new wrapper (CHANGEL
     ├── composer.py    # core + throwback + llm + wildcard (or v2.18 discovery) via _Picker (counts from config); away mode (v2.25)
     ├── rotation.py    # v2.26 loved-songs library, throwback order, retirement, never-reached picks (DB only)
     ├── llm_discovery.py # v2.19 DeepSeek job: profile → picks → verified candidates (llm_batch/llm_pick)
+    ├── song_label.py  # v2.30 the user's marks: 'slow' songs are never composed
     ├── llm_report.py  # v2.21 nightly DeepSeek skip report vs the artist-graph benchmark (DB only)
     ├── profiling_pause.py   # v2.27 profiling pause: windows, ignored playlists, the mask, /profiling CLI
     ├── refresher.py   # refresh_playlist() orchestration + stage budgets (+ playlist_version)
@@ -125,7 +126,8 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   skipped on 3 days → retired (v2.26).
   → `references/skip-signals.md`.
 - **Profiling pause (v2.27, user 2026-12-10)** — `/profiling off [3h | until
-  21:00] [since 30m]`, `on`, `status`, `log`, `undo`, `ignore <playlist link>`
+  21:00] [since 30m]`, `on`, `status`, `log`, `undo`, `ignore <playlist link>`,
+  `slow [n | undo]` (v2.30: never play that song again)
   (Discord slash command, plugin `dj-profiling` → `~/.hermes/scripts/spotify_profiling.py`,
   no LLM). Plays in a pause window or from an ignored playlist are hidden from
   every taste reader (`profiled_play_events` view + the skip_signal rebuild
@@ -215,7 +217,7 @@ API call.
 |---|---|
 | `references/scoring-and-composition.md` | ms_played inference, migration, scoring tables, composition/picker, caching, dry_run, stage budgets, client retry policy |
 | `references/filters.md` | output filters, category + album exclusions, adding a filter, regex/patch pitfalls |
-| `references/profiling.md` | v2.27 profiling pause: why windows, what is hidden / still heard, commands, plugin install, backdating caveats |
+| `references/profiling.md` | v2.27 profiling pause (what is hidden, commands, plugin), v2.30 `slow` marks |
 | `references/supply-and-tuner.md` | v2.28: the Dec 2026 supply collapse, wider "new", fan-playlist scout, front layout, auto-tuner (modes, levers, revert) |
 | `references/rotation.md` | v2.26 favourites rotation: why, loved library, throwbacks, retirement, never-reached picks, ops, rollback |
 | `references/schema.md` | SQLite tables, run_log detail shapes, config.yaml (what is / isn't read) |
@@ -224,10 +226,10 @@ API call.
 | `references/feb-2026-api-audit.md` | before touching any Spotify API call |
 | `references/wildcard-rate-limit.md` | wildcard fill / album-endpoint rate limits |
 | `references/impl-notes.md` | composer fixes, verification commands (incl. full-refresh copy test) |
-| `references/llm-discovery.md` | v2.19 DeepSeek discovery: probe evidence, flow, new-artist / no-J-pop / matching rules, run safety, ops, rollback, cost |
+| `references/llm-discovery.md` | v2.19 DeepSeek discovery: evidence, flow, matching rules, safety, ops, cost |
 | `references/skip-signals.md` | v2.18 skip detection: sampler, fallback tiers, cooldown/demote/bans, digest + labels, acceptance gates, service ops |
 | `references/skip-detection-limitation.md` | why recently-played misses skips (history); manual blocklist |
-| `references/artist-avoidance-decay.md`, `polling-data-loss.md`, `discovery-underfill-diagnosis.md`, `spec-compliance-audit.md`, `spec-impl-findings.md`, `post-full-run-findings.md` | history: avoided-artist decay, poll coverage (May 2026), artist-ID underfill, old audits (dated notes at top) |
+| `references/artist-avoidance-decay.md`, `polling-data-loss.md`, `discovery-underfill-diagnosis.md`, `spec-compliance-audit.md`, `spec-impl-findings.md`, `post-full-run-findings.md` | history and old audits (dated notes at top) |
 | `CHANGELOG.md` | what changed and why, per version |
 
 Test posts go to the playground `1501742338639401071` only.
