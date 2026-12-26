@@ -33,9 +33,17 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from article_id import MIN_CONTENT_CHARS   # noqa: E402 — single owner for the guard
+from article_id import AGGREGATOR_SOURCES   # noqa: E402
 from bounded_http import (TooLarge, read_bounded,   # noqa: E402
                           request_bounded)
+from excerpt import excerpt, sentences as _sentences, strip_footer   # noqa: E402
+from page_text import fetch_pages   # noqa: E402
+from topic_signals import PRICE_TOPICS, RELEASE_TOPICS   # noqa: E402
+try:        # the repeat check is optional: a broken module must never cost the brief
+    import same_event  # noqa: E402
+except Exception as _e:                         # noqa: BLE001
+    print(f"[WARN] same_event.py unavailable ({type(_e).__name__}: {_e})", file=sys.stderr)
+    same_event = None
 
 BASE_DIR    = os.path.expanduser("~/.hermes/morning-brief")
 INPUT_FILE  = os.path.join(BASE_DIR, "articles.json")
@@ -83,9 +91,10 @@ PROMPT_CONTENT_CHARS = {
 # recovers it. Permanent rejections (handled inside call_model) are not looped.
 SUMMARY_RETRIES         = 2     # extra attempts after the first
 SUMMARY_BACKOFF_SECONDS = 1.5   # linear backoff between attempts
-# Below this content length there's nothing to summarize OR extract — paywall teaser.
-# Same threshold fetch_rss scores against; owned by article_id so the two can't drift.
-MIN_SUMMARIZABLE_CHARS  = MIN_CONTENT_CHARS
+# A feed lede shorter than this leaves the model nothing to do but repeat it ("Summary
+# unavailable"), so a chosen article's text is read from its page first (1.14).
+SHORT_TEXT_CHARS    = 700
+PAGE_BUDGET_SECONDS = 15
 
 # Inline reasoning wrapper emitted by some chat_completions models (stripped from
 # the visible content). Anthropic-mode reasoning arrives as separate "thinking"
@@ -292,9 +301,11 @@ def _extract_chat(data: dict) -> str:
         content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
     return strip_reasoning(content)
 
-def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: int) -> str:
+def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: int,
+               extra: dict = None) -> str:
     """Single chat turn against the active provider. Returns the visible text, or ""
-    if it can't get one after retries.
+    if it can't get one after retries. `extra` adds chat_completions payload fields; a
+    400 drops them and re-posts.
 
     Hardening (2026-06-01):
       - #2 Disables extended reasoning on the anthropic wire (`thinking: disabled`):
@@ -327,6 +338,7 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
         runtime["model"], runtime["base_url"], runtime["api_key"], runtime["api_mode"],
     )
     deadline = _DEADLINE[0]
+    extras = dict(extra or {}) if api_mode != "anthropic_messages" else {}
 
     def _post(read_timeout: float):
         if api_mode == "anthropic_messages":
@@ -366,6 +378,7 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
             }
         if _FEAT["temperature"]:
             payload["temperature"] = 0.3
+        payload.update(extras)
         # request_bounded + read_bounded put the WHOLE call under `deadline` — see
         # bounded_http for why a per-socket timeout=/an inter-chunk check is not enough.
         return read_bounded(
@@ -383,6 +396,9 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
         try:
             used = dict(_FEAT)            # what THIS payload was built with
             resp = _post(min(REQUEST_TIMEOUT, remaining))
+            if resp.status_code == 400 and extras:
+                extras.clear()
+                resp = _post(min(REQUEST_TIMEOUT, max(1.0, deadline - time.monotonic())))
             # Downgrade loop: at most one pass per optional feature. A single pass was
             # not enough — when a provider rejects BOTH `temperature` and `thinking`,
             # the re-post's own 400 was never re-examined, and (with the fast-fail
@@ -454,31 +470,7 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
     return ""
 
 
-_GREETING_RE = re.compile(
-    r"^(hi|hello|hey|good (morning|evening))\b|^welcome\b|^listen to\b|^sponsored\b", re.I)
-
-def _extractive_fallback(content: str, category: str) -> str:
-    """Clean sentence-boundary extract for when the model can't produce a summary (#3).
-
-    Better than the old `content[:200] + "..."` hard cut, which sliced mid-word and
-    then rendered as "Summary unavailable" — the reader got nothing. This returns the
-    first 2 (maybe-relevant) or 3 (must-read) whole sentences so they at least get the
-    gist. Marked via `summary_is_extractive` so send_brief shows it instead of
-    suppressing it as a failed synthesis.
-    """
-    text = re.sub(r"\s+", " ", content).strip()
-    if not text:
-        return ""
-    # Abbreviation-safe splitter (the naive one ended "Welcome to Installer No." at "No."),
-    # and skip greeting/boilerplate openers ("Hi, friends!") and scraps under 25 chars.
-    every = _sentences(text)
-    kept = [x for x in every if not _GREETING_RE.match(x)] or every
-    sentences = [x for x in kept if len(x) >= 25] or kept
-    n = 3 if category == "must_read" else 2
-    extract = " ".join(s.strip() for s in sentences[:n]).strip()
-    if len(extract) > 600:                      # guard against a single runaway sentence
-        extract = extract[:600].rsplit(" ", 1)[0] + "…"
-    return extract
+_extractive_fallback = excerpt     # whole-sentence extract when the model gives nothing (#3)
 
 
 # The model sees only the RSS lede; on a short one it narrates its own input ("…though the
@@ -505,29 +497,6 @@ _ABSENCE_RE = re.compile(
     r"|\bnot (specified|mentioned|included|provided|disclosed|stated|detailed)\b", re.I)
 _META_CLAUSE_RE = re.compile(
     r"\s*[,;]\s*(though|although|but|however|while)\b[^.!?]*$", re.I)
-_ABBREV = {"u.s", "u.k", "e.u", "dr", "mr", "mrs", "ms", "st", "jr", "sr", "inc", "corp",
-           "vs", "no", "fig", "approx", "etc", "e.g", "i.e"}
-
-def _sentences(line: str) -> list:
-    """Split on . ! ? + space + capital, but not after an abbreviation, an initial
-    ("J. R."), or a list marker ("2." as the whole segment so far). A sentence that
-    merely ENDS in a number or version ("…ships in 2027.", "…Z9 II.") still splits."""
-    out, start = [], 0
-    for m in re.finditer(r"[.!?](?=\s+[A-Z“\"'(])", line):
-        seg = line[start:m.start()]
-        prev = re.search(r"([\w.]+)$", seg)
-        raw = prev.group(1) if prev else ""
-        tok = raw.lower().rstrip(".")
-        if (tok in _ABBREV or (len(raw) == 1 and raw.isupper())
-                or re.fullmatch(r"\s*\d{1,2}", seg)):
-            continue
-        out.append(line[start:m.end()].strip())
-        start = m.end()
-    tail = line[start:].strip()
-    if tail:
-        out.append(tail)
-    return out
-
 def _is_meta(sent: str) -> bool:
     return bool(_META_INPUT_RE.search(sent) and _ABSENCE_RE.search(sent))
 
@@ -551,10 +520,49 @@ def _drop_meta_sentences(summary: str) -> str:
     return trimmed or summary        # never empty a summary — the original beats nothing
 
 
+def article_text(article: dict) -> str:
+    """The article page's text when it was read and says more than the feed did."""
+    content = strip_footer(article.get("content", "") or "")
+    page = article.get("page_text") or ""
+    return page if len(page) > len(content) else content
+
+
+def read_short_pages(articles: list) -> None:
+    """Set `page_text` on chosen articles whose feed text is too short to summarise."""
+    short = [a for a in articles if len(a.get("content", "") or "") < SHORT_TEXT_CHARS
+             and a.get("source") not in AGGREGATOR_SOURCES and "reddit.com" not in (a.get("url") or "")]
+    if not short:
+        return
+    texts = fetch_pages([a.get("url", "") for a in short], PAGE_BUDGET_SECONDS)
+    for a in short:
+        if len(texts.get(a.get("url"), "")) > len(a.get("content", "") or ""):
+            a["page_text"] = texts[a["url"]]
+    print(f"Read {sum('page_text' in a for a in short)} of {len(short)} article pages "
+          f"with short feed text")
+
+
+def check_repeats(data: dict, runtime: dict):
+    """same_event.reselect with its own slice of the step budget; None keeps the picks."""
+    step_deadline = _DEADLINE[0]
+
+    def ask(system_prompt: str, user_prompt: str) -> str:
+        _DEADLINE[0] = min(step_deadline, time.monotonic() + same_event.BUDGET_SECONDS)
+        try:
+            return call_model(runtime, system_prompt, user_prompt, same_event.MAX_TOKENS,
+                              extra=same_event.EXTRA)
+        finally:
+            _DEADLINE[0] = step_deadline
+    try:
+        return same_event.reselect(data, ask) if same_event else None
+    except Exception as e:                      # noqa: BLE001 — never costs the brief
+        print(f"[WARN] repeat check failed ({type(e).__name__}: {e})", file=sys.stderr)
+        return None
+
+
 def summarize_article(article: dict, runtime: dict) -> dict:
     """Summarize one article with the active model. Returns the updated dict."""
     category = article.get("_category", "maybe_relevant")
-    content  = article.get("content", "") or ""
+    content  = article_text(article)
     title    = article.get("title", "")
     source   = article.get("source", "")
 
@@ -571,6 +579,8 @@ def summarize_article(article: dict, runtime: dict) -> dict:
             "Be concise and factual. Include key facts and implications. "
             "Do not start with 'This article'. " + _NO_META_RULE
         )
+    if set(article.get("_topics") or []) & set(RELEASE_TOPICS + PRICE_TOPICS):
+        system_prompt += " Include any prices and benchmark figures the text gives."
     # The URL is deliberately NOT sent: the model never refers to it (it is told to
     # produce prose only, and the link is rendered by send_brief from the stored
     # field), so it was ~144 chars of dead weight in every prompt.
@@ -589,14 +599,13 @@ def summarize_article(article: dict, runtime: dict) -> dict:
     summary = _drop_meta_sentences(summary)
     if summary:
         article["summary"] = summary
-    elif len(content) < MIN_SUMMARIZABLE_CHARS:
-        # Genuinely too little text to summarize or extract — paywall teaser.
-        article["summary"] = "Summary unavailable — article may be paywalled."
     else:
-        # Model couldn't summarize but we have real content — show a clean extract (#3)
-        # rather than nothing. Flag it so send_brief displays it as-is.
+        # Model couldn't summarize: show a clean extract (#3) rather than nothing. Flag
+        # it so send_brief displays it as-is. The placeholder is only for no text at all.
         article["summary"] = _extractive_fallback(content, category)
-        article["summary_is_extractive"] = True
+        article["summary_is_extractive"] = bool(article["summary"])
+        if not article["summary"]:
+            article["summary"] = "Summary unavailable — article may be paywalled."
 
     return article
 
@@ -644,6 +653,18 @@ async def main():
         sys.exit(1)
     must_read = data.get("must_read", [])
     maybe_rel = data.get("maybe_relevant", [])
+    matched_and_dropped = data.get("matched_and_dropped", 0)
+    event_repeats = []
+    again = check_repeats(data, runtime)
+    if again:
+        matched_and_dropped += (len(must_read) + len(maybe_rel)
+                                - len(again["must_read"]) - len(again["maybe_relevant"]))
+        must_read, maybe_rel = again["must_read"], again["maybe_relevant"]
+        event_repeats = again["event_repeats"]
+    try:
+        read_short_pages(must_read + maybe_rel)
+    except Exception as e:                      # noqa: BLE001 — extra text is optional
+        print(f"[WARN] article pages skipped ({type(e).__name__}: {e})", file=sys.stderr)
     print(f"Must-read articles to summarize: {len(must_read)}")
     print(f"Maybe-relevant articles to summarize: {len(maybe_rel)}")
 
@@ -664,7 +685,7 @@ async def main():
             # reader got nothing, while the intended path gives a readable excerpt.
             # (`or ""` because a null content would make the slice a TypeError here,
             # crashing main() before the output file is written.)
-            art_content = art.get("content", "") or ""
+            art_content = article_text(art)
             art["summary"] = _extractive_fallback(
                 art_content, art.get("_category", "maybe_relevant"))
             art["summary_is_extractive"] = True
@@ -680,10 +701,11 @@ async def main():
     out = {
         "total_scanned":       data.get("total_scanned", 0),
         "skipped":             data.get("skipped", 0),
-        "matched_and_dropped": data.get("matched_and_dropped", 0),
+        "matched_and_dropped": matched_and_dropped,
         "must_read":           processed_mr,
         "maybe_relevant":      processed_may,
         "held_retellings":     data.get("held_retellings", []),   # passed through to send_brief
+        "event_repeats":       event_repeats,   # dropped by the repeat check; send_brief records them
     }
 
     # Atomic write (temp + fsync + os.replace). A plain open("w") truncates first and

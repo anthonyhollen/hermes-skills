@@ -12,9 +12,10 @@ Three separate traps, each of which had to be closed:
 
 1. **The body read.** Checking a deadline between chunks does not work: `iter_content(N)`
    blocks until N bytes have arrived, so the check is never reached during a drip.
-   *Fix:* a watchdog thread that calls `socket.shutdown()`, which makes the blocked read
-   return. `resp.close()` alone is not enough — it drops a reference while the fd stays
-   open, and the read keeps waiting (measured: a drip ran 105s against a 10s budget).
+   *Fix:* read on a thread, and after the deadline call `socket.shutdown()`, which makes the
+   blocked read return. `resp.close()` alone is not enough — it drops a reference while the
+   fd stays open, and the read keeps waiting (measured: a drip ran 105s against a 10s
+   budget).
 
 2. **The request phase** — connect, TLS, request write and response headers. None of it is
    reachable by a watchdog armed *after* `requests.get/post` returns, and a host that
@@ -88,19 +89,33 @@ def _underlying_socket(resp):
 
 
 def force_close(resp) -> None:
-    """Interrupt an in-progress body read (safe to call from another thread)."""
+    """Interrupt an in-progress body read (safe to call from another thread).
+
+    Only the PLAIN socket shutdown: SSLSocket.shutdown() also drops its SSL object, and
+    close() frees it, while the reading thread is still inside it. After one such timeout
+    every later TLS read in the process failed with BrokenPipeError (1.14, reproduced on
+    the Pi), which for summarize meant no summaries at all. The reader's own `finally`
+    closes the response.
+    """
     sock = _underlying_socket(resp)
     if sock is not None:
         try:
-            sock.shutdown(socket.SHUT_RDWR)
+            if isinstance(sock, socket.socket):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            else:
+                sock.shutdown(socket.SHUT_RDWR)
+            return
         except Exception:                       # noqa: BLE001 — already closed/EBADF
             pass
-    for target in (getattr(resp, "raw", None), resp):
-        try:
-            if target is not None:
-                target.close()
-        except Exception:                       # noqa: BLE001 — best-effort teardown
-            pass
+    # No socket to shut down: close() can block behind the reader, so never on this thread.
+    def _close():
+        for target in (getattr(resp, "raw", None), resp):
+            try:
+                if target is not None:
+                    target.close()
+            except Exception:                   # noqa: BLE001 — best-effort teardown
+                pass
+    threading.Thread(target=_close, daemon=True).start()
 
 
 def _wait_for(deadline: float, kwargs: dict) -> float:
@@ -142,9 +157,12 @@ def request_bounded(method: str, deadline: float, **kwargs):
         except BaseException as e:              # noqa: BLE001 — handed to the caller
             box["err"] = e
         finally:
-            # If we already gave up, don't leave the socket dangling.
+            # If we already gave up, don't leave the socket dangling (nothing else reads it).
             if box.get("abandoned") and "resp" in box:
-                force_close(box["resp"])
+                try:
+                    box["resp"].close()
+                except Exception:               # noqa: BLE001
+                    pass
 
     thread = threading.Thread(target=_runner, daemon=True)
     thread.start()
@@ -211,37 +229,49 @@ def read_bounded(resp, deadline: float, max_bytes: int) -> BoundedResponse:
     # ANY non-identity encoding takes the raw path: an exact allow-list missed multi-value
     # headers ("gzip, gzip") that urllib3 still decodes, which reopened trap 3.
     raw_mode = bool(enc) and enc != "identity"
-    chunks, total = [], 0
-    # Same inf/NaN hazard as the join above: Timer(inf) raises OverflowError inside the
-    # timer thread, silently leaving the read unwatched. _BODY_READ_FALLBACK is what an
-    # unarmed caller gets.
-    watchdog = threading.Timer(_wait_for(deadline, {"timeout": _BODY_READ_FALLBACK}),
-                               force_close, args=(resp,))
-    watchdog.daemon = True
-    watchdog.start()
-    try:
-        stream = (resp.raw.stream(READ_CHUNK, decode_content=False) if raw_mode
-                  else resp.iter_content(READ_CHUNK))
-        for chunk in stream:
-            if chunk:
-                chunks.append(chunk)
-                total += len(chunk)
-            if total > max_bytes:
-                raise TooLarge("response exceeded %d bytes" % max_bytes)
-            if time.monotonic() > deadline:
-                raise requests.RequestException("budget exhausted mid-body")
-    except (TooLarge, requests.RequestException):
-        raise
-    except Exception as e:                      # noqa: BLE001 — watchdog socket shutdown
+    chunks = []
+    box = {}
+
+    def _reader():
+        total = 0
+        try:
+            stream = (resp.raw.stream(READ_CHUNK, decode_content=False) if raw_mode
+                      else resp.iter_content(READ_CHUNK))
+            for chunk in stream:
+                if chunk:
+                    chunks.append(chunk)
+                    total += len(chunk)
+                if total > max_bytes:
+                    raise TooLarge("response exceeded %d bytes" % max_bytes)
+                if time.monotonic() > deadline:
+                    raise requests.RequestException("budget exhausted mid-body")
+        except BaseException as e:              # noqa: BLE001 — handed to the caller
+            box["err"] = e
+        finally:
+            try:
+                resp.close()
+            except Exception:                   # noqa: BLE001
+                pass
+
+    # On its OWN thread (1.14). Interrupting a stalled TLS read leaves OpenSSL state on the
+    # thread that was reading, and every later TLS read there fails with BrokenPipeError
+    # (reproduced on the Pi: after one summary timed out, none of the rest could work). A
+    # thread that ends takes it along. The join also covers a drip that the in-loop check
+    # never sees, and the same inf/NaN hazard as above (_BODY_READ_FALLBACK).
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    reader.join(_wait_for(deadline, {"timeout": _BODY_READ_FALLBACK}))
+    if reader.is_alive():
+        force_close(resp)
+        reader.join(1.0)
+        raise requests.RequestException("budget exhausted mid-body")
+    err = box.get("err")
+    if err is not None:
+        if isinstance(err, requests.RequestException) or not isinstance(err, Exception):
+            raise err                           # includes TooLarge
         if time.monotonic() > deadline:
             raise requests.RequestException("budget exhausted mid-body")
-        raise requests.RequestException("%s: %s" % (type(e).__name__, e))
-    finally:
-        watchdog.cancel()
-        try:
-            resp.close()
-        except Exception:                       # noqa: BLE001
-            pass
+        raise requests.RequestException("%s: %s" % (type(err).__name__, err))
 
     body = b"".join(chunks)
     if raw_mode and body:

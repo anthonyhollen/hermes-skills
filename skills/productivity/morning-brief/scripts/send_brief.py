@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from article_id import (MIN_CONTENT_CHARS, article_hashes, legacy_hash,  # noqa: E402
                         content_similarity, deep_tokens, same_story, story_tokens,
                         title_overlap, _slots)
+from excerpt import excerpt  # noqa: E402
 try:        # briefs/<date>.json manifest for reaction ratings; optional (see record step)
     import feedback  # noqa: E402
 except Exception as _e:                         # noqa: BLE001
@@ -480,9 +481,7 @@ def get_summary(art: dict, budget: int = MAX_SUMMARY_CHARS) -> str:
     summary = html.unescape(summary)   # decode &#8217;, &#8212;, etc.
 
     # Extractive fallback from summarize.py (#3): the model couldn't summarize, so this
-    # is the article's clean opening sentences. Show it as-is — do NOT run it through
-    # the echo-detector below (it intentionally opens like the content, and a real
-    # excerpt is more useful to the reader than "Summary unavailable").
+    # is the article's clean opening sentences. Show it as-is.
     if art.get("summary_is_extractive") and summary.strip():
         return _cap_summary(_defang_untrusted(summary.strip()), budget)
 
@@ -514,26 +513,17 @@ def get_summary(art: dict, budget: int = MAX_SUMMARY_CHARS) -> str:
             r'(\S.{29,}?)(?:\s*(?:\n\n?|\.)\s*)(?:\1\s*(?:\n\n?|\.)\s*){2,}',
             lambda m: m.group(1).strip() + ". ", summary, flags=re.IGNORECASE).strip()
 
-    # Whether this text is the article's own opening rather than a synthesis. Set when
-    # we build an excerpt ourselves, so the echo-detector below doesn't then discard
-    # the excerpt it was handed — which made the excerpt branch unreachable: every
-    # article with no summary and >=200 chars of content showed the placeholder.
-    is_excerpt = False
+    # Never "Summary unavailable" while there is text to show (1.14): every article that
+    # showed it was rated 👎, whatever the story. The article's own opening sentences go out
+    # instead, both when there is no summary and when the model just copied the text.
+    content = art.get("content", "") or ""
+    page = art.get("page_text") or ""
+    category = art.get("_category", "maybe_relevant")
     if not summary:
-        content = art.get("content", "") or ""
-        if len(content) < MIN_CONTENT_CHARS:
-            summary = "Summary unavailable — article may be paywalled."
-        else:
-            summary = content[:200].strip() + "..."
-            is_excerpt = True
-    # Detect truncated summary: MiniMax sometimes returns the first ~200 chars of
-    # content instead of generating a proper 3-5 sentence summary. This happens when
-    # (a) content is sparse/ambiguous and LLM has nothing to synthesize, or
-    # (b) max_tokens is too low. If summary starts the same way as content (first
-    # 150 chars match), treat it as a failed summary and replace with placeholder.
-    if summary and not is_excerpt and _is_content_copy(summary, art.get("content", "") or ""):
-        # Summary is essentially a verbatim copy of the content — LLM failed to synthesize
-        summary = "Summary unavailable — preview limited. Click to read full article."
+        summary = (excerpt(page, category) or excerpt(content, category)
+                   or "Summary unavailable — article may be paywalled.")
+    elif _is_content_copy(summary, page or content):
+        summary = excerpt(page or content, category) or summary
     return _cap_summary(_defang_untrusted(summary), budget)
 
 # ── Discord send ───────────────────────────────────────────────────────────────
@@ -728,7 +718,7 @@ def build_messages(must_read: list, maybe_rel: list, total_scanned: int,
 
 def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
                   matched_and_dropped: int, dropped_at_send: list = None,
-                  held_retellings: list = None) -> None:
+                  held_retellings: list = None, event_repeats: list = None) -> None:
     if not DISCORD_BOT_TOKEN:
         print("[ERROR] DISCORD_BOT_TOKEN not found.", file=sys.stderr)
         sys.exit(1)
@@ -815,6 +805,10 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
     # shown and not a match for the shown copy, so the hold-back can't be relied on to
     # catch them tomorrow — they're recorded by identity (see CHAINED_TTL_DAYS).
     chained = [c for a in delivered for c in _dict_items(a, "_chained")]
+    # Repeats the model check dropped (same_event.py): same identity-only record, and only
+    # when the whole brief landed — one of them may repeat a story that didn't.
+    if all_articles_delivered and delivered:
+        chained += [c for c in (event_repeats or []) if isinstance(c, dict)]
     recorded = save_seen_articles(delivered, [], twins, chained)
     print(f"✓ Recorded {recorded} articles to seen list "
           f"({len(delivered)} delivered, {len(twins)} twins, {len(chained)} chained)")
@@ -846,7 +840,7 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
 
 def dry_run(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
             matched_and_dropped: int, dropped_at_send: list = None,
-            held_retellings: list = None) -> None:
+            held_retellings: list = None, event_repeats: list = None) -> None:
     """Print the EXACT messages send_messages would post, with their sizes.
 
     Uses the same build_messages() the live path uses, so a dry run now surfaces the
@@ -887,7 +881,7 @@ def dry_run(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
             f"{sum(len(_dict_items(a, '_twins')) for a in list(must_read) + list(maybe_rel))}"
             f" cluster-twin + {len(held_retellings or [])} held re-telling + "
             f"{sum(len(_dict_items(a, '_chained')) for a in list(must_read) + list(maybe_rel))}"
-            f" chained article(s) as seen")
+            f" chained + {len(event_repeats or [])} judged-repeat article(s) as seen")
     print(f"channel: {CHANNEL_ID}  token loaded: {bool(DISCORD_BOT_TOKEN)}")
     print("=== END DRY RUN ===")
 
@@ -1118,12 +1112,15 @@ def main():
     held_retellings = data.get("held_retellings")
     if not isinstance(held_retellings, list):
         held_retellings = []
+    event_repeats = data.get("event_repeats")
+    if not isinstance(event_repeats, list):
+        event_repeats = []
     if dry_run_mode:
         dry_run(must_read, maybe_rel, total_scanned, skipped, matched_and_dropped,
-                dropped_at_send, held_retellings)
+                dropped_at_send, held_retellings, event_repeats)
     else:
         send_messages(must_read, maybe_rel, total_scanned, skipped, matched_and_dropped,
-                      dropped_at_send, held_retellings)
+                      dropped_at_send, held_retellings, event_repeats)
 
 if __name__ == "__main__":
     main()

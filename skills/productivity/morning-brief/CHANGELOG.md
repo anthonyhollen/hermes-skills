@@ -3,6 +3,54 @@
 Per-tune-up provenance. Older per-bug history lives in `references/pitfalls-log.md`
 (31 entries relocated from SKILL.md) and `references/session-fixes.md`.
 
+## 1.14.0 — 2026-12-26 (repeats, missing summaries, deals, interest match)
+
+A review of 30 days of briefs (228 articles) found five things still wrong. The reader: "I
+mostly give a thumbs down for missing summaries. However there are some I downvoted for
+articles not matching my interest." All 9 articles that ever showed "Summary unavailable"
+had been rated 👎 (6 of them The Decoder's), which had pushed The Decoder below the
+must-read floor. Those 9 ratings were removed.
+
+- **Never "Summary unavailable" while there is text** (`excerpt.py`, `page_text.py`).
+  - A chosen article with under 700 chars of feed text is read from its page before
+    summarising, so the model has something to summarise (`page_text` on the article).
+  - When the model still copies the text or returns nothing, the article's opening
+    sentences go out (feed footers stripped). The placeholder remains only for no text.
+  - `page_text` has its own linear tag scanner: the Pi's `html.parser` (Python 3.11) took
+    24.7 s on 40 KB of malformed markup. TechXplore, PetaPixel, Eurogamer (403) and Ars
+    Technica (405) refuse page reads; their feed text is kept.
+- **Repeat check** (`same_event.py`). 23 of the 228 were a story already told, 17 of them
+  invisible to `article_id.same_story`. One model call per run compares today's picks and
+  the next best (30) with each other and with the last 7 days of briefs, then
+  `fetch_rss.classify` chooses again without them. A match the model says has something
+  new in it is kept. Manifests now store a `gist` of what was sent. An answer hiding over
+  70% of the candidates is ignored; `"repeat_check": false` in interests.json turns it off.
+  - Replayed on 30 days (delivered items only): 20 of the 23 caught, one clearly wrong
+    match (an iPhone Duo repair-parts shortage matched to the earlier repair policy) and
+    two judgement calls. About 1 s and 0.05 US cents a day.
+  - The model's "thinking" mode is off: it ran past 45 s on a heavy day.
+- **Deals** (`_PROMO_RE`): gift-card credit, "low price", "for a one-time $X", Boxing Day /
+  year-end sales, "best … deals", retailer discounts. 32 more of 3,447 real titles, all
+  deal posts. "Buyer’s Guide" with a curly apostrophe is now a guide, and so are "how to
+  choose" and "when buying a" pieces (Wired's laptop guide, newly eligible below).
+- **Model launches and price news** (`topic_signals.py`): the phrases "AI model release"
+  and "price performance" matched nothing, so launches ("Google ships Gemini 4 Neon") and
+  price stories ("$2/1M tokens", "76x cheaper") add those topics by shape. This surfaces
+  them; it doesn't compare models. Their summaries are asked to include the figures.
+- **Teaser-only feeds** (TechCrunch, Wired, Fuji Rumors send 60-230 chars, under the
+  200-char floor): items from the last 48 h are read from their article pages before
+  matching.
+  They now compete like any full-text feed, so expect more of them, must-reads included.
+- **Fixed:** fetch_rss crashed if `feedback.py` failed to import, instead of going on
+  without ratings.
+- **Minor posts** (`_MINOR_RE`): "Quoting …" and bare tool releases ("llm 0.37") score ×0.5
+  and can't be must-read.
+- **Fixed (`bounded_http`), found while testing:** after a response body stalled past its
+  deadline, every later TLS read on that thread failed with `BrokenPipeError` (reproduced
+  on the Pi against a local server). One slow summary could take the others on its worker
+  with it. Bodies are now read on their own thread, and `force_close` only does a plain
+  socket shutdown.
+
 ## 1.13.1 — 2026-10-15 (Hermes v0.22.0 broke summarize.py's import of Hermes' config)
 
 **The 10-15 07:30 brief failed at summarize.py:** `Could not import Hermes config from

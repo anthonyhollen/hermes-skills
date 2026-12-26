@@ -17,6 +17,9 @@ Features:
     3 + 5 slots stay filled (send_brief's dedup is only a backstop)
   - Reader ratings (feedback.py): reactions on past briefs are synced beside the fetch
     and turned into a per-article score multiplier (×0.5–×1.8)
+  - Teaser-only feeds (TechCrunch, Wired, Fuji Rumors): fresh items take their text from
+    the article page (page_text.py)
+  - Model launches and price news match by shape, not wording (topic_signals.py)
 """
 
 import calendar
@@ -31,7 +34,6 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import feedparser
 import requests
 
 from article_id import (MIN_CONTENT_CHARS, annotate_story_tokens, article_hashes,
@@ -40,6 +42,8 @@ from article_id import (MIN_CONTENT_CHARS, annotate_story_tokens, article_hashes
                         _same_outlet_f, _slot_conflict_t,
                         AGGREGATOR_SOURCES, CONTENT_DUP_THRESHOLD)
 from bounded_http import TooLarge, read_bounded, request_bounded
+from page_text import fetch_pages
+from topic_signals import signal_topics
 try:        # reader ratings (👍/👎 → score multiplier); optional — a broken module
     import feedback  # noqa: E402   must never cost the brief, it just ranks without ratings
 except Exception as _e:                         # noqa: BLE001
@@ -140,12 +144,35 @@ BROAD_KEYWORDS = {"EV", "Grok", "Sora"}
 # round-ups share product names and would otherwise promote a sale into must-read.
 # Anchored to promo SHAPES: a bare "deal"/"sale" is news ("Anthropic signs $11.6 billion
 # cloud deal with Akamai", "Tesla rules out sale") and must still corroborate.
-_PROMO_RE = re.compile(r"^deals?\s*:|[$£€][\d,.]+\s*(off|discount)\b|\b\d+%\s*off\b|"
-                       r"\bgiveaway\b|\bcoupons?\b|\bpromo codes?\b|\bprime (big )?deal days\b|"
-                       r"\bprime day\b|\bblack friday\b|\bcyber monday\b|"
-                       r"\bclearance (sale|price)\b|\bweek (deals|sale)\b|\b(launch|holiday) deals\b|"
-                       r"\bdeals? hit\b|\bprice drops? to [$£€]\d|"
-                       r"\b(grab|get|buy|snag|save)\b[^.]*\bfor (just|only|under) [$£€][\d,.]+", re.I)
+_PROMO_RE = re.compile("|".join([
+    r"^deals?\s*:", r"[$£€][\d,.]+\s*(off|discount)\b", r"\b\d+%\s*off\b",
+    r"\bgiveaway\b", r"\bcoupons?\b", r"\bpromo codes?\b", r"\bprime (big )?deal days\b",
+    r"\bprime day\b", r"\bblack friday\b", r"\bcyber monday\b",
+    r"\bclearance (sale|price)\b", r"\bweek (deals|sale)\b", r"\b(launch|holiday) deals\b",
+    r"\bdeals? hit\b", r"\bprice drops? to [$£€]\d",
+    r"\b(grab|get|buy|snag|save)\b[^.]*\bfor (just|only|under) [$£€][\d,.]+",
+    # 1.14 — the shapes that reached briefs 30 Nov–26 Dec (gift-card credit, "low price",
+    # "for a One-Time $39.99", "Boxing Day deals", "best … deals right now").
+    r"\b(best(?! buy\b)|compelling|last[- ]minute)\b[^:?!]{0,60}\bdeals\b(?!\s+(with|to|between)\b)",
+    r"\bboxing day\b.*\b(deals?|sales?|discounts?)\b",
+    r"\b(deals?|sales?|discounts?)\b.*\bboxing day\b",
+    r"\b(christmas|holiday|year[- ]end|flash)\s+(sale|deals)\b", r"\bsale is (now )?live\b",
+    r"\b(keyboard|mouse|headset|laptop|monitor|controller|accessory|pc gaming|airpods|"
+    r"macbook|ipad|apple watch|iphone) deals\b(?!\s+(a|an|with|to|between)\b)",
+    # not for API, token or battery prices: that is the price news the reader asks for
+    r"^(?!.*\b(tokens?|API|batter(y|ies)|AI|GPT|Claude|Gemini|DeepSeek|Qwen)\b).*\blowest prices? (ever|yet)\b",
+    r"[$£€][\d,.]+[^.:]{0,20}\blow price\b", r"\bnew lows? (from|at) [$£€]\d",
+    r"[$£€]\d[^.]{0,40}\bat (a )?new low\b",
+    r"\b(amazon|walmart|best buy|newegg|target) (just )?(discounts|knocked|knocks|slashes)\b"
+    r"(?=.*([$£€]\d|\d%))",
+    r"\bknock(s|ed) [$£€][\d,.]+ off\b",
+    r"\bdrops? to (just |only )?[$£€][\d,.]+ (at|on) (amazon|walmart|best buy|newegg|target)\b",
+    r"\bis only [$£€][\d,.]*\d(?![\d,.])(?!\s*(per\b|/|a (month|year|token)|million|billion|[BM]\b))",
+    r"\bfor (a )?one[- ]time [$£€]\d",
+    r"\be?gift cards?\b(?=.*[$£€]\d).*\b(bonus|credit)\b",
+    r"\b(bundling|bundled with|free) (a )?[$£€]\d+ gift card\b",
+    r"(^|[:—–-] )save (up to )?\d+%", r"\bup to \d+ percent off\b", r"\bexclusive (lows?|savings)\b",
+]), re.I)
 
 # Hold-back: don't re-feature a story already shown through ANOTHER outlet's copy.
 # Exact-copy suppression (the 7-day hash window) can't see a paraphrase: Meta's Muse
@@ -202,6 +229,15 @@ _ROUNDUP_RE = re.compile(
 _ROUNDUP_LEDE_RE = re.compile(
     r"^(hi|hello|hey),? (friends|everyone|all)\b|\bwelcome to (the |this |issue )?"
     r"(installer|newsletter|edition|issue)\b|^listen to a recap\b", re.I)
+# Demoted like a roundup (1.14, case-sensitive on purpose): a bare quotation post, and a
+# small tool's release note ("llm 0.37", "datasette-llm 0.1a11" — not "iOS 27.3").
+_MINOR_RE = re.compile(
+    r"^Quoting\s|^[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)* \d+(?:\.\d+)+(?:(?:a|b|rc|\.post|\.dev)\d+)?$")
+# Feeds whose entries are a 60-230 char teaser, under the 200-char floor: a fresh item's
+# text is read from its article page before matching (1.14).
+TEASER_SOURCES = {"TechCrunch", "Wired", "Fuji Rumors"}
+TEASER_MAX_PAGES = 30
+TEASER_BUDGET_SECONDS = 15
 # Per-outlet maybe cap overrides (default MAX_PER_SOURCE_MAYBE).
 MAX_PER_OUTLET_MAYBE = {"reddit.com": 1}
 # Guides and listicles are demoted like roundups (evergreen buying guides took maybe slots:
@@ -211,7 +247,8 @@ _GUIDE_RE = re.compile(
     # version number, not a listicle ("watchOS 27: 12 New Things" is).
     r"^(the )?(\d+ )?best\b(?! (practices|buy)\b)|^top \d+\b|\blooking for your next\b|"
     r"(^|: |\bthese )\d+ (new )?(things|features|tips|ways)\b|\bthings to (know|check out|try)\b|"
-    r"\bbuy(ing|er'?s|ers'?) guide\b|^how to (watch|get|buy)\b|^(here are|these are) the \d+\b|"
+    r"\bbuy(ing|er['’]?s|ers['’]?) guide\b|^how to (watch|get|buy|choose|pick)\b|^(here are|these are) the \d+\b|"
+    r"\bwhen (buying|shopping for) an?\b|\beverything to look for\b|"
     r"^the top \d+\b", re.I)
 
 # Topic FAMILIES: synonyms count once. The interest list has ~25 AI terms and one "Apple",
@@ -416,6 +453,7 @@ def fetch_feed(name: str, url: str, tier: str) -> tuple[str, str, str, list, str
                 # which misdetects UTF-8 as MacRoman and renders every em-dash/
                 # curly-quote as mojibake. Passing bytes lets feedparser use the XML
                 # declaration (encoding="UTF-8"), which is authoritative.
+                import feedparser     # here: summarize imports this module without it
                 articles, usable = _extract_articles(feedparser.parse(body), name, tier)
                 if articles:
                     return name, url, tier, articles, "ok", usable
@@ -473,6 +511,37 @@ def fetch_all_feeds() -> tuple[list, dict]:
                 print(f"  [DOWN] {name}: {status}", file=sys.stderr)
             all_articles.extend(articles)
     return all_articles, statuses
+
+def enrich_teasers(articles: list, statuses: dict, seen_hashes: set) -> int:
+    """Replace a fresh teaser with the article page's text, in place. Returns how many.
+    Best-effort: a page that doesn't answer keeps its teaser (and stays under the floor)."""
+    now = datetime.now(timezone.utc)
+    wanted = []
+    for art in articles:
+        if art.get("source") not in TEASER_SOURCES or len(art.get("content", "")) >= MIN_CONTENT_CHARS:
+            continue
+        pub = parse_published(art)
+        if pub is None or (now - pub).total_seconds() > MUST_READ_MAX_AGE_HOURS * 3600:
+            continue
+        if _PROMO_RE.search(art["title"]) or seen_hashes.intersection(article_hashes(art)):
+            continue
+        wanted.append(art)
+    wanted.sort(key=lambda a: a.get("published", ""), reverse=True)
+    wanted = wanted[:TEASER_MAX_PAGES]
+    # Out of what is left of the fetch budget, never on top of it (the step is killed at 120 s).
+    budget = min(TEASER_BUDGET_SECONDS, _FETCH_DEADLINE[0] - time.monotonic())
+    texts = fetch_pages([a["url"] for a in wanted], budget) if budget > 2 else {}
+    done = 0
+    for art in wanted:
+        text = texts.get(art["url"], "")
+        if len(text) > len(art.get("content", "")):
+            art["content"] = text
+            done += 1
+            if art["source"] in statuses:       # the feed's stories are usable after all
+                statuses[art["source"]]["usable"] = statuses[art["source"]].get("usable", 0) + 1
+    if wanted:
+        print(f"Read {done} of {len(wanted)} article pages for teaser-only feeds")
+    return done
 
 def _as_int(value, default: int = 0) -> int:
     """Coerce a feed_health counter to int. A hand-edited/foreign file can hold a string or
@@ -602,14 +671,14 @@ def compile_keyword_patterns(keywords: list, allow_plural: bool = True) -> list:
     return [(kw, re.compile(r"\b" + re.escape(kw) + suffix, re.IGNORECASE))
             for kw in keywords]
 
-def matched_keywords(text: str, patterns: list) -> set:
+def matched_keywords(text: str, patterns: list, extra: set = frozenset()) -> set:
     """Set of interest keywords that match the text, with broad-keyword scoping (A4).
 
     A broad keyword (BROAD_KEYWORDS — EV/Grok/Sora) only counts when at least one
     specific keyword also matched: a bare "EV" mention would otherwise score any car
     story as a core-topic hit. If only broad keywords match, none count.
     """
-    hits = {kw for kw, pat in patterns if pat.search(text)}
+    hits = {kw for kw, pat in patterns if pat.search(text)} | set(extra)
     if not (hits - BROAD_KEYWORDS):
         # Only broad keywords matched (or nothing) — not genuinely relevant.
         return set()
@@ -758,7 +827,8 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
         # Single keyword pass, reused for both the score and classification. (Inlined
         # rather than calling score_article, which would recompute the keyword match
         # AND re-parse the date — both already done above.)
-        topics = matched_keywords(text, topic_patterns)
+        topics = matched_keywords(text, topic_patterns,
+                                  signal_topics(art, interests.get("topics", [])))
         if not topics:
             continue
         # Count topic FAMILIES, not synonyms (see TOPIC_FAMILIES).
@@ -787,6 +857,7 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
         art["_score"] = (min(kw_count, SCORE_KEYWORD_CAP) * TIER_MULT.get(art.get("tier", "C"), 1)
                          * recency_multiplier(published_dt))
         if _ROUNDUP_RE.search(art["title"]) or _GUIDE_RE.search(art["title"]) \
+                or _MINOR_RE.search(art["title"]) \
                 or _ROUNDUP_LEDE_RE.search((art.get("content") or "")[:200]):
             art["_score"] *= ROUNDUP_MULT
             art["_roundup"] = True
@@ -1098,6 +1169,10 @@ def classify(articles: list) -> tuple[list, list]:
         return fcache[id(a)]
 
     def _twin(art):
+        # `_event`: same_event.py judged these to be one story in different words.
+        event = art.get("_event")
+        if event is not None and any(p.get("_event") == event for p in picked):
+            return True
         return any(same_story_f(_f(art), _f(p)) for p in picked)
 
     must_read = []
@@ -1208,6 +1283,10 @@ def main():
 
     print("\nFetching RSS feeds...")
     all_articles, statuses = fetch_all_feeds()
+    try:
+        enrich_teasers(all_articles, statuses, seen_hashes)
+    except Exception as e:                      # noqa: BLE001 — extra text must not cost the brief
+        print(f"[WARN] teaser pages skipped ({type(e).__name__}: {e})", file=sys.stderr)
     if dry_run:
         print("  (--dry-run: feed_health.json not updated)")
     else:
@@ -1230,7 +1309,7 @@ def main():
               % (len(statuses), len(down)), file=sys.stderr)
         sys.exit(1)
 
-    fb_thread.join(timeout=max(0.0, feedback.SYNC_BUDGET_SECONDS + 2
+    fb_thread.join(timeout=max(0.0, getattr(feedback, "SYNC_BUDGET_SECONDS", 0) + 2
                                 - (time.monotonic() - fb_t0)))
     print(f"\nReader ratings: {fb.get('status', 'sync still running — using saved ratings')}")
     try:
@@ -1288,6 +1367,9 @@ def main():
                                 | {"_strong": True,
                                    "_slots": [list(t) for t in story_features(a)[7]]}
                                 for a in held_out],
+        # every ranked candidate, so summarize can choose again after the repeat check
+        "pool":                deduped,
+        "repeat_check":        interests.get("repeat_check", True) is not False,
     }
 
     os.makedirs(BASE_DIR, exist_ok=True)

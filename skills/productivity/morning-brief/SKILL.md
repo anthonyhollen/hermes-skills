@@ -1,7 +1,7 @@
 ---
 name: morning-brief
 description: "Use for questions or changes about the 7:30am morning news brief — a missing or duplicate story, a feed down, adding feeds/topics, feed_doctor, format or model changes, or the reader's 👍/👎 article ratings (feedback.py)."
-version: 1.13.1
+version: 1.14.0
 author: Nous Research
 license: MIT
 metadata:
@@ -15,8 +15,8 @@ metadata:
 A daily news brief posted to <#1499972245437550602> at **7:30am SGT** by cron job
 `4879434e50ed` (`no_agent`, `deliver: local`, never a `discord:` target — the script posts
 itself). Pipeline: fetch ~33 RSS feeds → match interests → apply the reader's ratings →
-cluster same-story articles → pick 3 must-read + 5 maybe → LLM summaries → one Discord
-message per article (plus header/footer).
+cluster same-story articles → pick 3 must-read + 5 maybe → one model call drops repeats and
+picks again → LLM summaries → one Discord message per article (plus header/footer).
 
 ## Where things are
 - **Entry point:** `~/.hermes/scripts/morning_brief_run.py` (not in this dir) runs the three
@@ -41,20 +41,28 @@ message per article (plus header/footer).
 2. **Held back** — a re-telling of a story shown in the last 7 days (same url, headline >55%
    alike, or lede ≥35% alike) is held while eligible; a weaker match is held one run only.
 3. **Blocked** — a `block_keywords` hit (exact word, no plurals), or a deal/promo title
-   ("$X off", "Deals:", giveaways, price drops — never shown).
+   ("$X off", "Deals:", giveaways, price drops, "best … deals", sale round-ups, gift-card
+   offers — never shown).
 4. **Stale / undated** — older than 7 days or no date.
-5. **Teaser** — under 200 chars of RSS body.
+5. **Teaser** — under 200 chars of RSS body. TechCrunch, Wired and Fuji Rumors items from
+   the last 48 h are read from their article pages first (`Read N of M article pages`).
 6. **No topic match** — or only `EV`/`Grok`/`Sora`, which count only alongside a specific topic.
+   Model launches and price-per-token news also match "AI model release" / "price
+   performance" by shape (`topic_signals.py`).
 7. **Lost its cluster** — same story as a higher-ranked article (see `_twins` on the picks in
    `articles.json`).
 8. **Ranking / caps** — score = topic *families* (synonyms count once, max 3) × tier ×
-   recency × outlet bonus (+25% per extra outlet, max +50%); newsletters/roundups/guides ×0.5.
+   recency × outlet bonus (+25% per extra outlet, max +50%); newsletters/roundups/guides,
+   "Quoting …" posts and bare tool releases ×0.5.
    Must-read needs (≥2 outlets and ≥2 families) or ≥3 families, published ≤48 h, base score
    ≥10, not a roundup, and a C-tier feed needs ≥2 outlets — up to 3, **fewer is normal**.
    Then 5 maybe: ≤2 per outlet (Reddit 1), ≤3 stories of one area (e.g. AI) when another
    area's story scores ≥7.
 9. **Ratings** — the reader's 👎s lowered it (`[PREF] ×0.xx` lines in the run log; below ×0.7
    it can't be must-read). `python3 feedback.py show` lists what was learned.
+10. **Judged a repeat** — the model call said it retells a story already in the last 7 days
+   of briefs, or a better-ranked one today: `[SAME-EVENT]` lines in the run log name the
+   pair. Such an item is recorded as `"kind": "chained"` (3 days).
 
 ```bash
 cd ~/.hermes/morning-brief && grep -il "<word>" seen_articles.json articles.json
@@ -62,7 +70,13 @@ grep -i "<word>" ~/.hermes/cron/output/4879434e50ed/$(date +%F)*.md
 ```
 
 ## "Today's brief had a duplicate"
-Same-story detection is one function, `article_id.same_story`, used for clustering, the
+Two layers. A model call (`same_event.py`, run by `summarize.py`) catches retellings in
+different words; look for `[SAME-EVENT]` in the run log (`no usable answer` or `repeat check
+failed` means that day ran without it). It keeps anything it says is new, so follow-ups and
+a few retellings get through. To turn it off, set `"repeat_check": false` in
+`interests.json`.
+
+Word-overlap detection is one function, `article_id.same_story`, used for clustering, the
 send-time backstop and the hold-back. Find the pair's titles, then check it in a REPL
 (`same_story(a, b)` returns why — `url`, `title@`, `content@` (lede) or `deep@` (first
 1,000 chars, for commentary-led openings) — or `None`). Rules and calibration notes are in
@@ -100,7 +114,7 @@ whether the shown copy's cluster recorded it (`_twins` / `_chained` in that day'
   same genre — analyst newsletters are B, not C); (3) delete the old feed's key from
   `~/.hermes/morning-brief/feed_health.json` — `dead_feeds_line` iterates every key, not
   `FEEDS`, so a stale record keeps naming the removed feed in the brief's 🩺 line until a
-  fetch prunes it; (4) `/usr/bin/python3 test_morning_brief.py` (239 checks); (5) re-run
+  fetch prunes it; (4) `/usr/bin/python3 test_morning_brief.py`; (5) re-run
   `feed_doctor.py` — `✓ All feeds healthy — nothing to diagnose` is the done signal.
 - **Blocked at the publisher, not the path:** when every alternate URL for a dead feed fails in
   the same family of ways (404 stub body, 429, login-wall redirect, HTML instead of JSON), the
@@ -142,6 +156,10 @@ If the reader gives a rating or reason in conversation, record it with `rate` (r
   header once · the U+2800 separator only after the last must-read and after the last maybe · lengths in UTF-16 units (`_dlen`) ·
   `embeds: []`, `flags: 4`, `allowed_mentions: {"parse": []}`. Always check with `--dry-run`.
   Layout: `CLAUDE.md` → Discord formatting rules.
+- **"Summary unavailable"** should only appear for an article with no text at all. A short
+  feed lede is read from the article page (`Read N of M article pages with short feed
+  text`); publishers that block that (TechXplore, PetaPixel, Eurogamer on 2026-12-26) show
+  the model's summary of the lede, or the lede's opening sentences.
 - **Model:** follows Hermes' configured model (`hermes model`); read
   `references/provider-switch-checklist.md` first.
 

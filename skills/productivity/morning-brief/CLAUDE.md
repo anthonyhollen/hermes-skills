@@ -14,6 +14,7 @@ the command line and communicate only through those files.
 
 ```
 fetch_rss.py  →  articles.json  →  summarize.py  →  articles_summarized.json  →  send_brief.py  →  Discord
+                                   (repeat check: same_event.py → classify again)
 ```
 
 ## Layout
@@ -29,6 +30,10 @@ morning-brief/                         ← this skill dir (code + docs)
     ├── article_id.py   — SHARED: identity hashes, outlet key, MIN_CONTENT_CHARS, and the
     │                     same-story test (same_story / story_features / index_keys / _slots)
     ├── bounded_http.py — SHARED: HTTP under a wall-clock deadline (its docstring is the reference)
+    ├── page_text.py    — SHARED: an article page's paragraphs (own linear tag scanner; no bs4)
+    ├── excerpt.py      — SHARED: feed-footer stripping and whole-sentence excerpts
+    ├── topic_signals.py — model launches / price news → the reader's topic names
+    ├── same_event.py   — Stage 2's one-call repeat check against today and the last 7 days
     ├── fetch_rss.py    — Stage 1: fetch → match interests → score → dedupe → classify (+ writes feed_health.json)
     ├── summarize.py    — Stage 2: LLM summaries via Hermes’ configured model (must-read 3-5 sent, maybe 2 sent)
     ├── send_brief.py   — Stage 3: backstop dedup → format → POST to Discord → record seen (+ surfaces dead feeds)
@@ -70,19 +75,21 @@ seen. Use `--dry-run` when iterating; the wrapper's `--dry-run` passes it to bot
 Articles are plain dicts passed stage to stage via JSON. Fields accrete:
 
 - Stage 1 (`fetch_feed`): `title, url, content` (tags stripped, then HTML entities decoded — feeds double-encode `&amp;nbsp;`; capped 2000 chars), `source, tier, published` (ISO str). `_extract_articles` returns `(articles, usable)` — `usable` is the count of entries ≥ `MIN_CONTENT_CHARS` measured BEFORE `MAX_ENTRIES_PER_FEED`, so feed health describes the feed and not our cap.
-- Stage 1 (`annotate_story_tokens` → `match_articles` → `deduplicate` → `classify`): adds `_story` (boilerplate-stripped lede words), `_story_deep` (the same for the first 1,000 chars), `_score, _interest_kw_count, _topics` (the matched topic names), `_pref, _pref_why` (only when a rating changed the score), `_sources, _num_sources, _cluster_size, _twins, _chained, _category`. `articles.json` also carries `held_retellings` (re-tellings held back today, recorded by send_brief).
-- Stage 2: adds `summary` (and passes `held_retellings` through).
+- Stage 1 (`annotate_story_tokens` → `match_articles` → `deduplicate` → `classify`): adds `_story` (boilerplate-stripped lede words), `_story_deep` (the same for the first 1,000 chars), `_score, _interest_kw_count, _topics` (the matched topic names), `_pref, _pref_why` (only when a rating changed the score), `_sources, _num_sources, _cluster_size, _twins, _chained, _category`. `articles.json` also carries `held_retellings` (re-tellings held back today, recorded by send_brief) and `pool` (every deduplicated candidate, for Stage 2 to choose from again).
+- Stage 2: may replace the picks (repeat check: `_event` groups + `classify`), adds `page_text` (short feed ledes) and `summary`, passes `held_retellings` through and writes `event_repeats` (recorded by send_brief as chained entries).
 - Underscore-prefixed keys are internal pipeline state; none reach Discord or the LLM prompt. `published` is an **ISO string**, not a struct_time.
 
 ## Scoring & classification (in code)
 
 `score = min(families, 3) × tier_mult × recency_mult` (× 0.5 for a roundup / newsletter /
-guide — `_ROUNDUP_RE` on the title, `_ROUNDUP_LEDE_RE` on the lede, `_GUIDE_RE`), computed inline in
+guide / minor post — `_ROUNDUP_RE` on the title, `_ROUNDUP_LEDE_RE` on the lede, `_GUIDE_RE`, `_MINOR_RE`), computed inline in
 `fetch_rss.match_articles` (`score_article` is a REPL-only copy — changing it changes nothing):
 - **Filters, in order:** seen (any identity hash) → block keyword → freshness (older than
   `MAX_ARTICLE_AGE_DAYS = 7` or undated → dropped; recency is only a multiplier, Pitfall 18) →
   teaser (`content < MIN_CONTENT_CHARS` = 200) → **promo** (`_PROMO_RE` on the title —
-  dropped, counted as skipped) → keyword pass → **hold-back** (below).
+  dropped, counted as skipped) → keyword pass (plus `signal_topics`) → **hold-back** (below).
+- **Before matching**, `enrich_teasers` swaps a fresh TechCrunch / Wired / Fuji Rumors teaser
+  for the article page's text (≤30 pages, inside what's left of the fetch budget).
 - **Topic families** (`TOPIC_FAMILIES`): synonyms count once — LLM / language model / frontier
   model…, OpenAI / ChatGPT / GPT-6…, AI agent / agentic / automation, … `_interest_kw_count`
   is the FAMILY count (used by the score cap and must-read eligibility); `_topics` keeps the
@@ -171,7 +178,13 @@ names) aren't distinguished.
   so an error envelope / empty `choices` yields `""`; `call_model` catches `RequestException` plus
   `ValueError/KeyError/IndexError` — Pitfall 25); on final failure `summarize_article`
   emits a sentence-boundary **extractive** fallback flagged `summary_is_extractive` (shown as-is by
-  `send_brief.py::get_summary`, which otherwise replaces content-echoes with "Summary unavailable").
+  `send_brief.py::get_summary`, which also shows an excerpt in place of a content-echo —
+  "Summary unavailable" only when there is no text).
+- **Repeat check** (`same_event.reselect`, called from `summarize.main`): one extra call with
+  its own 45 s slice of the 150 s step budget, thinking off, JSON mode (`EXTRA` is dropped on
+  a 400). Any failure keeps fetch_rss's picks. It reads `briefs/<date>.json` (`title`,
+  `gist`). Keep its answer's `new` field: without it the model matched an Opus launch to an
+  earlier safety post. Change the prompt only with a replay over past briefs.
   `send_brief.py::get_summary` also strips `<think>` defensively.
 - **Discord** Bot API v10, posts to channel `1499972245437550602` as multiple messages. `post_message`
   retries transient errors (429 honoring `Retry-After`, 5xx, network) up to `POST_RETRIES=4` and caps

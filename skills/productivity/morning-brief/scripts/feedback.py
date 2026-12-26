@@ -176,6 +176,8 @@ def record_brief(delivered: list, channel_id: str, now: datetime = None) -> int:
             "source": art.get("source", ""), "outlet": outlet_key(art),
             "topics": topics, "terms": article_terms(art, topics),
             "story": sorted(story_tokens(art))[:80], "sent_ts": now.timestamp(),
+            # what was said about it, for the next days' repeat check (same_event.py)
+            "gist": " ".join(str(art.get("summary") or art.get("content") or "").split())[:240],
             # sequel flags judged WITH the body (as the seen ledger stores them), so a
             # sequel isn't taken for a follow-up of the rated story
             "slots": [list(t) for t in _slots(art.get("title", ""), art.get("source"),

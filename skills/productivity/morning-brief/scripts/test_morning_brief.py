@@ -1143,6 +1143,320 @@ S.requests.post = orig_post2
 check("send_messages: a malformed _chained / _twins can't crash the post-delivery ledger write",
       bad_ok is True and any(e.get("title") == MR_["title"] for e in json.load(open(SEEN))), bad_ok)
 
+# ── 1.14: deals, minor posts, shape topics, teaser pages, excerpts, repeat check ──
+import excerpt as EX          # noqa: E402
+import page_text as PT        # noqa: E402
+import same_event as SE       # noqa: E402
+import topic_signals as TS    # noqa: E402
+from datetime import datetime as _DT  # noqa: E402
+
+for t_ in ["Apple Gift Card Purchases Over $100 on Amazon Include $15 Credit",
+           "AirPods 5 With Wireless Charging Case Hits $104 Low Price on Amazon",
+           "These are the best MacBook deals right now: December 2026 Buyer’s Guide",
+           "Compare Up to Six AI Answers Side by Side for a One-Time $39.99",
+           "Boxing Day PC gaming deals 2026", "Best cheap PC controller deals",
+           "All Apple Watch Series 12 models just dropped to the lowest price ever",
+           "Amazon Discounts New Mac Mini by Up to $149, Mac Studio by $200"]:
+    check(f"1.14 promo: excluded ({t_[:40]})", F._PROMO_RE.search(t_), t_)
+for t_ in ["Amazon slashes 14,000 corporate jobs as AI reshapes workforce",
+           "Amazon knocked offline for hours by major outage", "DeepSeek's new cache can save 80% on inference",
+           "OpenAI's top lawyer defends circular deals", "Judge bars Google from exclusive Apple deals",
+           "Why Anthropic isn't signing media deals right now", "DeepSeek V4.5 Flash is only $0.07 per million tokens",
+           "EV battery packs hit lowest prices ever", "Public trust in AI companies at a new low",
+           "Best Buy to close 40 stores", "Warner Bros. shareholders vote on sale today",
+           "Apple and Micron announce $8.5 billion deal for American-made memory",
+           "Anthropic signs $11.6 billion cloud deal with Akamai",
+           "NYT demands Brave shut down its paywall blocker and end deals with AI firms",
+           "OpenAI offers discounts up to 90 percent to poach Anthropic's biggest customers",
+           "Valve Continues to Use Human Artists for Steam Winter Sale",
+           "Amazon Ends Ban On Third-Party AI Shopping Agents With Instinct Deal",
+           "Googlebooks might be the real deal", "Apple's best deals with publishers, explained"
+           .replace("best deals with", "biggest deals with")]:
+    check(f"1.14 promo: news kept ({t_[:40]})", not F._PROMO_RE.search(t_), t_)
+check("1.14 guide: a curly-apostrophe Buyer’s Guide is a guide", F._GUIDE_RE.search("iPad Buyer’s Guide"))
+for t_ in ["Quoting Boris Cherny", "llm 0.37", "datasette-export-database 0.3a3"]:
+    check(f"1.14 minor: demoted ({t_})", F._MINOR_RE.search(t_), t_)
+for t_ in ["iOS 27.3", "macOS 27.3 adds Siri features", "watchOS 27.0.1", "Claude Haiku 5.5",
+           "Quotes from the Apple trial"]:
+    check(f"1.14 minor: not demoted ({t_})", not F._MINOR_RE.search(t_), t_)
+q_ = art("Quoting Boris Cherny", "Claude OpenAI LLM words " * 30, "Simon Willison")
+mm_, _o, _h = F.match_articles([dict(q_)], {"topics": ["Claude", "OpenAI", "LLM"]}, set(), [])
+check("1.14 minor: a Quoting post scores half and can't be must-read",
+      mm_[0]["_score"] == 3 * 2 * 3 * F.ROUNDUP_MULT and mm_[0]["_roundup"], mm_[0]["_score"])
+
+for t_ in ["Google launches Gemini Helium, a fast new AI model for everyday work",
+           "Mistral AI Releases Mistral 5 Flash and Nano Open-Weight MoE Models",
+           "Introducing GPT\u20116.3 Astra", "Claude Haiku 5.5", "DeepSeek releases V4.2 with 1M context"]:
+    check(f"1.14 signal: launch ({t_[:40]})", TS.is_model_release(t_), t_)
+for t_ in ["Anthropic Launches Claude App for Apple Watch", "Apple releases iOS 27.3 with new AI features",
+           "GPT-5 System Card", "Higgsfield ships new video features in a day with GPT-6 Astra",
+           "Apple Releases watchOS 27.0.1 for Additional Models"]:
+    check(f"1.14 signal: not a launch ({t_[:40]})", not TS.is_model_release(t_), t_)
+for t_ in ["BYD unveils three new EV models for Europe", "Samsung launches new foldable models",
+           "Fujifilm announces two new camera models", "Fable 5 Delayed", "Claude 5 Outage",
+           "GPT-5 Retirement", "Huawei launches Nova 15"]:
+    check(f"1.14 signal: not a launch ({t_[:40]})", not TS.is_model_release(t_), t_)
+for t_ in ["Anthropic debuts new models with controversial restrictions", "GPT-6.2 Astra and Sol",
+           "Mistral Large 4", "Canva launches Craft, its first image generation model"]:
+    check(f"1.14 signal: launch ({t_[:40]})", TS.is_model_release(t_), t_)
+check("1.14 signal: a Copilot+ laptop deal is not model pricing",
+      not TS.is_price_news("Dell slashes XPS 13 prices", "The Copilot+ PC is cheaper this week."))
+check("1.14 signal: price per token", TS.is_price_news("OpenAI prices Sol", "Sol costs $2/1M input tokens."))
+check("1.14 signal: cheaper multiple", TS.is_price_news("Asana cuts model costs 76x", "76x cheaper with GPT-6.1 Sol."))
+check("1.14 signal: a hardware price cut is not model pricing",
+      not TS.is_price_news("Sony cuts PS5 prices", "Sony lowers the price of the console."))
+WANT_ = ["AI model release", "price performance"]
+sig_ = art("Google launches Gemini Helium, a new AI model", "It costs $1.50/$7.50 per million tokens. " * 8, "The Decoder")
+check("1.14 signal: adds the reader's own topic names", TS.signal_topics(sig_, WANT_) == set(WANT_),
+      TS.signal_topics(sig_, WANT_))
+check("1.14 signal: nothing for a topic the reader didn't list", TS.signal_topics(sig_, ["Apple"]) == set())
+mm_, _o, _h = F.match_articles([dict(sig_)], {"topics": WANT_}, set(), [])
+check("1.14 signal: match_articles keeps an article that only matches by shape",
+      len(mm_) == 1 and mm_[0]["_topics"] == sorted(WANT_), [a.get("_topics") for a in mm_])
+
+# teaser-only feeds
+_old = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 4 * 86400))
+tz = [art("Fresh TechCrunch story", "Short teaser.", "TechCrunch"),
+      art("Old TechCrunch story", "Short teaser.", "TechCrunch", pub=_old),
+      art("Seen Wired story", "Short teaser.", "Wired"),
+      art("Short Verge story", "Short teaser.", "The Verge")]
+asked_ = []
+orig_fp = F.fetch_pages
+F.fetch_pages = lambda urls, budget: (asked_.extend(urls), {u: "Full article text. " * 40 for u in urls})[1]
+st_ = {"TechCrunch": {"usable": 0}}
+F._FETCH_DEADLINE[0] = time.monotonic() - 1
+check("1.14 teaser: no page reads once the fetch budget is spent",
+      F.enrich_teasers([dict(a) for a in tz], {}, set()) == 0 and not asked_, asked_)
+F._FETCH_DEADLINE[0] = float("inf")
+n_ = F.enrich_teasers(tz, st_, set(A.article_hashes(tz[2])))
+F.fetch_pages = orig_fp
+check("1.14 teaser: only a fresh, unseen teaser-feed item is read",
+      asked_ == [tz[0]["url"]] and n_ == 1, asked_)
+check("1.14 teaser: its text replaces the teaser and the feed counts as usable",
+      len(tz[0]["content"]) >= A.MIN_CONTENT_CHARS and st_["TechCrunch"]["usable"] == 1
+      and tz[1]["content"] == "Short teaser.", (len(tz[0]["content"]), st_))
+
+# page_text
+P1_ = "The first paragraph of the story says something that is long enough to count as text."
+P2_ = "The second paragraph of the story adds numbers, names and the date it all happened on."
+PAD_ = "A third paragraph keeps the article above the minimum length for a believable story. " * 3
+html_ = (f"<html><body><nav><p>{'menu words ' * 12}</p></nav><article><h1>T</h1><p>{P1_}</p><p>{P1_}</p>"
+         f"<aside><p>{'related words ' * 12}</p></aside><p>If you buy through our links, we may earn a commission here.</p>"
+         f"<p>{P2_}<p>{PAD_}</p></article><article><p>{'another card teaser ' * 5}</p></article></body></html>")
+got_ = PT.extract_text(html_)
+check("1.14 page_text: the main article's paragraphs, once each",
+      got_.startswith(P1_) and got_.count(P1_) == 1 and P2_ in got_, got_[:200])
+check("1.14 page_text: menus, asides, affiliate notes and other cards are left out",
+      not any(w in got_ for w in ("menu words", "related words", "commission", "another card")), got_)
+t0_ = time.monotonic()
+for bad_ in ["<a ", "<a b='", '<a x="', "<", "<!--", "<script>", "<aaaaaaaaaa", "<p></p>"]:
+    PT.extract_text(bad_ * (400_000 // len(bad_)))
+PT.extract_text("<" + "a" * 400_000)
+PT.extract_text("<a " + "b" * 400_000)
+PT.extract_text('<a x="' + "b" * 400_000)
+check("1.14 page_text: broken markup parses in linear time", time.monotonic() - t0_ < 8, time.monotonic() - t0_)
+check("1.14 page_text: a long comment in its own <article> can't replace the post",
+      PT.extract_text(f"<article><p>{PAD_}</p><p>{P1_}</p></article><article><p>{'comment words ' * 80}</p></article>")
+      .startswith(PAD_.strip()[:60]))
+check("1.14 page_text: a page with articles but no story keeps the feed text",
+      PT.extract_text(f"<article><p>{P1_}</p></article><div><p>{'sidebar words ' * 40}</p></div>") == "")
+check("1.14 page_text: <article> used only for empty cards leaves the story readable",
+      PT.extract_text(f"<article><figure><p>{'card caption ' * 9}</p></figure></article>"
+                      f"<div><p>{P1_}</p><p>{PAD_}</p></div>").startswith(P1_))
+check("1.14 guide: an evergreen how-to-buy piece is demoted, buying news is not",
+      bool(F._GUIDE_RE.search("Everything to Look for When Buying a New Laptop Right Now"))
+      and not F._GUIDE_RE.search("Apple now warns users when buying AppleCare expires"))
+check("1.14 page_text: entities decoded and script contents ignored",
+      PT.extract_text(f"<p>Caf&eacute; {P1_}<script>var a='<p>x</p>';</script> {P2_}</p><p>{PAD_}</p>")
+      .startswith("Caf\u00e9 The first"))
+for u_ in ["https://evil.example\\.wired.com/x", "http://wired.com/a", "https://127.0.0.1/a", "https://localhost/a", "https://u@wired.com/a",
+           "https://printer.local/a", "file:///etc/passwd", "https://wired.com:8443/a", ""]:
+    check(f"1.14 page_text: refuses {u_!r}", PT._site(u_) == "", PT._site(u_))
+check("1.14 page_text: www and subdomains are the same site", PT._site("https://www.wired.com/x") == "wired.com")
+class _Resp:
+    def __init__(self, code, headers=None):
+        self.status_code, self.headers = code, headers or {}
+    def close(self):
+        pass
+asked_ = []
+orig_prb = PT.request_bounded
+PT.request_bounded = lambda method, deadline, **kw: (asked_.append(kw["url"]),
+                                                     _Resp(308, {"Location": "https://evil.example/x"}))[1]
+r_ = PT.fetch_page_text("https://wired.com/a", time.monotonic() + 10)
+PT.request_bounded = orig_prb
+check("1.14 page_text: a redirect to another site is not followed", r_ == "" and asked_ == ["https://wired.com/a"], asked_)
+
+# excerpt
+check("1.14 excerpt: feed footers are stripped",
+      EX.strip_footer("News here. The article Big News appeared first on The Decoder .") == "News here."
+      and EX.strip_footer("News here. Read full article Comments") == "News here."
+      and EX.strip_footer("News here, the yea … Read the full story at The Verge.") == "News here, the yea"
+      and EX.strip_footer("Please read more about it.") == "Please read more about it.")
+TXT_ = "First sentence is long enough. Second sentence is long enough. Third sentence is long enough. Fourth one here."
+check("1.14 excerpt: 2 sentences for maybe, 3 for must-read",
+      EX.excerpt(TXT_, "maybe_relevant").count(".") == 2 and EX.excerpt(TXT_, "must_read").count(".") == 3)
+check("1.14 excerpt: a feed's mid-sentence cut is marked",
+      EX.excerpt("The launch was announced on Tuesday and the company said that", "must_read").endswith("that…"))
+
+# the brief never says "Summary unavailable" while there is text
+LEDE_ = ("Britain's AI safety watchdog laid out its first playbook for frontier models on Friday. "
+         "It asks labs to report incidents within two days. The rules start in March for the largest developers.")
+for name_, a_ in [("a copied lede", {"summary": LEDE_, "content": LEDE_}),
+                  ("no summary", {"summary": "", "content": LEDE_})]:
+    out_ = S.get_summary(dict(a_, _category="maybe_relevant"))
+    check(f"1.14 summary: {name_} shows the opening sentences",
+          "unavailable" not in out_ and out_.startswith("Britain's AI safety") and out_.count(".") == 2, out_)
+check("1.14 summary: the placeholder only when there is no text at all",
+      "unavailable" in S.get_summary({"summary": "", "content": ""}))
+check("1.14 summarize: page text is used when it says more than the feed",
+      Z.article_text({"content": "short.", "page_text": "a much longer page text."}) == "a much longer page text."
+      and Z.article_text({"content": "the feed has the longer text here.", "page_text": "tiny"}) ==
+      "the feed has the longer text here.")
+asked_ = []
+orig_zfp = Z.fetch_pages
+Z.fetch_pages = lambda urls, budget: (asked_.extend(urls), {u: "Page text. " * 60 for u in urls})[1]
+rs_ = [art("short one", "lede " * 20, "The Decoder"), art("agg", "lede " * 20, "Techmeme"),
+       art("red", "lede " * 20, "R", url="https://www.reddit.com/r/x/1"), art("long one", "w " * 500, "Ars Technica")]
+Z.read_short_pages(rs_)
+Z.fetch_pages = orig_zfp
+check("1.14 summarize: reads pages only for short, non-aggregator picks",
+      asked_ == [rs_[0]["url"]] and rs_[0].get("page_text") and "page_text" not in rs_[3], asked_)
+
+# call_model: provider rejects the extras → one re-post without them
+sent_ = []
+orig_req, orig_read = Z.request_bounded, Z.read_bounded
+class _R:
+    def __init__(self, code, body):
+        self.status_code, self._b, self.text, self.headers = code, body, json.dumps(body), {}
+    def json(self):
+        return self._b
+Z.request_bounded = lambda method, deadline, **kw: (sent_.append(dict(kw["json"])),
+    _R(400, {"error": {"message": "unknown field response_format"}}) if "response_format" in kw["json"]
+    else _R(200, {"choices": [{"message": {"content": "ok"}}]}))[1]
+Z.read_bounded = lambda resp, deadline, cap: resp
+Z._DEADLINE[0] = time.monotonic() + 30
+got_ = Z.call_model({"model": "m", "base_url": "https://b", "api_key": "k", "api_mode": "chat_completions"},
+                    "s", "u", 100, extra=SE.EXTRA)
+Z.request_bounded, Z.read_bounded = orig_req, orig_read
+Z._DEADLINE[0] = float("inf")
+check("1.14 call_model: a 400 on the extra fields re-posts without them",
+      got_ == "ok" and len(sent_) == 2 and "response_format" in sent_[0] and "thinking" in sent_[0]
+      and "response_format" not in sent_[1] and "thinking" not in sent_[1], sent_)
+
+# same_event
+check("1.14 repeats: parse keeps only real, earlier references",
+      SE.parse('```json\n{"repeats":[{"id":"C2","of":"C1","new":"none"},{"id":"C1","of":"C2","new":"none"},'
+               '{"id":"C3","of":"P9","new":"none"},{"id":"C9","of":"P1","new":"none"},'
+               '{"id":"C3","of":"P1","why":"x","new":"none"},{"id":"C2","of":"P1"},"junk"]}\n```', 3, 1)
+      == [(1, "C", 0, ""), (2, "P", 0, "x")])
+check("1.14 repeats: an item with something new is not dropped",
+      SE.parse('{"repeats":[{"id":"C2","of":"C1","new":"now released"},{"id":"C3","of":"C1","new":"None."}]}', 3, 0)
+      == [(2, "C", 0, "")])
+check("1.14 repeats: an unreadable reply is None", SE.parse("", 3, 1) is None and SE.parse("sorry", 3, 1) is None
+      and SE.parse('{"repeats": 4}', 3, 1) is None)
+told_, ev_ = SE.group([(1, "C", 0, ""), (3, "C", 2, ""), (2, "P", 0, "")], 5)
+check("1.14 repeats: a group with an already-sent member is dropped whole; others share an event",
+      told_ == {2, 3} and ev_[0] == ev_[1] and set(ev_) == {0, 1}, (told_, ev_))
+
+def _pool():
+    out = []
+    for i, (w, sc) in enumerate(zip(["alpha", "bravo", "carol", "delta", "echo", "fox", "golf", "hotel",
+                                     "india", "julia", "kilo"], range(30, 8, -2))):
+        out.append(dict(art(f"{w}{i} {w}story {w}news", f"{w}{i} {w}x {w}y {w}z " * 30, f"Out{i}", score=sc, kw=1),
+                        _families=["llm"]))
+    return out
+pool_ = _pool()
+mr_, may_ = F.classify([dict(a) for a in pool_])
+data_ = {"pool": pool_, "must_read": mr_, "maybe_relevant": may_}
+first_, second_ = may_[0]["title"], may_[1]["title"]
+def _reply(links):
+    def call(system, user):
+        ids = {ln.split(". ", 1)[1].split(" :: ")[0]: ln.split(".")[0]
+               for ln in user.split("TODAY'S CANDIDATES, best first:\n")[1].split("\n")}
+        return json.dumps({"repeats": [{"id": ids[a_], "of": ids.get(b_, b_), "new": "none"}
+                                       for a_, b_ in links]})
+    return call
+os.makedirs(FB.BRIEFS_DIR, exist_ok=True)
+_today = _DT.now().strftime("%Y-%m-%d")
+for f_ in os.listdir(FB.BRIEFS_DIR):
+    os.remove(os.path.join(FB.BRIEFS_DIR, f_))
+FB.record_brief([("123456789012345678", "maybe_relevant", dict(art("An earlier story", "c " * 200, "X"),
+                  summary="What the earlier brief said.\nOn two lines."))], "1")
+man_ = FB.load_manifest(_today)["articles"]
+check("1.14 manifest: stores a one-line gist of what was sent",
+      man_ and man_[0]["gist"] == "What the earlier brief said. On two lines.", man_)
+check("1.14 repeats: history comes from the brief manifests",
+      [(h["title"], h["gist"]) for h in SE.history()] == [("An earlier story", "What the earlier brief said. On two lines.")],
+      SE.history())
+seen_prompt = []
+res_ = SE.reselect(dict(data_, pool=_pool()), lambda s_, u_: (seen_prompt.append(u_), _reply([(first_, "P1")])(s_, u_))[1])
+titles_ = [a["title"] for a in res_["must_read"] + res_["maybe_relevant"]]
+check("1.14 repeats: an already-sent story is dropped and the slot refilled",
+      first_ not in titles_ and len(titles_) == len(mr_) + len(may_)
+      and [r["title"] for r in res_["event_repeats"]] == [first_], (titles_, res_["event_repeats"]))
+check("1.14 repeats: the prompt carries the sent story and its gist",
+      "P1. An earlier story :: What the earlier brief said." in seen_prompt[0], seen_prompt[0][:200])
+res_ = SE.reselect(dict(data_, pool=_pool()), _reply([(second_, first_)]))
+titles_ = [a["title"] for a in res_["must_read"] + res_["maybe_relevant"]]
+check("1.14 repeats: one article per same-day event, the better-ranked one",
+      first_ in titles_ and second_ not in titles_ and len(titles_) == len(mr_) + len(may_)
+      and [r["title"] for r in res_["event_repeats"]] == [second_], (titles_, res_["event_repeats"]))
+check("1.14 repeats: nothing flagged keeps the picks", SE.reselect(dict(data_, pool=_pool()), _reply([])) is None)
+check("1.14 repeats: an unusable reply keeps the picks", SE.reselect(dict(data_, pool=_pool()), lambda *a: "") is None)
+check("1.14 repeats: calling nearly everything a repeat is not believed",
+      SE.reselect(dict(data_, pool=_pool()), _reply([(a["title"], "P1") for a in pool_[:9]])) is None)
+check("1.14 repeats: piling everything on one same-day event is not believed either",
+      SE.reselect(dict(data_, pool=_pool()), _reply([(a["title"], pool_[0]["title"]) for a in pool_[1:]])) is None)
+def _no_call(*a):
+    raise AssertionError("called")
+check("1.14 repeats: \"repeat_check\": false in interests.json makes no call",
+      SE.reselect(dict(data_, pool=_pool(), repeat_check=False), _no_call) is None)
+few_ = {"pool": _pool()[:2], "must_read": [], "maybe_relevant": _pool()[:2]}
+check("1.14 repeats: an answer that would empty the brief is not used",
+      SE.reselect(few_, _reply([(few_["pool"][0]["title"], "P1"), (few_["pool"][1]["title"], "P1")])) is None)
+os.environ["MB_SAME_EVENT"] = "0"
+check("1.14 repeats: MB_SAME_EVENT=0 makes no call",
+      SE.reselect(dict(data_, pool=_pool()), lambda *a: (_ for _ in ()).throw(AssertionError())) is None)
+del os.environ["MB_SAME_EVENT"]
+
+# summarize.main end to end, then the ledger
+def _run_summarize(reply):
+    json.dump({"total_scanned": 20, "skipped": 9, "matched_and_dropped": 3, "must_read": mr_,
+               "maybe_relevant": may_, "held_retellings": [], "pool": _pool()},
+              open(os.path.join(DATA, "articles.json"), "w"))
+    orr, ocm, ofp = Z.resolve_hermes_runtime, Z.call_model, Z.fetch_pages
+    Z.resolve_hermes_runtime = lambda: {"model": "m", "api_mode": "chat_completions", "base_url": "b"}
+    Z.call_model = lambda rt, system, user, max_tokens, extra=None: (
+        reply(system, user) if system == SE.SYSTEM_PROMPT else "A summary of its own. It says new things.")
+    Z.fetch_pages = lambda urls, budget: {}
+    try:
+        asyncio.run(Z.main())
+    finally:
+        Z.resolve_hermes_runtime, Z.call_model, Z.fetch_pages = orr, ocm, ofp
+    return json.load(open(os.path.join(DATA, "articles_summarized.json")))
+out_ = _run_summarize(_reply([(first_, "P1")]))
+got_ = [a["title"] for a in out_["must_read"] + out_["maybe_relevant"]]
+check("1.14 summarize: writes the reselected picks and the repeats",
+      first_ not in got_ and [r["title"] for r in out_["event_repeats"]] == [first_]
+      and out_["matched_and_dropped"] == 3 and all(a.get("summary") for a in out_["must_read"] + out_["maybe_relevant"]),
+      (got_, out_.get("event_repeats"), out_.get("matched_and_dropped")))
+def _boom(system, user):
+    raise RuntimeError("provider down")
+out_ = _run_summarize(_boom)
+check("1.14 summarize: a failing repeat check keeps fetch_rss's picks",
+      [a["title"] for a in out_["maybe_relevant"]] == [a["title"] for a in may_] and out_["event_repeats"] == [])
+out_ = _run_summarize(_reply([(first_, "P1")]))
+json.dump([], open(SEEN, "w"))
+n_sent_ = []
+S.requests.post = lambda url, headers=None, json=None, timeout=None: (n_sent_.append(1), R(200, {"id": str(3000 + len(n_sent_))}))[1]
+S._SEND_DEADLINE[0] = time.monotonic() + 60
+S.send_messages(out_["must_read"], out_["maybe_relevant"], 20, 9, 3, [], [], out_["event_repeats"])
+S.requests.post = orig_post2
+led_ = json.load(open(SEEN))
+check("1.14 send: a judged repeat is recorded like a chained member",
+      any(e.get("kind") == "chained" and e.get("title") == first_ for e in led_),
+      [(e.get("title"), e.get("kind")) for e in led_])
+
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed" + (" — ALL PASS" if not bad else ""))
 sys.exit(1 if bad else 0)
