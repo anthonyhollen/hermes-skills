@@ -464,6 +464,18 @@ for i, p in enumerate(fresh["picks"]):
 L._chat = fake_chat_factory([{"content": json.dumps(fresh), "finish_reason": "stop", "usage": {}}])
 r6 = L.run("tok", force=True, daytime=True)
 check("mostly failed lookups → partial", r6["status"] == "partial" and "lookups failed" in r6["summary"], r6)
+# every pick too old, lookups fine → partial (02:20 retries) and the banner gives the real reason
+stale = picks_json(20)
+for i, p in enumerate(stale["picks"]):
+    p["artist"], p["title"], p["year"] = f"Old Act {i}", f"Old Song {i}", "2012"
+L._chat = fake_chat_factory([{"content": json.dumps(stale), "finish_reason": "stop", "usage": {}}])
+L._search = lambda q, kind, token, market, cfg: []
+r6b = L.run("tok", force=True, daytime=True)
+st_ = L.supply_status()
+check("healthy run, every pick too old → partial and none_usable",
+      r6b["status"] == "partial" and st_["none_usable"] is True and st_["llm_failed"] is False, (r6b, st_))
+check("…and the banner says that, not a lookup failure",
+      "found no usable songs" in composer._llm_note(0, 0, st_), composer._llm_note(0, 0, st_))
 L._search, L._paced_get, composer._fetch_album_tracks, client.get_user_market = orig
 L._chat = orig_chat
 # retention
@@ -633,6 +645,12 @@ enc = [c["track_id"] for c in L.encore_candidates(set(), NOW6, LCFG)]
 check("encore: finished + never skipped", enc == [lt(4)["track_id"], lt(1)["track_id"]] or set(enc) == {lt(1)["track_id"], lt(4)["track_id"]}, enc)
 check("encore: liked tracks are left to core", lt(1)["track_id"] not in [c["track_id"] for c in L.encore_candidates({lt(1)["track_id"]}, NOW6, LCFG)])
 check("encore: older than encore_days → none", L.encore_candidates(set(), NOW6 + 10 * DAY, LCFG) == [])
+check("encore: a song older than the floor is not repeated",
+      L.encore_candidates(set(), NOW6, dict(LCFG, new_song_min_year=2027)) == [])
+check("encore: an exempt artist's old song is still repeated",
+      [c["track_id"] for c in L.encore_candidates(set(), NOW6, dict(LCFG, new_song_min_year=2027,
+                                                                    new_song_year_exempt_artists=["Learn Act 4"]))]
+      == [lt(4)["track_id"]])
 with db.get_conn() as conn:
     version(2, 2, [(4, "encore")]); verdict(4, 2, 1, "completed", 1.5)
     version(3, 1, [(4, "encore")]); verdict(4, 3, 1, "completed", 0.5)
@@ -1266,7 +1284,45 @@ check("shipped taste rules: female-led, 95 BPM", (TCFG["vocal_filter"], TCFG["mi
 sp = L._system_prompt(TCFG)
 check("system prompt carries both rules + labels", "6. Female-led acts only" in sp and "7. Upbeat songs only: about 95 BPM" in sp
       and '"act":"girl_group"' in sp and sp.index("7. Upbeat") < sp.index("The DATA block"), sp[-900:])
-check("rules off → the base prompt", L._system_prompt(dict(TCFG, vocal_filter="any", min_bpm=0)) == L.SYSTEM_PROMPT)
+check("rules off → the base prompt",
+      L._system_prompt(dict(TCFG, vocal_filter="any", min_bpm=0, kpop_only=False, new_song_min_year=0)) == L.SYSTEM_PROMPT)
+check("shipped v2.29 rules: K-pop only, new songs 2018+, Spica exempt",
+      (TCFG["kpop_only"], TCFG["new_song_min_year"], TCFG["new_song_year_exempt_artists"]) == (True, 2018, ["Spica"]))
+check("system prompt carries the K-pop and year rules", "8. K-pop only: idol groups" in sp
+      and "9. Only songs released in 2018 or later (except songs by Spica)." in sp
+      and sp.index("9. Only songs") < sp.index("The DATA block"), sp[-900:])
+_only = dict(TCFG, vocal_filter="any", min_bpm=0, new_song_year_exempt_artists=[])
+check("rule numbers stay consecutive when earlier rules are off",
+      "6. K-pop only" in L._system_prompt(_only) and "7. Only songs released in 2018 or later." in L._system_prompt(_only))
+check("adjacent scenes no longer invite pop-rock, R&B or hip-hop scene acts",
+      not any(w in TCFG["adjacent_scenes"] for w in ("pop-rock", "R&B", "hip-hop")))
+check("parse: a year sent as a string still counts",
+      [p_["year"] for p_ in L.parse_llm_json(json.dumps({"picks": [
+          {"artist": f"Y{i}", "title": "T", "origin": "KR", "year": y} for i, y in enumerate(["2012", " 2019 ", 2020, "soon", None])]}),
+          dict(TCFG, min_valid_picks=1))["picks"]] == [2012, 2019, 2020, None, None])
+import composer as _C
+_st = {"status": "partial", "age_h": 2.0}
+check("banner: a healthy run with nothing usable says so",
+      "found no usable songs" in _C._llm_note(0, 15, dict(_st, none_usable=True))
+      and "topped up with other new songs or favourites" in _C._llm_note(0, 15, dict(_st, none_usable=True)))
+check("banner: a lookup failure still says so",
+      "Spotify lookups failed" in _C._llm_note(0, 0, _st) and _C._llm_note(0, 0, _st).endswith("topped up with favourites"))
+for names, rel, yr, want, label in (
+        (["G"], "2017-12-31", None, True, "Spotify year below the floor"),
+        (["G"], "2018-01-01", None, False, "Spotify year at the floor"),
+        (["G"], "2022-06-29", 2012, True, "reissue: the model's earlier year counts"),
+        (["G"], "2012-03-29", 2022, True, "the earlier Spotify year counts"),
+        (["G"], "", None, False, "no year known"),
+        (["G"], "0000", None, False, "junk date"),
+        (["Spica"], "2012-03-29", 2012, False, "exempt artist"),
+        (["SPICA"], "2012-03-29", None, False, "exempt artist, other casing"),
+        (["G", "Spica"], "2012-03-29", None, False, "exempt artist credited second"),
+        (["SPICA (스피카)"], "2012-03-29", None, False, "exempt artist with a bracketed Korean name"),
+        (["Spica Girls"], "2012-03-29", None, True, "a longer name is not the exempt artist")):
+    check(f"age rule: {label}", L.too_old(TCFG, names, rel, yr) is want, (names, rel, yr))
+check("age rule: 0 / junk turns it off", not L.too_old(dict(TCFG, new_song_min_year=0), ["G"], "1999-01-01")
+      and not L.too_old(dict(TCFG, new_song_min_year="soon"), ["G"], "1999-01-01"))
+check("age rule: a quoted year works", L.too_old(dict(TCFG, new_song_min_year="2018"), ["G"], "2017-01-01"))
 check("the prompt goes to the model", "6. Female-led acts only" in L.build_messages(
       {"favourite_artists": [], "worked": [], "didnt_work": [], "more_from": [], "library_artists": [], "do_not_suggest": []},
       TCFG, "x")[0]["content"])
@@ -1321,6 +1377,33 @@ off = L._resolve_one(3, {"artist": "Girl Act", "title": "Banger", "fit": "close"
                                                                          "artist_names": ["Girl Act"], "duration_ms": 200000, "album_name": "A",
                                                                          "uri": "spotify:track:gu", "source": "llm"}})
 check("rules off → no taste_gate mark (a later switch-on won't trust it)", off["status"] == "resolved" and off["track"].get("taste_gate") is False, off)
+_old_calls = []
+L._search = lambda q, kind, token, market, cfg: (_old_calls.append(q), [])[1]
+_actx = dict(_fctx, taken_ids=set(), taken_sigs=set(), taken_artists=set())
+_pick = {"fit": "close", "tier": None, "why": "", "act": "girl_group", "bpm": 128}
+
+
+def _cached(n, act_name, released, title="Oldie"):
+    return {L.norm_key(act_name, title): {"track_id": f"ag{n:020d}", "name": title, "artist_ids": [aid(9950 + n)],
+                                          "artist_names": [act_name], "duration_ms": 200000, "album_name": "A",
+                                          "uri": f"spotify:track:ag{n}", "source": "llm", "release_date": released}}
+
+
+r_ = L._resolve_one(1, dict(_pick, artist="Girl Act", title="Oldie", year=2012), "tok", "SG", _actx, L._Budget(100), {})
+check("resolve: the model's year below the floor → filtered with no search",
+      (r_["status"], r_["reason"]) == ("filtered", "old") and not _old_calls, (r_, _old_calls))
+r_ = L._resolve_one(2, dict(_pick, artist="Girl Act", title="Oldie", year=2019), "tok", "SG", _actx, L._Budget(100),
+                    _cached(1, "Girl Act", "2016-05-01"))
+check("resolve: Spotify's date below the floor → filtered", (r_["status"], r_["reason"]) == ("filtered", "old"), r_)
+r_ = L._resolve_one(3, dict(_pick, artist="SPICA", title="Oldie", year=2012), "tok", "SG", _actx, L._Budget(100),
+                    _cached(2, "SPICA", "2012-03-29"))
+check("resolve: the exempt artist's old song passes and keeps the model's year",
+      r_["status"] == "resolved" and r_["track"].get("model_year") == 2012, r_)
+_c = _cached(3, "Girl Act", "2022-06-29", "Reissue")
+_c[L.norm_key("Girl Act", "Reissue")]["model_year"] = 2012
+r_ = L._resolve_one(4, dict(_pick, artist="Girl Act", title="Reissue", year=None), "tok", "SG", _actx, L._Budget(100), _c)
+check("resolve: a remembered model year still catches a reissue", (r_["status"], r_["reason"]) == ("filtered", "old"), r_)
+L._search = _s_orig
 # the pool: only gated rows play while the rules are on; older similar artists need a label
 db.DB_PATH = os.path.join(_TMP.name, "taste.db")
 db.init_db()
@@ -1344,6 +1427,15 @@ L.load_config = lambda: dict(_lc(), vocal_filter="any", min_bpm=0)
 check("pool: a stored pick under today's min_bpm is re-checked out", lt(53)["track_id"] not in got)
 check("pool: rules off → every pick plays", len(L.load_candidates("pick", 7, NOW8)) == 3)
 L.load_config = _lc
+with db.get_conn() as conn:          # the age rule also applies to picks stored before it existed
+    for rank, n, extra in ((4, 54, {"release_date": "2014-05-26"}), (5, 55, {"release_date": "2022-06-29", "model_year": 2012}),
+                           (6, 56, {"release_date": "2012-03-29", "artist_names": ["Spica"]})):
+        c = dict(lt(n), **extra)
+        conn.execute("INSERT INTO llm_pick (batch_id, kind, rank, artist, status, track_id, track, created_at) "
+                     "VALUES (1,'pick',?,?,'resolved',?,?,?)", (rank, f"A{rank}", c["track_id"], json.dumps(c), NOW8 - DAY))
+got_age = [c["track_id"] for c in L.load_candidates("pick", 7, NOW8)]
+check("pool: stored picks from before 2018 are dropped, the exempt artist's stays",
+      got_age == [lt(51)["track_id"], lt(56)["track_id"]], got_age)
 check("release scan: older similar artists need a female-led label", L._older_similar_artists(60, NOW8, labelled_only=True)
       == [(aid(9803), "New Girl")] and len(L._older_similar_artists(60, NOW8)) == 4, L._older_similar_artists(60, NOW8, labelled_only=True))
 srcs_t = [a for a, _ in L.release_sources([], [], {"positive": set()}, TCFG, NOW8)]

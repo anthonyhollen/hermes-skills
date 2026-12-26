@@ -482,12 +482,14 @@ def _llm_note(n_llm: int, n_wild: int, status: dict) -> str | None:
     reason = {"none": "no DeepSeek run yet", "error": "the last DeepSeek run crashed",
               "killed": "the last DeepSeek run was cut off",
               "partial": ("the last DeepSeek run failed" if status.get("llm_failed")
+                          else "the last DeepSeek run found no usable songs" if status.get("none_usable")
                           else "Spotify lookups failed in the last DeepSeek run")
               }.get(st, "the DeepSeek picks could not be read")
     if st == "ok":
         reason = f"the last DeepSeek run is {age:.0f}h old"
+    filler = "other new songs or favourites" if n_wild > WILDCARD_COUNT else "favourites"
     return (f"DeepSeek picks {n_llm}/{LLM_COUNT}, new releases {n_wild}/{WILDCARD_COUNT} today "
-            f"({reason}); topped up with favourites")
+            f"({reason}); topped up with {filler}")
 
 
 def _history_fill(pool: list, picker, hist_ids: list, history_filled: int):

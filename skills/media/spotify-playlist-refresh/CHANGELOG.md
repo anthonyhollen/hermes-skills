@@ -1,5 +1,27 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.29.0 — 2026-12-26 (new songs: K-pop acts, 2018 or later)
+
+Reported: "today's refresh had a lot of english songs which I don't prefer", then "I want
+to keep a majority of songs in the playlist as Kpop/Kpop artists. Really bad pick: WAVE by
+Limesoda, COBALT by Meaningful Stone, Dirty by Miryo (really old song)". All three were
+DeepSeek picks; they were blocked by track ID the same day. Decisions: 2018 cut-off, Spica
+exempt.
+
+- **Age rule** (`new_song_min_year: 2018`, `new_song_year_exempt_artists: [Spica]`):
+  no new song from before 2018 — DeepSeek picks, stored picks, encores. The earlier of
+  Spotify's album date and the model's year counts (a reissue carries a later date); a
+  model year below the floor is dropped before any Spotify search (reason `old`).
+  Favourites and throwbacks are never affected. Songs stored before this version have no
+  model year, so a reissue among them can still pass on Spotify's later date.
+- **K-pop only** (`kpop_only: true`): a prompt rule for picks and similar artists — no
+  indie, band, R&B / hip-hop scene, trot or OST acts. "energetic female R&B" and
+  "female-fronted Korean pop-rock" removed from `adjacent_scenes`, and its solo lane now
+  says artists from K-pop agencies.
+- **Banner:** a run with no usable picks says so instead of "Spotify lookups failed".
+- **Not covered:** releases and fan-playlist scout songs have no K-pop check (they are
+  all recent, so the age rule does not bite there).
+
 ## 2.28.0 — 2026-12-10 (new-song supply, front layout, auto-tuner)
 
 Reported: "since 3 Dec the skip % has been high (87.5%, higher than the old benchmark)

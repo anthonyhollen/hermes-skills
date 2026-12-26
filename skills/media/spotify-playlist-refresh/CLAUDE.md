@@ -34,7 +34,7 @@ first for the summary, cron jobs and operations; the detail is in `references/`
   - Prompt input is bounded by `input_max_days` (14) and `prompt_chars_max`.
   - Every call shares a daily budget (`budget_tokens_day`, `llm_usage`). Ask the
     user before any DeepSeek test / probe calls — they bill (10-12: 77¢).
-  - Taste rules: upbeat (`min_bpm`) and female-led (`vocal_filter`) only —
+  - Taste rules: upbeat, female-led, K-pop, 2018+ (Spica exempt) only —
     the user drives while listening.
   - `llm_discovery.enabled: false` rolls back to the v2.18 artist graph.
 - **Rotation (v2.26, `rotation.py`, `references/rotation.md`):** liked songs

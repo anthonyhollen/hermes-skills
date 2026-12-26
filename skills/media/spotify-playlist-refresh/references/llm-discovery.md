@@ -535,3 +535,16 @@ ban from touching the playlist or skip detection.
 
 About 1.5K input + 13–20K output tokens per thinking call. That's ~$0.004–0.006
 a day, under $0.25 a month. Each batch's `detail.cost_usd` records it.
+
+## Age and K-pop rules (v2.29, user 2026-12-26)
+
+- `new_song_min_year` (2018; 0 = off) — `too_old()` is applied where a pick is resolved
+  (model year first, so no search is spent; then Spotify's date too), where stored picks
+  are loaded (`load_candidates`, so picks stored before the rule also drop out) and to
+  encores. The earlier year wins; no year at all passes. `new_song_year_exempt_artists`
+  (Spica) matches any credited artist (`_name_match`, so a bracketed Korean name counts). Favourites, throwbacks and fill
+  slots from listening history never go through it.
+- `kpop_only` (true) — prompt rule only. The model's own labels cannot be trusted to
+  enforce it, and Spotify no longer returns genres. Releases and scout songs are not
+  checked; `blocked_artist_names` is the only control there (it does not cover encores).
+- A track that should never play: `db.add_to_blocklist(track_id, reason)`.

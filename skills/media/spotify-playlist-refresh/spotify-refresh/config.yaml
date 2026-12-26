@@ -191,7 +191,13 @@ llm_discovery:
   vocal_filter: female_led     # girl groups / female soloists / female-fronted bands (finished artists excepted); any = off
   min_bpm: 95                  # the model's tempo estimate below this → dropped before searching; 0 = off
   core_scene: "lesser-known 4th/5th-generation K-pop girl groups and female soloists, upbeat tracks (the BABYMONSTER, izna, RESCENE, XG, fromis_9, NMIXX lane)"
-  adjacent_scenes: "upbeat female-led Korean pop beyond the girl-group core: female hip-hop / dance soloists, energetic female R&B, girl-group sub-units, female-fronted Korean pop-rock"
+  adjacent_scenes: "upbeat female-led Korean pop beyond the girl-group core: female dance / rap soloists from K-pop agencies, girl-group members' solos and sub-units"
+  # v2.29 (user 2026-12-26: "keep a majority of songs as Kpop/Kpop artists"; bad picks WAVE, COBALT, Dirty —
+  # "female-fronted Korean pop-rock" and "energetic female R&B" were removed from adjacent_scenes above):
+  kpop_only: true              # picks + similar artists: K-pop industry acts only (a prompt rule); false = off
+  new_song_min_year: 2018      # no NEW song from before this year (the earlier of Spotify's date and the model's
+                               # year); favourites and throwbacks are never affected; 0 = off
+  new_song_year_exempt_artists: [Spica]   # user 2026-12-26: Spica's older songs are the standout finds
   major_bsides_only: [NewJeans, aespa, LE SSERAFIM, TWICE, BLACKPINK, ITZY, "(G)I-DLE", Red Velvet, IVE, ILLIT, STAYC, NMIXX]
   # compact-matched against credited artist names ("LiSA" left out: it would also block BLACKPINK's LISA)
   blocked_artist_names: [tuki., YOASOBI, Ado, Vaundy, Kenshi Yonezu, King Gnu, Official HIGE DANdism,
