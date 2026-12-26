@@ -93,6 +93,42 @@ def _apply_levers() -> dict:
     return LEVERS
 LAST_INFO: dict = {}      # the last compose_playlist's new-music counts / batch status (refresher logs it)
 
+# ── Spares for greyed-out songs (v2.30, playability.py) ──────────────────────
+# compose_playlist only notes where its candidates came from; nothing is drawn
+# until substitute() is asked, so spares can't change what was composed.
+_SPARES: dict = {}        # section → (picker, () → candidates, per-section cap, per-artist counts)
+_SPARE_ORDER = {"llm": ("llm", "wildcard", "core", "throwback"),
+                "wildcard": ("wildcard", "llm", "core", "throwback"),
+                "encore": ("encore", "llm", "wildcard", "core", "throwback"),
+                "discovery": ("discovery", "wildcard", "core", "throwback"),
+                "throwback": ("throwback", "core"),
+                "core": ("core", "throwback"),
+                "fallback": ("core", "throwback")}
+
+
+def substitute(track: dict) -> dict | None:
+    """A spare for a track of the last compose that turned out greyed out: same
+    section first, under the same guardrails, never a song already on the
+    playlist or handed out before. None = nothing left."""
+    for section in _SPARE_ORDER.get(track.get("source"), ("core", "throwback")):
+        if section in _SPARES:
+            picker, candidates, cap, counts = _SPARES[section]
+            got = picker.fill(candidates(), 1, section_cap=cap, source=section, counts=counts)
+            if got:
+                return got[0]
+    return None
+
+
+def recount(info: dict, tracks: list[dict]) -> dict:
+    """LAST_INFO's section counts for the list actually on the playlist (after swaps)."""
+    of = lambda src: [t for t in tracks if t.get("source") == src]
+    counts = {src: len(of(src)) for src in ("core", "throwback", "llm", "encore", "wildcard")}
+    counts["more_from"] = sum(1 for t in of("llm") if t.get("_more_from"))
+    counts["scouted"] = sum(1 for t in of("wildcard") if t.get("origin") == "scout")
+    info.update({k: v for k, v in counts.items() if k in info})
+    return info
+
+
 # ── Live version filter ──────────────────────────────────────────────────────
 # Matches standard live-performance markers in track names:
 #   (Live), (Live at Madison Square Garden), [Live], - Live, – Live
@@ -546,7 +582,13 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     tb_on = rot_on and THROWBACK_COUNT > 0
     core_n = CORE_COUNT + (0 if rot_on else THROWBACK_COUNT)
     blocked |= retired              # retired = hidden everywhere until a full play
+    try:
+        import playability
+        blocked |= playability.blocked_ids()    # greyed out lately (returns after retry_days)
+    except Exception as e:
+        print(f"⚠️  greyed-out memory unavailable ({type(e).__name__}: {e})", file=sys.stderr)
     picker   = _Picker(blocked, cooldown)
+    core_counts, tb_counts, new_artists, enc_counts = {}, {}, {}, {}   # per-artist, per section
 
     # v2.19: DeepSeek picks + similar artists' new releases replace the artist
     # graph (stored by the llm_discovery job — no API calls here). Disabled → the
@@ -581,7 +623,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         disc_n = DISCOVERY_COUNT + (0 if use_llm else LLM_COUNT)
 
         # ── 1. Core favorites (CORE_COUNT) — weighted by affinity ───────────
-        core_order, core_counts = _pick_core_favorites(liked), {}
+        core_order = _pick_core_favorites(liked)
         core = picker.fill(core_order, core_n, source="core", counts=core_counts)
 
         # ── 1b. Throwbacks (v2.26): loved songs that are not current favourites,
@@ -592,7 +634,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
             try:
                 tb_order = rotation.throwback_order(lib, {tid for tid, _ in liked} | picker.ids, cfg=rot_cfg)
                 throwback = picker.fill(_fetch_track_metadata(tb_order), THROWBACK_COUNT + max(0, core_n - len(core)),
-                                        section_cap=int(rot_cfg["per_artist"]), source="throwback")
+                                        section_cap=int(rot_cfg["per_artist"]), source="throwback", counts=tb_counts)
             except Exception as e:  # never cost the refresh: current favourites take the slots
                 print(f"⚠️  throwbacks unavailable ({type(e).__name__}: {e})", file=sys.stderr)
                 tb_order, throwback = [], []
@@ -615,11 +657,10 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         # ── 3. Wildcards before discovery in cap accounting (they are scarce —
         #       appended last they always lost the combined per-artist cap) ───
         if use_llm:
-            new_artists: dict = {}   # one song per new artist across wildcard + llm
+            # new_artists: one song per new artist across wildcard + llm
             wildcard = picker.fill(wild_cands, WILDCARD_COUNT, section_cap=1, source="wildcard", counts=new_artists)
             # Encores (finished DeepSeek songs coming back) take up to encore_slots of
             # the llm slots; their artist may also get a new pick (a liked new artist).
-            enc_counts: dict = {}
             encore = picker.fill(enc_cands, enc_slots, section_cap=1, source="encore", counts=enc_counts)
             # At most more_from_max_slots go to more songs by artists already finished;
             # the rest are artists the listener has never heard (interleaved for the layout).
@@ -702,6 +743,16 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         print(f"⚠️  Only {len(pool)} tracks composed (target: {TARGET_SIZE})", file=sys.stderr)
 
     pool = pool[:TARGET_SIZE]
+    global _SPARES
+    _SPARES = {"core": (picker, lambda: _pick_core_favorites(liked), MAX_PER_ARTIST, core_counts),
+               "throwback": (picker, lambda: _fetch_track_metadata(tb_order), int(rot_cfg["per_artist"]), tb_counts)}
+    if use_llm and not inactive:
+        _SPARES.update(llm=(picker, lambda: llm_cands, 1, new_artists),
+                       wildcard=(picker, lambda: wild_cands, 1, new_artists),
+                       encore=(picker, lambda: enc_cands, 1, enc_counts))
+    elif not inactive:
+        _SPARES.update(discovery=(picker, lambda: disc_cands, MAX_PER_ARTIST, None),
+                       wildcard=(picker, lambda: wild_cands, MAX_PER_ARTIST, None))
     rot_info = {"rotation": rot_on, "core": sum(1 for t in pool if t.get("source") == "core"),
                 "throwback": sum(1 for t in pool if t.get("source") == "throwback"),
                 "throwback_pool": len(tb_order), "loved": len(rotation.loved_ids(lib, rot_cfg)) if rot_on else 0,

@@ -133,6 +133,13 @@ def main():
             pass
         if result.get("llm_note"):   # v2.19: DeepSeek supply failed / stale (never model text)
             msg += f"\n\nℹ️ {result['llm_note']}"
+        try:                         # v2.30 greyed-out songs swapped / not checked
+            import playability
+            line = playability.banner_line(result.get("playability"))
+            if line:
+                msg += f"\n\n{line}"
+        except Exception:
+            pass
         prof = result.get("profiling") or {}
         try:                         # v2.27 profiling pause (never costs the banner)
             import profiling_pause as profiling

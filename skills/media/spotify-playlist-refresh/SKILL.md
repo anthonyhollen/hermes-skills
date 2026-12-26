@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
 description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (18 current favourites + 6 throwbacks + 16 new songs: DeepSeek picks, liked artists' new releases, fan-playlist scout finds; front-loaded), sampler-based skip detection (cooldown / demotion / retirement after 3 skip days) and a nightly auto-tuner. Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.29.0
+version: 2.30.0
 platforms: [linux]
 prerequisites:
   python: "3.11+"
@@ -17,13 +17,12 @@ metadata:
 
 # Spotify Playlist Refresh — Spec-Compliant Implementation
 
-Production system at `~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/`.
 Polls listening history, scores per-track affinity, and rewrites playlist
 `4y4Fd7Pg52Ubi0zqJBNJnm` daily at 03:00 SGT.
 
 ## Quick Start
 
-Run from `src/` (`python3 -c` puts the cwd on `sys.path`). `db.DB_PATH` defaults to
+Run from `src/`. `db.DB_PATH` defaults to
 the production DB — assign it before `init_db()` to target a copy. Manual runs use
 the token already in `~/.hermes/auth.json` (valid ~1h after a wrapper run or
 `hermes auth spotify`).
@@ -40,7 +39,7 @@ python3 -c "import db, refresher; db.init_db(); print(refresher.refresh_playlist
 Dry-run compose (writes nothing) and the full-refresh copy test:
 `references/impl-notes.md`.
 
-With a fresh token, the wrapper does the same as cron:
+With a fresh token, as cron does:
 `~/.hermes/hermes-agent/venv/bin/python ~/.hermes/scripts/spotify_poll_wrapper.py`
 (the refresh wrapper **replaces the live playlist** and prints the Discord banner).
 Every wrapper appends `~/.hermes/scripts/.venv-scripts/lib/python3.11/site-packages`
@@ -61,10 +60,11 @@ for PyYAML (cron's Hermes venv has none) — keep it in any new wrapper (CHANGEL
     ├── exclusions.py  # category exclusions (pre-scoring) + output-only album exclusions
     ├── composer.py    # core + throwback + llm + wildcard (or v2.18 discovery) via _Picker (counts from config); away mode (v2.25)
     ├── rotation.py    # v2.26 loved-songs library, throwback order, retirement, never-reached picks (DB only)
-    ├── llm_discovery.py # v2.19 DeepSeek job: profile → picks → Spotify-verified candidates (llm_batch/llm_pick)
+    ├── llm_discovery.py # v2.19 DeepSeek job: profile → picks → verified candidates (llm_batch/llm_pick)
     ├── llm_report.py  # v2.21 nightly DeepSeek skip report vs the artist-graph benchmark (DB only)
     ├── profiling_pause.py   # v2.27 profiling pause: windows, ignored playlists, the mask, /profiling CLI
     ├── refresher.py   # refresh_playlist() orchestration + stage budgets (+ playlist_version)
+    ├── playability.py # v2.30 read-back after the write: swaps greyed-out songs
     ├── skipsig.py     # v2.18 pure skip logic: Segmenter, classify, match, fallback inference
     ├── skip_signals.py # v2.18 rebuild_signals + cooldown/demote/heard/bans + digest + label CLI
     └── sampler.py     # v2.18 resident GET /me/player sampler (systemd user unit)
@@ -131,7 +131,8 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   every taste reader (`profiled_play_events` view + the skip_signal rebuild
   filter) but still count as heard. Recording never stops. → `references/profiling.md`.
 - **Refresh** — stage budgets within the 600 s watchdog; one atomic `PUT`; a
-  failed write leaves the old playlist intact.
+  failed write leaves the old playlist intact; then greyed-out songs are swapped
+  (v2.30, `playability.enabled`; out 14 days).
 
 ## Spotify API guard
 

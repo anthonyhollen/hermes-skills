@@ -31,12 +31,18 @@ PLAYLIST_ID = "4y4Fd7Pg52Ubi0zqJBNJnm"
 # Retry-After on recently-played can't eat the compose budget); score + compose
 # must finish inside COMPOSE_BUDGET_S; the logging-only snapshot GET gets
 # SNAPSHOT_BUDGET_S; the playlist PUT then gets its own WRITE_BUDGET_S — so no
-# earlier stage can starve the PUT. Sum 540s leaves ~60s for the wrapper's
-# token refresh, DB work and the weekly vacuum.
+# earlier stage can starve the PUT; the greyed-out check after it (v2.30) gets
+# VERIFY_BUDGET_S. Sum 540s leaves ~60s for the wrapper's token refresh, DB work
+# and the weekly vacuum. The check's read after a replacement write has its own
+# CONFIRM_BUDGET_S (a timed-out PUT must still be checked), so the check is cut
+# short whenever it could otherwise end later than RUN_CEILING_S into the run.
 POLL_BUDGET_S = 60
-COMPOSE_BUDGET_S = 290
+COMPOSE_BUDGET_S = 230
 SNAPSHOT_BUDGET_S = 40
 WRITE_BUDGET_S = 150
+VERIFY_BUDGET_S = 60
+CONFIRM_BUDGET_S = 45
+RUN_CEILING_S = 540
 
 
 def refresh_playlist():
@@ -135,14 +141,34 @@ def _refresh_playlist():
 
     # The playlist IS updated from here on — nothing below may report failure.
     finished_at = int(datetime.now(timezone.utc).timestamp() * 1000)
-    changed = None                  # v2.26: tracks not on the previous playlist
+    written = [t for t in tracks if t.get("uri")]     # what the PUT carried, in order
+    prev = set()                    # the previous playlist, read before this run's version is stored
     try:
         import rotation
         prev = rotation.latest_version_tracks()
-        if prev:
-            changed = sum(1 for u in uris if u.split(":")[-1] not in prev)
     except Exception as e:
         print(f"⚠️  change count failed: {e}", file=sys.stderr)
+    # v2.18: remember the exact order written — skip inference maps plays to
+    # playlist positions. Stored before the greyed-out check, so a run cut off in
+    # there still leaves a record. Observability only: never fails the refresh.
+    version_id = None
+    try:
+        version_id = db.save_playlist_version(_version_rows(written), applied_at=finished_at,
+                                              snapshot_id=snapshot_after)
+    except Exception as e:
+        print(f"⚠️  playlist_version write failed (playlist already updated): {e}", file=sys.stderr)
+
+    # v2.30: swap greyed-out songs for spares; `tracks` = what is on the playlist now
+    tracks, playable = _check_playable(token, written, version_id, started_at)
+    swapped = [t["uri"] for t in tracks] != uris
+    if swapped:
+        uris = [t["uri"] for t in tracks]
+        snapshot_after = playable.get("snapshot_id") or snapshot_after
+        try:
+            composer.recount(llm_info, tracks)
+        except Exception as e:
+            print(f"⚠️  section recount failed: {e}", file=sys.stderr)
+    changed = sum(1 for u in uris if u.split(":")[-1] not in prev) if prev else None   # v2.26
     retired_names = []
     if rot_changes.get("retired"):
         try:
@@ -174,6 +200,7 @@ def _refresh_playlist():
         "retired_new": rot_changes.get("retired", []),
         "retired_cleared": rot_changes.get("cleared", []),
         "profiling": prof,
+        "playability": playable,
     }
     if llm_info:
         detail["llm"] = llm_info
@@ -183,13 +210,15 @@ def _refresh_playlist():
     except Exception as e:
         print(f"⚠️  run_log write failed (playlist already updated): {e}", file=sys.stderr)
 
-    # v2.18: remember the exact order written — skip inference maps plays to
-    # playlist positions. Observability only: never fails the refresh.
+    # the stored version: link the run, and write the final list again after a swap
+    # (the retry if recording it during the check failed)
     try:
-        db.save_playlist_version([(t["uri"].split(":")[-1], t.get("source"), t.get("name"),
-                                   ", ".join(a for a in (t.get("artist_names") or [])[:2] if a))
-                                  for t in tracks if t.get("uri")],
-                                 applied_at=finished_at, snapshot_id=snapshot_after, run_id=run_id)
+        if version_id is None:
+            db.save_playlist_version(_version_rows(tracks), applied_at=finished_at,
+                                     snapshot_id=snapshot_after, run_id=run_id)
+        else:
+            db.update_playlist_version(version_id, _version_rows(tracks) if swapped else None,
+                                       snapshot_id=snapshot_after, run_id=run_id)
     except Exception as e:
         print(f"⚠️  playlist_version write failed (playlist already updated): {e}", file=sys.stderr)
 
@@ -219,7 +248,7 @@ def _refresh_playlist():
             "throwbacks": llm_info.get("throwback", 0),
             "throwback_names": [t.get("name") for t in tracks if t.get("source") == "throwback" and t.get("name")][:2],
             "changed": changed, "newly_retired": retired_names,
-            "retire_skip_days": _retire_days(), "profiling": prof}
+            "retire_skip_days": _retire_days(), "profiling": prof, "playability": playable}
 
 
 # ── internal ─────────────────────────────────────────────────────────────────
@@ -230,6 +259,30 @@ def _retire_days():
         return rotation.load_config()["retire_skip_days"]
     except Exception:
         return None
+
+
+def _version_rows(tracks: list[dict]) -> list[tuple]:
+    return [(t["uri"].split(":")[-1], t.get("source"), t.get("name"),
+             ", ".join(a for a in (t.get("artist_names") or [])[:2] if a)) for t in tracks]
+
+
+def _check_playable(token: str, tracks: list[dict], version_id: int | None, started_at: int):
+    """v2.30 greyed-out songs (playability.py) → (what is on the playlist now,
+    info for the banner). Never raises."""
+    try:
+        import playability
+        elapsed = datetime.now(timezone.utc).timestamp() - started_at / 1000
+        record = None
+        if version_id is not None:
+            def record(now_on, snapshot):
+                db.update_playlist_version(version_id, _version_rows(now_on), snapshot_id=snapshot)
+        return playability.verify_and_replace(
+            token, PLAYLIST_ID, tracks, composer.substitute, on_write=record,
+            budget_s=min(VERIFY_BUDGET_S, RUN_CEILING_S - CONFIRM_BUDGET_S - elapsed),
+            confirm_s=CONFIRM_BUDGET_S)
+    except Exception as e:
+        print(f"⚠️  greyed-out check failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return tracks, {"enabled": True, "checked": False, "error": "the check crashed"}
 
 
 def _get_snapshot_id(token: str) -> str | None:

@@ -47,6 +47,8 @@ Two distinct causes — check both when the GET looks empty:
 
 **Root cause:** Spotify marks these `is_playable: false` with `restrictions: {"reason": "market"}` — the track exists in the catalogue but is not licensed in the user's market (`available_markets` is empty). Discovery and wildcard pull raw track objects straight from `/v1/albums/{id}/tracks`, which *does* carry these fields, but nothing checked them before the Feb 2026 tune-up, so unplayable tracks flowed into the pool like any other candidate.
 
+**Check after the write (v2.30, `playability.py`):** covers every section, including stored favourites and picks — `scoring-and-composition.md` → "Greyed-out songs". A dead song stays out 14 days. What was found: `run_log.detail.playability`. Held-out IDs: `SELECT * FROM unplayable_track` (delete a row to let the song back at the next refresh).
+
 **Fix (v2.15.0):** `composer._is_unplayable()` drops them at every live-fetch ingestion point (discovery sources a + b, wildcards) and again at pick time (since v2.17.0 via `_passes_output_filters` in `_Picker.try_add`; originally at three separate guardrail sites). Diagnose a suspect track with:
 ```bash
 GET /v1/tracks/{track_id}?market=SG    # → is_playable, restrictions.reason
@@ -55,7 +57,7 @@ GET /v1/tracks/{track_id}?market=SG    # → is_playable, restrictions.reason
 **Gotchas when working on this:**
 - `is_playable` is **only returned when `market` is passed**. Without `market` it is absent (`None`) — but `restrictions` is returned either way, which is why the check tests both fields rather than `is_playable` alone.
 - **Do not** verify playability by batch-fetching composed tracks: batch `GET /v1/tracks?ids=...` returns **403** (removed Feb 2026), and 40 individual `/v1/tracks/{id}` calls per refresh would collide with the same ~50 req/min "Other" rate limit that already starves wildcards. Filter where the data is already in hand instead.
-- `track_cache` stores **no** playability column, and `/me/player/recently-played` does not return `is_playable`/`restrictions` — so there is nothing to filter on for core/fallback tracks. That is acceptable: those tracks are sourced from the user's own play history, so they were playable when played. A track that goes region-locked *after* being played can still slip through; if that is ever observed, the fix is a playability column on `track_cache` backfilled by a periodic job, not a per-refresh verification pass.
+- `track_cache` stores **no** playability column, and `/me/player/recently-played` does not return `is_playable`/`restrictions` — so there is nothing to filter on for core/fallback tracks at compose time. Songs that went region-locked after being played did slip through (5 confirmed on 2026-12-26), hence the v2.30 read-back of the playlist.
 
 
 (Note: the refresher only *writes* the playlist — `PUT /v1/playlists/{id}/items` — so these read-side quirks affect manual verification, not the refresh itself.)

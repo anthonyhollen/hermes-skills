@@ -43,6 +43,9 @@ api_guard      (key PK, value, updated_at) -- 'catalogue_blocked_until' (unix ms
 llm_usage      (id PK AUTOINCREMENT, t_ms, caller, reserved, used, status reserved|done|failed|timeout|refused)
                 -- v2.23 DeepSeek spend guard: every chat call (any process) reserves max_tokens + ~prompt first;
                 -- a budget day's (from 01:00 SGT) SUM(COALESCE(used, reserved)) over budget_tokens_day is refused; kept 30 days
+-- v2.30.0 greyed-out songs (playability.py)
+unplayable_track (track_id TEXT PRIMARY KEY, name, reason, first_seen, last_seen, until_ms)
+                -- not composed while until_ms > now (retry_days after it was last seen dead)
 ```
 `playlist_version_track.source` gains `llm` (DeepSeek picks) and, in v2.20, `encore`
 (a finished DeepSeek song played again). `wildcard` rows are similar artists' new
@@ -52,7 +55,9 @@ releases while `llm_discovery.enabled`. `llm_batch.detail` (v2.20) also holds
 `_migrate` adds `play_events.context_uri` and `playlist_version_track.name` with a
 duplicate-column-tolerant `ALTER` (the sampler service and a cron wrapper can race
 on `init_db()`). run_log detail additions: poll rows carry `signals` (rows
-rebuilt) or `signals_error`; refresh rows carry `snapshot_id_after`.
+rebuilt) or `signals_error`; refresh rows carry `snapshot_id_after` and, since
+v2.30, `playability` (`checked`, `found` [id, name, reason], `replaced` [old, new],
+`left`, `unconfirmed`, `error`).
 
 All times are unix **ms**. Indexes: `idx_events_time`, `idx_events_track` on
 `play_events`; `idx_snapshot_time`, `idx_snapshot_track` on `affinity_snapshot`.
@@ -113,6 +118,7 @@ by the resident sampler (on file mtime change); defaults in `skipsig.DEFAULTS`.
 |---|---|---|
 | `playlist` | `composer.py` at import | target_size 40; composition core 24 / llm 12 / discovery 0 / wildcard 4 (v2.19; disabled → discovery 12); `new_music_layout` mix\|block; `max_tracks_per_artist` 3 (per section), `max_tracks_per_artist_combined` 4, `wildcard_release_window_days` 30 |
 | `llm_discovery` | `llm_discovery.load_config()` every call; `enabled` also by `composer.py` at import | DeepSeek job + composer switch — keys and meaning: `references/llm-discovery.md` |
+| `playability` | `playability.load_config()` every call | `enabled`, `retry_days` 14, `max_rounds` 2, `max_bad` 8 (`scoring-and-composition.md` → Greyed-out songs) |
 | `exclude` | `exclusions.py` at import | `artist_ids` (pre-scoring + output), `albums[].track_ids` (output-only), `album_name_contains` (output-only) |
 | `scoring` | `scorer.py` (+ `snapshot` by `refresher.py`) | window 7d, half-life 7d, thresholds ±1.0, bracket weights, `snapshot.retention_days` 90, `snapshot.vacuum_weekday` 6 |
 | `spotify` | **nothing** | `client_id` / `redirect_uri` are hardcoded in `auth.py` (client_id overridable via `SPOTIFY_CLIENT_ID`; secret via `SPOTIFY_CLIENT_SECRET`); `playlist_id` is hardcoded as `refresher.PLAYLIST_ID` (and in the refresh wrapper's `PLAYLIST_URL`) |

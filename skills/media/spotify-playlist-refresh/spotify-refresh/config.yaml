@@ -247,6 +247,15 @@ rotation:
                                # songs are exempt from the automatic affinity ban while this is on.
   unreached_max: 3             # a DeepSeek pick unreached on this many days you played the playlist → leaves the pool
 
+playability:
+  # v2.30 greyed-out songs (src/playability.py; read live). After the 03:00 write the playlist is read back
+  # once (market = the user's); rows Spotify won't play are swapped for spares from the same section and
+  # written again. Playlist reads / writes only. enabled: false = no read-back, no swaps, nothing held out.
+  enabled: true
+  retry_days: 14               # a greyed-out ID stays out this long, then may return
+  max_rounds: 2                # replacement writes per refresh
+  max_bad: 8                   # more dead rows than this → the read is not trusted, nothing changes
+
 api_guard:
   # v2.20.2 Spotify catalogue guard (client.py; read at import by every process).
   # 2026-10-07: ~230 catalogue calls one night + ~85 the next afternoon (both at

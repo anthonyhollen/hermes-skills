@@ -111,8 +111,9 @@ SRC, DST = '../spotify.db', '/tmp/spotify-refresh-test.db'
 s = sqlite3.connect(SRC); d = sqlite3.connect(DST)
 s.backup(d); d.close(); s.close()          # WAL-safe copy
 db.DB_PATH = DST; db.init_db()
-import refresher, client, poller
+import refresher, client, poller, playability
 client.get_token = lambda: 'fake-token'
+playability.verify_and_replace = lambda token, pid, tracks, *a, **k: (tracks, {})   # v2.30: it reads AND writes
 poller.poll_listening_events = lambda *a, **k: 0
 refresher._get_snapshot_id = lambda token: 'snap-before'
 wrote = []
@@ -124,8 +125,9 @@ print(refresher.refresh_playlist(), len(wrote[0]))
 
 - **Copy with `sqlite3.backup()`, never `cp`** — WAL keeps the newest commits in
   `spotify.db-wal`; a plain file copy can be stale.
-- Patch **both** `_replace_tracks` and `_get_snapshot_id`; a real PUT replaces
-  the live playlist even from a test process.
+- Patch `_replace_tracks`, `_get_snapshot_id` **and**
+  `playability.verify_and_replace` (the v2.30 greyed-out check has its own PUT);
+  a real PUT replaces the live playlist even from a test process.
 - Verify `run_log.detail` (`tracks_added`, `inactive`, `taste_anchor_ms`,
   `history_fill`) and the `playlist_version_track` sources. `artists` is empty
   for `core` / `fallback` rows (`_fetch_track_metadata` has only `track_cache`'s

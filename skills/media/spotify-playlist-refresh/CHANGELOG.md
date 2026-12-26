@@ -1,5 +1,33 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.30.0 — 2026-12-26 (greyed-out songs)
+
+Reported: songs shown greyed out in Spotify kept landing on the playlist. Five were
+confirmed unplayable that day (Too Too, TA-DA!, MADELEINE, Crystal, Spies Demon Hunters);
+since 13 Nov they had held 27 slots on 21 of 45 playlist versions (if greyed all along).
+Stored favourites and picks carry no playability field, so nothing checked them.
+
+- **Read-back after the write (`src/playability.py`):** the playlist is read once with the
+  user's market; dead rows (`is_playable: false`, a restriction reason, a blank item) get a
+  spare from the same section, then one more `PUT` and a read-back, at most 2 rounds.
+  Relinked rows are matched through `linked_from`. Playlist calls only: no catalogue calls,
+  no DeepSeek tokens.
+- **Held out 14 days:** new table `unplayable_track`, then the song may return.
+- **Fails safe:** the refresh already succeeded, so it still reports ok. Nothing is changed
+  or remembered on a failed or short read, a list that doesn't match, no `is_playable`
+  field, or more than 8 dead rows.
+- **The record matches the playlist:** `playlist_version` is stored right after the first
+  write and corrected once a replacement is accepted or read back. If neither is known it
+  keeps the previous list.
+- **Banner:** one line when something was swapped, is still greyed out, or the check could
+  not run (`scripts/spotify_refresh_wrapper.py`).
+- **Budgets:** compose 290 → 230 s, a 60 s check plus 45 s for the read after a write,
+  cut short so the check never ends later than 540 s into the run.
+- **Off switch:** `playability.enabled: false`.
+- **Not verified:** what a dead row looks like in this read (all 40 rows were playable on
+  the day); see `run_log.detail.playability.found` after the first real swap.
+- New suite `scripts/test_playability.py`.
+
 ## 2.29.0 — 2026-12-26 (new songs: K-pop acts, 2018 or later)
 
 Reported: "today's refresh had a lot of english songs which I don't prefer", then "I want

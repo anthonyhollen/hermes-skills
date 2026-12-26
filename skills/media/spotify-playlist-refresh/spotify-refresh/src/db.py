@@ -4,7 +4,8 @@ Schema: play_events, track_cache, blocklist, oauth_token, run_log, affinity_snap
 plus the v2.18 skip-signal tables (playlist_version*, player_sample, play_segment,
 sampler_coverage, sampler_state, skip_signal, skip_label) and the v2.19 DeepSeek
 discovery tables (llm_batch, llm_pick, artist_name, release_scan, album_tracks_cache) and
-the Spotify catalogue guard (api_call_log, api_guard) — see references/schema.md.
+the Spotify catalogue guard (api_call_log, api_guard), unplayable_track (v2.30) —
+see references/schema.md.
 WAL mode enabled on every connection. affinity_snapshot is write-only for observability.
 """
 
@@ -290,6 +291,18 @@ CREATE TABLE IF NOT EXISTS tuner_log (
     reason      TEXT,
     metrics     TEXT,                -- JSON evidence
     reverted_at INTEGER
+);
+
+-- ── v2.30 greyed-out songs (src/playability.py) ─────────────────────────────────
+-- Track IDs Spotify would not play when the playlist was read back; kept out of
+-- composition until until_ms, then they may return.
+CREATE TABLE IF NOT EXISTS unplayable_track (
+    track_id   TEXT PRIMARY KEY,
+    name       TEXT,
+    reason     TEXT,
+    first_seen INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL,
+    until_ms   INTEGER NOT NULL
 );
 """
 
@@ -794,13 +807,30 @@ def save_playlist_version(tracks: list[tuple], applied_at: int,
             "INSERT INTO playlist_version (applied_at, snapshot_id, run_id, origin) VALUES (?,?,?,?)",
             (applied_at, snapshot_id, run_id, origin))
         vid = cur.lastrowid
-        conn.executemany(
-            "INSERT INTO playlist_version_track (version_id, position, track_id, source, name, artists) "
-            "VALUES (?,?,?,?,?,?)",
-            [(vid, i + 1, t[0], t[1] if len(t) > 1 else None, t[2] if len(t) > 2 else None,
-              (t[3] or None) if len(t) > 3 else None)
-             for i, t in enumerate(tracks) if t and t[0]])
+        _insert_version_tracks(conn, vid, tracks)
     return vid
+
+
+def _insert_version_tracks(conn, vid: int, tracks: list[tuple]):
+    conn.executemany(
+        "INSERT INTO playlist_version_track (version_id, position, track_id, source, name, artists) "
+        "VALUES (?,?,?,?,?,?)",
+        [(vid, i + 1, t[0], t[1] if len(t) > 1 else None, t[2] if len(t) > 2 else None,
+          (t[3] or None) if len(t) > 3 else None)
+         for i, t in enumerate(tracks) if t and t[0]])
+
+
+def update_playlist_version(version_id: int, tracks: list[tuple] | None = None,
+                            snapshot_id: str | None = None, run_id: int | None = None):
+    """Correct a stored version: tracks = its whole list again (same shape as
+    save_playlist_version) after songs were swapped on the live playlist; run_id
+    once the run_log row exists. None leaves that part as it is."""
+    with get_conn() as conn:
+        if tracks is not None:
+            conn.execute("DELETE FROM playlist_version_track WHERE version_id=?", (version_id,))
+            _insert_version_tracks(conn, version_id, tracks)
+        conn.execute("UPDATE playlist_version SET snapshot_id = COALESCE(?, snapshot_id), "
+                     "run_id = COALESCE(?, run_id) WHERE version_id=?", (snapshot_id, run_id, version_id))
 
 
 def set_version_track_meta(version_id: int, meta: dict[str, tuple]):

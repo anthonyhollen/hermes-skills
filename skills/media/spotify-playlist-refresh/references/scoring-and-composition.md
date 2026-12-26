@@ -167,6 +167,38 @@ Short of 40 after all fallbacks: `⚠️ Only N tracks composed (target: 40)` go
 PUT, and the wrapper banner appends `⚠️ N/40 tracks — not enough eligible tracks
 to fill the playlist`.
 
+### Greyed-out songs (v2.30, `playability.py`, user 2026-12-26)
+
+Favourites, throwbacks, encores and DeepSeek picks come from stored data with no
+playability field, and a song can lose its licence later, so the check runs on
+the playlist itself. After the 03:00 `PUT`:
+
+1. `GET playlists/{id}/items?market=<user's>&limit=50` (a playlist read, not a
+   catalogue call). The track object is under `item`; a relinked row carries the
+   ID we wrote in `item.linked_from`, so rows are matched by `linked_from.id` or
+   `id`, position by position.
+2. Dead = `is_playable: false`, a `restrictions.reason`, or a blank item. A dead
+   row gets a spare from the same section (`composer.substitute`: next eligible
+   candidate under the same guardrails; llm → wildcard → favourites, favourites ↔
+   throwbacks), then **one** `PUT` and a read-back. At most `max_rounds` (2) writes.
+3. **Nothing is changed or remembered** if the read fails, returns a different
+   number of songs, has more than 2 rows holding a song we didn't write, carries
+   no `is_playable` anywhere, or shows more than `max_bad` (8) dead rows.
+4. Dead IDs go to `unplayable_track` and are not composed for `retry_days` (14).
+
+`playlist_version` always describes the playlist: it is stored right after the
+first write, then corrected as soon as a replacement write is accepted or a
+read-back shows it applied. If a write fails and the read-back fails too, the
+record keeps the previous list (a spare recorded but not there would later look
+skipped). The banner gets one line when something was swapped, is still greyed
+out, or the check could not run; `run_log.detail.playability` has the IDs and
+reasons. Spares are drawn only when asked for, so they never change the composed
+40. Off: `playability.enabled: false`.
+
+What a dead row looks like in this read had not been observed when this was
+built (all 40 were playable); check `run_log.detail.playability.found` after the
+first real swap.
+
 ### Away mode (v2.25, user 2026-11-21)
 
 With **no play in the whole scoring window**, `scorer.taste_anchor()` returns
@@ -223,11 +255,15 @@ The gateway SIGKILLs a `no_agent` script at **600s** (`cron.script_timeout_secon
 | Stage | Budget | Notes |
 |---|---|---|
 | Poll | 60s | **best-effort**: a `PollError` (5xx/timeout) prints a stderr warning and scoring uses existing history; 401/403 or any non-`PollError` aborts |
-| Score + compose | 290s | |
+| Score + compose | 230s | 290s before v2.30 |
 | Snapshot GET | 40s | `GET playlists/{id}?fields=snapshot_id`, logging only (None on failure) |
 | Playlist write | 150s | one atomic `PUT /v1/playlists/{id}/items` (≤100 uris; overflow POSTed) |
+| Greyed-out check (v2.30) | 60s + 45s | first read and replacement writes within 60s; the read after a write has its own 45s, so a timed-out `PUT` is still checked |
 
-Sum 540s leaves ~60s for the wrapper's token refresh, DB work and weekly vacuum.
+Sum 540s (without the 45s) leaves ~60s for the wrapper's token refresh, DB work
+and weekly vacuum. The check gets less than 60s when the run is already long, so
+that with the 45s it never ends later than 540s (`RUN_CEILING_S`); with under
+36s left it is skipped.
 The deadline is cleared (`set_deadline(None)`) on exit. Every failure **before**
 the write records an `'error'` refresh row in `run_log` (incl. `composer_empty`
 and `no_uris` — the latter guards against PUTting `{"uris": []}`); a failed PUT
