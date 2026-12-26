@@ -176,9 +176,9 @@ playability field, and a song can lose its licence later, so the check runs on
 the playlist itself. After the 03:00 `PUT`:
 
 1. `GET playlists/{id}/items?market=<user's>&limit=50` (a playlist read, not a
-   catalogue call). The track object is under `item`; a relinked row carries the
-   ID we wrote in `item.linked_from`, so rows are matched by `linked_from.id` or
-   `id`, position by position.
+   catalogue call). The track object is under `item`; rows are compared position by
+   position: by `linked_from.id` / `id`, else by name + artists (Spotify relinks to
+   another release ID and may not send `linked_from`).
 2. Dead = `is_playable: false`, a `restrictions.reason`, or a blank item. A dead
    row gets a spare from the same section (`composer.substitute`: next eligible
    candidate under the same guardrails; llm → wildcard → favourites, favourites ↔

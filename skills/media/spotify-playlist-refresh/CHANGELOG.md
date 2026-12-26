@@ -10,8 +10,8 @@ Stored favourites and picks carry no playability field, so nothing checked them.
 - **Read-back after the write (`src/playability.py`):** the playlist is read once with the
   user's market; dead rows (`is_playable: false`, a restriction reason, a blank item) get a
   spare from the same section, then one more `PUT` and a read-back, at most 2 rounds.
-  Relinked rows are matched through `linked_from`. Playlist calls only: no catalogue calls,
-  no DeepSeek tokens.
+  A relinked row is matched by `linked_from`, else by name + artists. Playlist calls only:
+  no catalogue calls, no DeepSeek tokens.
 - **Held out 14 days:** new table `unplayable_track`, then the song may return.
 - **Fails safe:** the refresh already succeeded, so it still reports ok. Nothing is changed
   or remembered on a failed or short read, a list that doesn't match, no `is_playable`
@@ -55,8 +55,9 @@ Reported: slow songs make the driver sleepy.
 Reported: old favourites stayed buried.
 
 - **One throwback slot** (`rotation.reserved_slots: 1`) goes to the favourite (finished on ≥
-  `reserved_fav_days` 10) that has waited longest, at least `reserved_after_days` 30: not heard,
-  nor played past on a playlist. Filled before the core favourites.
+  `reserved_fav_days` 10) that has waited longest, at least `reserved_after_days` 30: not heard
+  (profiling-paused plays count as heard), nor played past on a playlist. Filled before the core
+  favourites.
 - **Only a song marked ok can take it** (`rotation.py due` lists the queue, `rotation.py ok <id>`
   approves), so nothing changes until the user approves songs. Skipped on 2 days since last
   finished: out of the queue (the 3-day retirement rule is unchanged).

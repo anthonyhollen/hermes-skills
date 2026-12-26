@@ -414,12 +414,18 @@ def due_queue(lib: dict, exclude: set[str] = frozenset(), now_ms: int | None = N
     wait = float(cfg["reserved_after_days"]) * DAY_MS
     meta = db.get_cached_tracks(list(lib))
     song = {tid: (song_label.track_sig(meta[tid]) if tid in meta else None) or tid for tid in lib}
+    with db.get_conn() as conn:     # "heard" counts every play, profiling-paused / ignored ones too
+        heard = dict(conn.execute("SELECT track_id, MAX(played_at) FROM play_events GROUP BY track_id").fetchall())
     since, finished, skips = {}, {}, {}
     for tid, i in lib.items():
         k = song[tid]
-        since[k] = max(since.get(k, 0), i["last_play_ms"] or 0, i["last_passed_ms"] or 0)
+        since[k] = max(since.get(k, 0), i["last_play_ms"] or 0, i["last_passed_ms"] or 0, heard.get(tid) or 0)
         finished[k] = max(finished.get(k, 0), i["last_full_ms"] or 0)
         skips.setdefault(k, []).extend(i["skips"])
+    for tid, c in db.get_cached_tracks([t for t in heard if t not in lib]).items():
+        k = song_label.track_sig(c)          # hidden plays of another release of a library song
+        if k in since:
+            since[k] = max(since[k], heard[tid] or 0)
     due = [tid for tid, i in lib.items()
            if len(i["full_days"]) >= int(cfg["reserved_fav_days"]) and tid not in exclude
            and now - since[song[tid]] >= wait

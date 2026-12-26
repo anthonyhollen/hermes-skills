@@ -4,7 +4,8 @@ user 2026-12-26: songs Spotify shows greyed out kept landing on it).
 
 After the 03:00 write the playlist is read back with the user's market, where
 Spotify says per row whether it can be played (`is_playable`; the track object is
-under "item"; a relinked row carries the ID we wrote in item.linked_from). A dead
+under "item"; a relinked row is known by item.linked_from when Spotify sends it,
+else by name + artists). A dead
 row (is_playable false, a restriction reason, or a blank item) gets a spare from
 the same section (composer.substitute), the list is written again and read back,
 at most max_rounds times. Dead IDs stay out of composition for retry_days (table
@@ -23,7 +24,7 @@ Off switch: config.yaml → playability.enabled: false.
 """
 import os, sys, time, urllib.parse
 from datetime import datetime, timezone
-import db, client
+import db, client, song_label
 
 DAY_MS = 86400 * 1000
 _CFG_PATH = os.path.join(os.path.dirname(__file__), "..", "config.yaml")
@@ -94,13 +95,13 @@ def _name(t: dict) -> str:
     return t.get("name") or _tid(t)
 
 
-def _row(x) -> tuple[set, str | None, bool]:
+def _row(x) -> tuple[set, str | None, bool, set]:
     """One playlist row → (the IDs it answers to, why it can't be played or None,
-    whether Spotify said anything about playability)."""
+    whether Spotify said anything about playability, its song signatures)."""
     x = x if isinstance(x, dict) else {}
     obj = x.get("item") if isinstance(x.get("item"), dict) else x.get("track")
     if not isinstance(obj, dict) or not obj.get("id"):
-        return set(), "blank", False
+        return set(), "blank", False, set()
     linked = obj.get("linked_from")
     ids = {obj["id"], linked.get("id") if isinstance(linked, dict) else None} - {None}
     restrictions = obj.get("restrictions")
@@ -109,7 +110,16 @@ def _row(x) -> tuple[set, str | None, bool]:
         why = str(restrictions["reason"])[:40]
     elif obj.get("is_playable") is False:
         why = "not playable"
-    return ids, why, "is_playable" in obj
+    artists = [a for a in (obj.get("artists") or []) if isinstance(a, dict)]
+    sigs = song_label._sigs({"name": obj.get("name") or "", "artist_ids": [a.get("id") for a in artists],
+                             "artist_names": [a.get("name") for a in artists]})
+    return ids, why, "is_playable" in obj, sigs
+
+
+def _is(row: tuple, t: dict) -> bool:
+    """Is this row the song `t`? By ID, else name + artists: Spotify relinks to another
+    release ID and may not say so (references/feb-2026-api-audit.md: linked_from gone)."""
+    return bool(row[0]) and (_tid(t) in row[0] or bool(row[3] & song_label._sigs(t)))
 
 
 def _read(token: str, playlist_id: str) -> list | None:
@@ -131,12 +141,12 @@ def _judge(rows: list | None, tracks: list[dict], max_bad: int) -> tuple[list | 
         return None, "the playlist read failed"
     if len(rows) != len(tracks):
         return None, f"the read returned {len(rows)} of {len(tracks)} songs"
-    if not any(said for _, _, said in rows):
+    if not any(row[2] for row in rows):
         return None, "Spotify sent no playability data"
-    other = {i for i, ((ids, _, _), t) in enumerate(zip(rows, tracks)) if ids and _tid(t) not in ids}
+    other = {i for i, (row, t) in enumerate(zip(rows, tracks)) if row[0] and not _is(row, t)}
     if len(other) > MAX_OTHER:
         return None, "the read didn't match what was written"
-    dead = [(i, why) for i, (_, why, _) in enumerate(rows) if why and i not in other]
+    dead = [(i, row[1]) for i, row in enumerate(rows) if row[1] and i not in other]
     if len(dead) > max_bad:
         return None, f"{len(dead)} songs looked greyed out, too many to trust"
     return dead, None
@@ -147,8 +157,13 @@ def _shows(rows: list | None, old: list[dict], new: list[dict], swapped: list[in
     show — "new" (it applied after all), "old", or None (can't tell)."""
     if rows is None or len(rows) != len(old):
         return None
-    seen = {"new" if _tid(new[i]) in rows[i][0] else "old" if _tid(old[i]) in rows[i][0] else None
-            for i in swapped if rows[i][0]}
+    def which(i):               # IDs first: a spare and the song it replaces never share one
+        if _tid(new[i]) in rows[i][0]:
+            return "new"
+        if _tid(old[i]) in rows[i][0]:
+            return "old"
+        return "new" if _is(rows[i], new[i]) else "old" if _is(rows[i], old[i]) else None
+    seen = {which(i) for i in swapped if rows[i][0]}
     return seen.pop() if len(seen) == 1 else None
 
 
@@ -199,12 +214,14 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
         return
     end = time.monotonic() + budget_s
     client.set_deadline(budget_s)
-    dead, why = _judge(_read(token, playlist_id), current, cfg["max_bad"])
+    rows = _read(token, playlist_id)
+    dead, why = _judge(rows, current, cfg["max_bad"])
     if dead is None:
         info["error"] = why
         return
     info["checked"] = True
     noted: set[str] = set()
+    touched: set[int] = set()       # every position swapped so far
     for round_no in range(cfg["max_rounds"] + 1):
         info["left"] = [_name(current[i]) for i, _ in dead]
         if not dead:
@@ -230,9 +247,10 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
                 swapped.append(i)
         if not swapped:
             return
+        touched.update(swapped)
         client.set_deadline(end - time.monotonic())
+        before, rows = rows, None
         accepted, snapshot = _write(token, playlist_id, new)
-        rows = None
         if not accepted:
             client.set_deadline(confirm_s)
             rows = _read(token, playlist_id)
@@ -260,9 +278,12 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
         if accepted:
             client.set_deadline(confirm_s)
             rows = _read(token, playlist_id)
-        # a re-read showing none of the spares is a stale one: judging it could
-        # hold a good song out for two weeks
-        if rows is not None and not any(i < len(rows) and _tid(current[i]) in rows[i][0] for i in swapped):
+        # a stale re-read (judging it could hold a good song out for two weeks): the rows
+        # just swapped look exactly as before the write, or a row swapped in any round
+        # shows a song that should no longer be there
+        if rows is not None and len(rows) == len(current) and (
+                all(rows[i] == before[i] for i in swapped)
+                or any(rows[i][0] and not _is(rows[i], current[i]) for i in touched)):
             rows = None
         dead, why = _judge(rows, current, cfg["max_bad"])
         if dead is None:

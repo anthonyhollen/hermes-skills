@@ -876,7 +876,7 @@ check("encore placed (candidates minus skip cooldown)", src6.count("encore") == 
 check("encore takes an llm slot", src6.count("encore") + src6.count("llm") == 12, (src6.count("encore"), src6.count("llm")))
 check("encore comes first in the new block", src6[3] == "encore", src6[:6])
 check("LAST_INFO reports encores", composer.LAST_INFO.get("encore") == 2, composer.LAST_INFO)
-# picks run short → more encores (up to the 12 llm slots) before favourites
+# picks run short: the waiting repeats are placed (the cap itself is tested below)
 _lc = L.load_candidates
 L.load_candidates = lambda kind, *a, **k: [] if kind == "pick" else _lc(kind, *a, **k)
 _es = LCFG["encore_slots"]
@@ -912,6 +912,13 @@ got = mix(12, 4, 10)
 check("a full night keeps 3 repeats", got == (40, 3, 9, 4, 3), got)
 got = mix(0, 0, 10)
 check("nothing new at all → still only 3 repeats", got == (40, 3, 0, 0, 3), got)
+_tsize, composer.TARGET_SIZE = composer.TARGET_SIZE, 500     # every favourite source runs out
+got = mix(0, 0, 10)
+composer.TARGET_SIZE = _tsize
+check("…nor from the last-resort fill when everything else has run out", got[1] == 3 and got[4] == 3 and got[0] < 500, got)
+composer.compose_playlist(scores6, dry_run=True)
+composer._llm_candidates = fake_supply(0, 0, 10)
+composer.compose_playlist(scores6, dry_run=True)
 _info = composer.recount(dict(composer.LAST_INFO), [{"source": "core"}] * 14 + [{"source": "llm"}] * 9
                          + [{"source": "encore"}] * 3 + [{"source": "wildcard"}] * 4)
 check("the note follows the list after a swap", _info["note"] is None, _info["note"])

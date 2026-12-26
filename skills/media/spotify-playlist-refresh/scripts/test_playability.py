@@ -75,7 +75,7 @@ class Spotify:
 
     def __init__(self, uris=()):
         self.uris = list(uris)
-        self.grey, self.blank, self.relinked = set(), set(), {}
+        self.grey, self.blank, self.relinked, self.silent = set(), set(), {}, {}
         self.flag = True                 # send is_playable at all
         self.reads, self.writes = 0, []
         self.on_read, self.on_write = {}, {}     # call number → override
@@ -87,7 +87,10 @@ class Spotify:
             if tid in self.blank:
                 out.append({"item": None})
                 continue
-            item = {"id": tid, "uri": u, "name": tid[:7], "type": "track"}
+            item = {"id": tid, "uri": u, "name": tid[:7], "type": "track",
+                    "artists": [{"id": "a" + tid[:7], "name": ""}]}
+            if tid in self.silent:           # relinked without saying from what
+                item["id"] = self.silent[tid]
             if tid in self.relinked:
                 item.update(id=self.relinked[tid], linked_from={"id": tid})
             if self.flag:
@@ -179,6 +182,30 @@ check("relinked rows are ours (matched by linked_from)", not info["error"] and n
 sp = Spotify(); sp.relinked = {ids(LIST)[1]: tid_("other", 1)}; sp.grey = {ids(LIST)[1]}
 out, info, rec = run(sp)
 check("a dead relinked row is swapped and our ID is held out", out[1] == SPARES[0] and held() == {ids(LIST)[1]})
+
+sp = Spotify(); sp.silent = {ids(LIST)[i]: tid_("other", i) for i in (1, 2, 4, 5)}
+out, info, rec = run(sp)
+check("relinked rows without linked_from are still ours (name + artists)", not info["error"] and not sp.writes,
+      info["error"])
+sp = Spotify(); sp.silent = {ids(LIST)[1]: tid_("other", 1)}; sp.grey = {ids(LIST)[1]}
+out, info, rec = run(sp)
+check("… and a dead one is swapped, our ID held out", out[1] == SPARES[0] and held() == {ids(LIST)[1]})
+sp = Spotify(); sp.silent = {ids(SPARES)[0]: tid_("other", 9)}; sp.grey = {ids(LIST)[1]}
+out, info, rec = run(sp)
+check("… a silently relinked spare is not mistaken for a stale read", not info["error"] and on_list(sp, out),
+      info["error"])
+sp = Spotify(); sp.grey = {ids(LIST)[3]}; sp.blank = {ids(SPARES)[0]}
+out, info, rec = run(sp)
+check("a dead spare that comes back blank is seen and replaced", len(sp.writes) == 2 and out[3] == SPARES[1]
+      and held() == {ids(LIST)[3], ids(SPARES)[0]} and on_list(sp, out) and not info["error"],
+      (len(sp.writes), info["error"]))
+# round 2's re-read returns the list from before round 1: its blank row must not condemn the good spare there
+sp = Spotify(); sp.blank = {ids(LIST)[3]}; sp.grey = {ids(LIST)[9], ids(SPARES)[1]}
+sp.on_read[3] = lambda s: {"items": s.rows([t["uri"] for t in LIST])}
+out, info, rec = run(sp)
+check("an older list on the re-read is not judged: the good spare is not held out",
+      held() == {ids(LIST)[3], ids(LIST)[9], ids(SPARES)[1]} and info["error"] == "couldn't re-check after the swap"
+      and on_list(sp, out), (sorted(h[:8] for h in held()), info["error"]))
 
 sp = Spotify()
 sp.on_read[1] = lambda s: {"items": [dict(r, item=dict(r["item"], is_playable=None,
@@ -608,6 +635,50 @@ sp, result, version, detail, row = refresh(grey_at=(3,))
 db.save_playlist_version = _save
 check("first record fails: stored after the check, matching", result["status"] == "ok" and matches(sp, version)
       and run_id_of(version) == row["run_id"])
+
+# a swap that changes section: the recorded counts and the note follow the final list
+composer._llm_candidates = lambda *a, **k: dict(SUPPLY(), picks=[new_song("pick", i, "llm") for i in range(12)],
+                                                releases=[], encores=[])
+
+
+def grey_first_pick(s):
+    def write(s_, uris):
+        s_.uris = list(uris)
+        s_.written = list(uris)
+        s_.grey = {next(u.split(":")[-1] for u in uris if u.split(":")[-1].startswith("pick"))}
+        return {"snapshot_id": "s0"}
+    s.on_write[1] = write
+
+
+sp, result, version, detail, row = refresh(setup=grey_first_pick)
+check("a pick swapped for a favourite: counts and note follow", version["sources"].count("llm") == 11
+      and detail["llm"]["llm"] == 11 and "favourites filled" in (detail["llm"]["note"] or ""),
+      (version["sources"].count("llm"), detail["llm"]["llm"], detail["llm"]["note"]))
+composer._llm_candidates = SUPPLY
+
+_update, calls = db.update_playlist_version, []
+
+
+def update_once_locked(*a, **k):
+    calls.append(1)
+    if len(calls) == 1:
+        raise RuntimeError("database is locked")
+    return _update(*a, **k)
+
+
+db.update_playlist_version = update_once_locked
+sp, result, version, detail, row = refresh(grey_at=(3,))
+db.update_playlist_version = _update
+check("mid-check record fails: the end-of-run record still matches", result["status"] == "ok"
+      and matches(sp, version) and len(calls) == 2, len(calls))
+
+_verify, budgets = playability.verify_and_replace, []
+playability.verify_and_replace = lambda *a, **k: (budgets.append(k["budget_s"]), (a[2], {}))[1]
+refresher._check_playable("tok", LIST, None, int((time.time() - 480) * 1000))
+refresher._check_playable("tok", LIST, None, int(time.time() * 1000))
+playability.verify_and_replace = _verify
+check("a slow run shortens the check; a quick one gets the full budget", budgets[0] < 20
+      and budgets[1] == refresher.VERIFY_BUDGET_S, budgets)
 
 composer._llm_candidates = _supply
 client.get, client.put = _real_get, _real_put

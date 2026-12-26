@@ -415,6 +415,21 @@ check("excluded songs stay out", oldest not in queue(exclude={oldest}))
 marks = song_label.load()
 meta = song_label.describe(q)
 check("nothing may take the slot before an ok", not any(rotation.reserved_pass(meta[t], marks) for t in q))
+_lib = rotation.library(now)
+_head = [t for t, _ in rotation.due_queue(_lib, now_ms=now)][0]
+db.upsert_play_events([{"track_id": _head, "played_at": now - 3600_000, "duration_ms": 180000, "ms_played": 180000}])
+check("a play the library cannot see (profiling-paused) still ends the wait",
+      _head not in [t for t, _ in rotation.due_queue(_lib, now_ms=now)])
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM play_events WHERE track_id=? AND played_at=?", (_head, now - 3600_000))
+_other = "otherrelease".ljust(22, "0")
+db.upsert_track_cache([dict(db.get_cached_tracks([_head])[_head], track_id=_other)])
+db.upsert_play_events([{"track_id": _other, "played_at": now - 3600_000, "duration_ms": 180000, "ms_played": 180000}])
+check("… also when the hidden play was of another release of the song",
+      _head not in [t for t, _ in rotation.due_queue(_lib, now_ms=now)])
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM play_events WHERE track_id=?", (_other,))
+    conn.execute("DELETE FROM track_cache WHERE track_id=?", (_other,))
 # older's artist has 5 current favourites: core must not use up the combined cap first
 current = [tid_(f"cur{i}", 0) for i in range(5)]
 for i, t in enumerate(current):
