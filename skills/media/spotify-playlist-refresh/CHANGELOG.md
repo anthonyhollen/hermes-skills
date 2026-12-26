@@ -1,6 +1,6 @@
 # Changelog — spotify-playlist-refresh
 
-## 2.30.0 — 2026-12-26 (greyed-out songs, repeats, slow marks)
+## 2.30.0 — 2026-12-26 (greyed-out songs, repeats, slow marks, buried favourites)
 
 Reported: songs shown greyed out in Spotify kept landing on the playlist. Five were
 confirmed unplayable that day (Too Too, TA-DA!, MADELEINE, Crystal, Spies Demon Hunters);
@@ -51,6 +51,20 @@ Reported: slow songs make the driver sleepy.
 - New module `src/song_label.py` (standard library only) and table `song_label`; composer's
   duplicate signature moved there so both mean the same "song".
 - **Manual only:** no tempo or beat screen.
+
+Reported: old favourites stayed buried.
+
+- **One throwback slot** (`rotation.reserved_slots: 1`) goes to the favourite (finished on ≥
+  `reserved_fav_days` 10) that has waited longest, at least `reserved_after_days` 30: not heard,
+  nor played past on a playlist. Filled before the core favourites.
+- **Only a song marked ok can take it** (`rotation.py due` lists the queue, `rotation.py ok <id>`
+  approves), so nothing changes until the user approves songs. Skipped on 2 days since last
+  finished: out of the queue (the 3-day retirement rule is unchanged).
+- **Skips are kept past 90 days** (table `rotation_skip`): retirement now sees older skips,
+  including those Spotify never recorded. On a copy of the live database (26 Dec) no song is
+  newly retired at the first refresh; 8 loved songs stand at 2 skip days, which the old code
+  would have forgotten within 90 days.
+- Off switch: `reserved_slots: 0` (the validator accepts 0).
 
 ## 2.29.0 — 2026-12-26 (new songs: K-pop acts, 2018 or later)
 

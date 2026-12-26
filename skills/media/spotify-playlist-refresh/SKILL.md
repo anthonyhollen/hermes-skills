@@ -96,7 +96,8 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
 - **Supply + auto-tuner (v2.28)** → `references/supply-and-tuner.md`.
 - **Rotation (v2.26)** — loved = played to the end on ≥ 2 days. **Hidden only
   by skips** (3 skip days → retired until a full play). Picks passed over on 3
-  played days leave the pool. Rollback `rotation.enabled: false`. → `references/rotation.md`.
+  played days leave the pool. v2.30: 1 throwback slot for the longest-waiting
+  favourite marked ok. Rollback `rotation.enabled: false`. → `references/rotation.md`.
 - **Away mode (v2.25)** — no counted play in the 7-day window (travel, or a
   ≥ 7-day profiling pause): score the last active 7 days (`scorer.taste_anchor`),
   fill all 40 from the last known favourites, **no new music** (90-day snapshot
@@ -194,11 +195,11 @@ API call.
   `references/troubleshooting.md` (sqlite one-liners).
 - **"Why isn't song X on the playlist?" / bring a song back** — from `src/`:
   `python3 rotation.py show` (loved / retired / rested, longest-buried),
-  `rotation.py retired`, `rotation.py unretire "<name or track id>"`.
+  `rotation.py retired`, `rotation.py unretire "<name or track id>"`, and
+  `rotation.py due` / `ok <track id>`.
 - **Check recent runs** — `run_log` (query in `references/troubleshooting.md`).
 - **"Why did the playlist barely change?"** — read `changed` and
-  `llm.throwback` / `throwback_pool` in the refresh detail, then `inactive`,
-  the `fallback` share and `llm_pool` vs `llm_target`. Full order + queries:
+  `llm.throwback` / `throwback_pool` in the refresh detail, then
   `references/troubleshooting.md` → "Playlist barely changed day over day".
 - **Answer "what did I skip this morning?"** — rebuild signals first (refreshed
   only on poll / the 23:30 report / refresh): from `src/`,
@@ -219,7 +220,7 @@ API call.
 | `references/filters.md` | output filters, category + album exclusions, adding a filter, regex/patch pitfalls |
 | `references/profiling.md` | v2.27 profiling pause (what is hidden, commands, plugin), v2.30 `slow` marks |
 | `references/supply-and-tuner.md` | v2.28: the Dec 2026 supply collapse, wider "new", fan-playlist scout, front layout, auto-tuner (modes, levers, revert) |
-| `references/rotation.md` | v2.26 favourites rotation: why, loved library, throwbacks, retirement, never-reached picks, ops, rollback |
+| `references/rotation.md` | favourites rotation: loved library, throwbacks, retirement, buried favourites, ops, rollback |
 | `references/schema.md` | SQLite tables, run_log detail shapes, config.yaml (what is / isn't read) |
 | `references/cron-wrappers.md` | cron jobs + IDs, wrapper behavior/output, token source, re-auth, scopes |
 | `references/troubleshooting.md` | a run misbehaves: underfill, playlist stasis / repeated picks, null playlist reads, unplayable tracks, 5xx, events_stored, run_log errors, a silent skip report, backups |

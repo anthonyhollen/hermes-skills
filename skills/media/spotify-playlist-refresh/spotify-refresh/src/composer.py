@@ -589,6 +589,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     LAST_INFO = {}
     history_filled = 0
     hist_ids: list[str] = []
+    due, reserved = [], []          # v2.30 the buried-favourite queue / its slot
     use_llm = LLM_ENABLED and LLM_COUNT > 0
 
     if inactive:
@@ -616,6 +617,20 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
 
         # ── 1. Core favorites (CORE_COUNT) — weighted by affinity ───────────
         core_order = _pick_core_favorites(liked)
+
+        # ── 1a. v2.30 buried favourite: the approved song that has waited longest
+        #        takes one throwback slot, picked BEFORE core so its artist's
+        #        current songs can't use up the combined cap first ─────────────
+        n_res = min(int(rot_cfg["reserved_slots"]), THROWBACK_COUNT) if tb_on else 0
+        if n_res > 0:
+            try:
+                due = [t for t, _ in rotation.due_queue(lib, {tid for tid, _ in liked}, cfg=rot_cfg)]
+                ready = [t for t in _fetch_track_metadata(due) if rotation.reserved_pass(t, marks)]
+                reserved = picker.fill(ready, n_res, section_cap=int(rot_cfg["per_artist"]),
+                                       source="throwback", counts=tb_counts)
+            except Exception as e:  # never cost the refresh: the lottery takes the slot
+                print(f"⚠️  buried favourite unavailable ({type(e).__name__}: {e})", file=sys.stderr)
+
         core = picker.fill(core_order, core_n, source="core", counts=core_counts)
 
         # ── 1b. Throwbacks (v2.26): loved songs that are not current favourites,
@@ -625,11 +640,13 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         if tb_on:
             try:
                 tb_order = rotation.throwback_order(lib, {tid for tid, _ in liked} | picker.ids, cfg=rot_cfg)
-                throwback = picker.fill(_fetch_track_metadata(tb_order), THROWBACK_COUNT + max(0, core_n - len(core)),
+                throwback = picker.fill(_fetch_track_metadata(tb_order),
+                                        THROWBACK_COUNT + max(0, core_n - len(core)) - len(reserved),
                                         section_cap=int(rot_cfg["per_artist"]), source="throwback", counts=tb_counts)
             except Exception as e:  # never cost the refresh: current favourites take the slots
                 print(f"⚠️  throwbacks unavailable ({type(e).__name__}: {e})", file=sys.stderr)
                 tb_order, throwback = [], []
+            throwback = reserved + throwback
             if len(throwback) < THROWBACK_COUNT:
                 core += picker.fill(core_order, THROWBACK_COUNT - len(throwback), source="core", counts=core_counts)
         unreached = rotation.unreached_pick_ids(cfg=rot_cfg) if rot_on and use_llm and use_signals else set()
@@ -745,6 +762,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     rot_info = {"rotation": rot_on, "core": sum(1 for t in pool if t.get("source") == "core"),
                 "throwback": sum(1 for t in pool if t.get("source") == "throwback"),
                 "throwback_pool": len(tb_order), "loved": len(rotation.loved_ids(lib, rot_cfg)) if rot_on else 0,
+                "due": len(due), "reserved": [t["track_id"] for t in reserved],
                 "retired": len(retired), "unreached_dropped": len(unreached) if not inactive else 0}
     if inactive:
         LAST_INFO = {"inactive": True, "favourites": len(core), "fav_pool": len(liked),

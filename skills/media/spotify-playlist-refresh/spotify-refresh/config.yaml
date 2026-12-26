@@ -246,6 +246,12 @@ rotation:
                                # (hidden until you play it to the end yourself; `rotation.py unretire`). Loved
                                # songs are exempt from the automatic affinity ban while this is on.
   unreached_max: 3             # a DeepSeek pick unreached on this many days you played the playlist → leaves the pool
+  # v2.30 buried favourites (user 2026-12-26): one throwback slot for the favourite that has waited longest.
+  # Only songs you marked ok can take it: `rotation.py due` lists the queue, `rotation.py ok <id>` approves.
+  # Skipped on 2 days since last finished = out of the queue.
+  reserved_slots: 1            # throwback slots held for it (0 = off)
+  reserved_after_days: 30      # not heard, nor played past on a playlist, for at least this long
+  reserved_fav_days: 10        # … among songs finished on this many listening days
 
 playability:
   # v2.30 greyed-out songs (src/playability.py; read live). After the 03:00 write the playlist is read back

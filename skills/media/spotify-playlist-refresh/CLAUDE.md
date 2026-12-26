@@ -38,8 +38,8 @@ first for the summary, cron jobs and operations; the detail is in `references/`
     the user drives while listening.
   - `llm_discovery.enabled: false` rolls back to the v2.18 artist graph.
 - **Rotation (v2.26, `rotation.py`, `references/rotation.md`):** liked songs
-  are hidden only by skips (3 skip days → retired until a full play); loved
-  songs are exempt from the affinity ban. Rollback `rotation.enabled: false`.
+  are hidden only by skips (3 skip days → retired until a full play) or a
+  `slow` mark; loved ones skip the affinity ban. Rollback `rotation.enabled: false`.
 - **Profiling pause (v2.27, `profiling_pause.py`):** TASTE readers use
   `profiled_play_events` / `get_events_since(profiled=True)`; skip inference and
   the "heard" / known-artist filters stay on raw `play_events`. Hidden plays'

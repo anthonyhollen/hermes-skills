@@ -101,12 +101,49 @@ as context, or a positional inference) and none of the pick's positions has an
 outcome (`skip_signals.day_outcomes` / `_outcome` = "none", the same verdicts as
 the skip report). Versions under 20 h old (the live one) are not judged.
 
+## Buried favourites (v2.30, user 2026-12-26)
+
+Reported: favourites with many full plays stayed away for months. The throwback lottery weighs
+idle time only up to 6 weeks, so with a large library a given song may not be drawn for a long time.
+
+One of the throwback slots (`reserved_slots` 1) goes to the favourite that has waited longest:
+
+- **Favourite:** finished on ≥ `reserved_fav_days` (10) listening days, not a current favourite.
+- **Waited:** ≥ `reserved_after_days` (30) since it was last heard, or since the last playlist
+  carrying it was played at least as far as its position (`last_passed_ms`; only listening with
+  the playlist as context counts). A song placed but never reached keeps its place in the queue.
+  The same song on another release shares the clock.
+- **Approved:** only a song the user marked `ok` can take the slot (`rotation.reserved_pass`).
+  There is no slow-song screen; one would plug in there. **Until something is approved the slot
+  goes to the throwback lottery as before.**
+- **Leaves the queue:** skipped on 2 different days since last finished. It stays in the lottery,
+  and a third skip day retires it.
+- Picked before the core favourites, so its artist's current songs cannot fill the combined cap
+  first. Blocklisted, retired, `slow` and filtered songs are refused as usual; the next one takes
+  the slot. Counts as a `throwback` (layout, rest and revival rules). Not used in away mode.
+
+```bash
+python3 rotation.py due                  # the queue in order: track ID, ok / slow / -, waiting since
+python3 rotation.py ok <track_id> [...]  # approve (also lifts a slow mark)
+```
+
+Refresh log: `llm.due` (queue length) and `llm.reserved` (the ID placed). Off: `reserved_slots: 0`.
+
+## Skips kept past 90 days (v2.30)
+
+`skip_signal` only looks back 90 days, so retirement forgot older skips; Spotify never records
+most of them. `persist_verdicts` now also stores every sampler skip / skim in `rotation_skip`.
+Inside the window the table mirrors `skip_signal` (a skip judged again does not linger); older
+rows are kept and counted by `library()`, minus any a later pause or ignore rule hides. A late
+exit (`early_exit`) is not a skip and is not stored.
+
 ## Operations (from `src/`, venv python)
 
 ```bash
 python3 rotation.py show        # loved / blocklisted / retired / rested counts, longest-buried, unreached picks
 python3 rotation.py retired     # retired songs with skip-day counts
 python3 rotation.py unretire "LIKE THAT"     # or a track ID; only later skips can retire it again
+python3 rotation.py due | ok <track_id>      # buried favourites (above)
 python3 llm_discovery.py stats  # includes the throwback row: placed / reached / finished / skipped
 ```
 
@@ -117,7 +154,7 @@ The Discord banner shows `🔁 N throwbacks (names, …) · C/40 new since yeste
 and a `💤 Retired …` line when a song retires.
 
 Rollback: `rotation.enabled: false` → the throwback slots go back to core, no
-retirement, no exemption, no unreached rule — the playlist is exactly v2.25.1
+retirement, no exemption, no unreached rule — the playlist is exactly v2.25.1 (`slow` marks still apply)
 (an independent reviewer compared 24 seeded composes against v2.25.1). Stored
 state stays: loved songs spared the ban during v2.26 are not banned retroactively.
 Bad `rotation` values fall back to the defaults; a throwback failure hands the

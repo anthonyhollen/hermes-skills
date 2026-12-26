@@ -200,4 +200,8 @@ paths:                         # NOT read
 exit time), 0 = a sampler skip that overrides the recorded length. Keeps the
 loved library stable after `skip_signal` rows roll off (90 days).
 
+`rotation_skip(track_id, at_ms, context_uri, PRIMARY KEY (track_id, at_ms))` (v2.30, same
+writer): sampler skips / skims, mirrored from `skip_signal` inside its 90-day window and kept
+after, so retirement counts older skips.
+
 Config block `rotation` (read live by `rotation.py`): see `references/rotation.md`.

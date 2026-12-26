@@ -13,6 +13,9 @@ only stay hidden after it has been skipped multiple times. Covers:
   5. DeepSeek picks never reached on 3 listened playlists
   6. composition: 14 current + 10 throwbacks, retired / rested songs out,
      throwbacks interleaved, rollback = 24 core
+  7. v2.30 buried favourite: the due queue (wait clock, skips), only 'ok' songs
+     take the one slot, filled before core; `ok` / `due`
+  8. v2.30 skips kept past the 90-day signal window
 
 Run:  python3 scripts/test_rotation.py     (exit 0 on success)
 Needs only the stdlib + PyYAML; no network, no live DB (a temp DB is created).
@@ -349,6 +352,173 @@ check("rollback: core takes the throwback slots", src.count("core") == min(len(s
 check("rollback: no retirement / exemption", rotation.retired_ids() == set()
       and rotation.ban_exempt_ids(lib) == set())
 rotation.load_config = _real_load
+
+# ── 7. buried favourite (v2.30) ──────────────────────────────────────────────
+print("7. buried favourite")
+import song_label  # noqa: E402
+
+
+def fresh_db(name):
+    db.DB_PATH = os.path.join(tmpdir, name)
+    db.init_db()
+    SIGNALS.clear()
+
+
+def fav(prefix, days=10, last=40, artist=None, name=None):
+    """A song finished on `days` listening days, the newest `last` days ago."""
+    t = tid_(prefix, 0)
+    add_track(t, name or prefix, artist or "art" + prefix)
+    for d in range(days):
+        play(t, at(last + d))
+    return t
+
+
+def heard_in(tid, when, context):
+    db.upsert_play_events([{"track_id": tid, "played_at": when, "duration_ms": 180000,
+                            "ms_played": 180000, "context_uri": context}])
+
+
+def queue(**kw):
+    return [t for t, _ in rotation.due_queue(rotation.library(now), now_ms=now, **kw)]
+
+
+fresh_db("buried.db")
+oldest = fav("oldest", 12, last=80)
+older = fav("older", 10, last=60)
+recent = fav("recent", 12, last=10)                 # heard inside 30 days
+thin = fav("thin", 9, last=90)                      # finished on too few days
+passed = fav("passed", 10, last=70)                 # offered 20 days ago, listened past
+beyond = fav("beyond", 10, last=65)                 # on the same playlist, below where listening stopped
+one_skip = fav("oneskip", 10, last=75)
+two_skips = fav("twoskip", 10, last=76)
+full_again = fav("fullagain", 10, last=40)          # skipped twice, then finished
+twin = fav("twinA", 10, last=70, artist="artTwin", name="Twin")
+twin_b = tid_("twinB", 0)
+add_track(twin_b, "Twin", "artTwin"); play(twin_b, at(5))          # heard under another release ID
+signal(one_skip, at(35), "skip")
+signal(two_skips, at(40), "skip"); signal(two_skips, at(35), "skip")
+signal(full_again, at(60), "skip"); signal(full_again, at(55), "skip")
+fill = [fav(f"fill{i}", 1, last=20) for i in range(3)]
+version([fill[0], passed, fill[1], beyond, fill[2]], ["core"] * 5, at(20))
+heard_in(fill[1], at(20) + 3600_000, skip_signals.PLAYLIST_URI)     # reached position 3
+heard_in(fill[2], at(20) + 7200_000, "spotify:album:x")             # position 5, but from an album
+q = queue()
+check("longest wait first; 1 skip stays, a full play resets the skips",
+      q == [oldest, beyond, older, full_again, one_skip], [t[:9] for t in q])
+check("heard within 30 days is not due", recent not in q)
+check("finished on fewer than 10 days is not due", thin not in q)
+check("a playlist played past its position restarts the wait", passed not in q)
+check("2 skip days since last finished leave the queue", two_skips not in q)
+check("another release of the song shares its wait", twin not in q)
+check("excluded songs stay out", oldest not in queue(exclude={oldest}))
+
+marks = song_label.load()
+meta = song_label.describe(q)
+check("nothing may take the slot before an ok", not any(rotation.reserved_pass(meta[t], marks) for t in q))
+# older's artist has 5 current favourites: core must not use up the combined cap first
+current = [tid_(f"cur{i}", 0) for i in range(5)]
+for i, t in enumerate(current):
+    add_track(t, f"Current {i}", "artolder")
+    play(t, now - 2 * 3600_000); play(t, now - DAY - 2 * 3600_000)
+scores, _ = scorer.compute_affinity(now_ms=now, use_signals=False)
+_cap, composer.MAX_PER_ARTIST_COMBINED = composer.MAX_PER_ARTIST_COMBINED, 3
+
+
+def compose():
+    pl = composer.compose_playlist(scores, dry_run=True, library=rotation.library(now))
+    return pl, composer.LAST_INFO.get("reserved")
+
+
+_, got = compose()
+check("nothing approved → no reserved song", got == [], got)
+out = rotation.approve([older, "nosuchtrack"], now)
+check("ok records the approval and names unknown IDs", out[0].startswith("ok: older") and "unknown" in out[1], out)
+pl, got = compose()
+row = [t for t in pl if t["track_id"] == older]
+check("the approved song takes the slot as a throwback", got == [older] and row
+      and row[0]["source"] == "throwback", got)
+check("…even when its artist's current songs would fill the cap",
+      sum(1 for t in pl if t["artist_ids"] == ["artolder"] and t["source"] == "core") == 2)
+rotation.approve([oldest], now)
+_, got = compose()
+check("one slot: the longest-waiting approved song", got == [oldest], got)
+_load = rotation.load_config
+rotation.load_config = lambda: dict(_load(), reserved_slots=0)
+_, got = compose()
+check("reserved_slots: 0 = off", got == [], got)
+rotation.load_config = _load
+_tb, composer._BASE["throwback"] = composer._BASE["throwback"], 0
+_, got = compose()
+check("no throwback slots → no reserved slot", got == [], got)
+composer._BASE["throwback"] = _tb
+song_label.mark_slow([meta[oldest]], now)
+pl, got = compose()
+check("a slow song leaves the slot to the next one", got == [older] and oldest not in {t["track_id"] for t in pl}, got)
+listing = rotation._due_list()
+check("due lists the queue with IDs and marks", f"{oldest}  slow" in listing and f"{older}  ok" in listing
+      and f"{beyond}  -" in listing, listing)
+db.add_to_blocklist(older, "test")
+_, got = compose()
+check("a blocklisted song never takes it", got == [] and older not in rotation._due_list(), got)
+check("ok lifts a slow mark", "was marked slow" in rotation.approve([oldest], now + 1)[0]
+      and song_label.load().label(meta[oldest]) == "ok")
+composer.MAX_PER_ARTIST_COMBINED = _cap
+
+zero = os.path.join(tmpdir, "zero.yaml")
+with open(zero, "w") as f:
+    f.write("rotation:\n  reserved_slots: 0\n  reserved_after_days: 0\n  reserved_fav_days: 5\n")
+_cfgp, rotation._CFG_PATH = rotation._CFG_PATH, zero
+c = rotation.load_config()
+check("the validator accepts 0 slots only", c["reserved_slots"] == 0 and c["reserved_after_days"] == 30
+      and c["reserved_fav_days"] == 5, c)
+with open(zero, "w") as f:
+    f.write("rotation:\n  reserved_slots: -1\n")
+check("a negative slot count falls back to 1", rotation.load_config()["reserved_slots"] == 1)
+rotation._CFG_PATH = _cfgp
+c = rotation.load_config()
+check("config.yaml: 1 slot, 30 days, 10 days",
+      (c["reserved_slots"], c["reserved_after_days"], c["reserved_fav_days"]) == (1, 30, 10))
+
+# ── 8. skips kept past the signal window (v2.30) ─────────────────────────────
+print("8. stored skips")
+
+
+def stored():
+    with db.get_conn() as conn:
+        return conn.execute("SELECT track_id, at_ms FROM rotation_skip ORDER BY at_ms").fetchall()
+
+
+def keep(as_of):
+    rotation.library(as_of)
+    rotation.persist_verdicts()
+
+
+fresh_db("skips.db")
+k = fav("keep", 2, last=129)
+signal(k, at(100), "skip"); signal(k, at(99), "skim")          # Spotify recorded neither
+signal(k, at(98), "early_exit")                                # left late: not a skip
+keep(at(50))                                                   # a refresh while they were in the window
+check("sampler skips and skims are stored, a late exit is not", stored() == [(k, at(100)), (k, at(99))], stored())
+SIGNALS.clear(); db.replace_skip_signals([])                   # 90 days on: the signals are gone
+signal(k, at(3), "skip")
+lib = rotation.library(now)
+check("stored skips still count", len({skip_signals._listening_day(a) for a in lib[k]["skips"]}) == 3, lib[k]["skips"])
+with db.get_conn() as conn:
+    conn.execute("INSERT INTO profiling_pause (start_ms, end_ms, created_at) VALUES (?,?,?)",
+                 (at(100.5), at(99.5), now))
+check("…unless a later pause hides them", len(rotation.library(now)[k]["skips"]) == 2)
+with db.get_conn() as conn:
+    conn.execute("DELETE FROM profiling_pause")
+r = rotation.update_retirements(rotation.library(now), now)
+check("3 skip days across 100 days retire", k in r["retired"], r)
+rotation.unretire(k, now)
+rotation.update_retirements(rotation.library(now), now)
+check("…and stay forgiven after unretire", k not in rotation.retired_ids())
+keep(now)
+check("the window is mirrored beside the history", [a for _, a in stored()] == [at(100), at(99), at(3)], stored())
+SIGNALS.clear(); db.replace_skip_signals([])                   # judged again: no longer a skip
+keep(now)
+check("a skip judged again does not linger; older ones stay", [a for _, a in stored()] == [at(100), at(99)], stored())
 
 skip_signals.enabled = _real_signals_enabled
 shutil.rmtree(tmpdir, ignore_errors=True)
