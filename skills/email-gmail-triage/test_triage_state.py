@@ -351,5 +351,84 @@ ids10 = {e["id"] for e in json.loads(tmp10.read_text())["processed_ids"]}
 check("body unavailable: deferred twice, filed on the 3rd run",
       "q1" in ids10 and len([m for m in mods10 if m[:2] == ["gmail", "modify"]]) == 1, f"{ids10} {mods10}")
 
+# ── 2026-12-27: catch-up window + run health. ────────────────────────────────
+from datetime import timedelta as _td
+now = _dt(2030, 1, 10, 12, 0, 0, tzinfo=gt.SGT)
+ago = lambda **k: (now - _td(**k)).strftime("%Y/%m/%d %H:%M:%S")
+got = [gt.query_window_days(v, now) for v in (None, "junk", ago(hours=1), ago(hours=25), ago(days=3, hours=1), ago(days=30))]
+check("query window: 1 normally, grows after an outage, capped at 7", got == [1, 1, 1, 2, 4, 7], str(got))
+
+def fresh(seed, inbox, gapi):
+    spec = importlib.util.spec_from_file_location("gth", TRIAGE_PATH)
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    f = Path(tempfile.mkdtemp()) / "state.json"; f.write_text(json.dumps(seed))
+    m.STATE_FILE = f
+    m.ensure_hermes_labels_simple = lambda: dict(LABELS)
+    m.load_correspondents = lambda: (set(), set())
+    m.get_message_body = lambda *a, **k: ""
+    m.send_unsure_query = lambda ms, *a, **k: [x["id"] for x in ms]
+    m.send_action_reminder = lambda *a, **k: True
+    queries = []
+    m.get_gmail_messages = lambda q, **k: queries.append(q) or ([] if "is:unread" in q else inbox)
+    m.run_gapi = gapi
+    return m, f, queries
+
+old = (_dt.now(gt.SGT) - _td(days=3)).strftime("%Y/%m/%d %H:%M:%S")
+promo = [{"id": "h1", "from": "deals@shop.com", "subject": "Flash sale", "labels": ["CATEGORY_PROMOTIONS", "INBOX"]}]
+m, f, q = fresh({"last_run": old, "last_complete_run": old, "processed_ids": []}, promo, lambda a, retries=3: {})
+m.main()
+st = json.loads(f.read_text())
+check("after an outage the query reaches back and skips filed mail",
+      "newer_than:3d" in q[0] or "newer_than:4d" in q[0], q[0])
+check("catch-up query excludes already-filed mail", "-label:hermes-action" in q[0], q[0])
+check("complete run stamps last_complete_run + last_finished_run, 0 failed",
+      st.get("last_complete_run", old) != old and st.get("last_finished_run") and st.get("last_run_failed") == 0, str(st.get("last_run_failed")))
+
+def broken(args, retries=3):
+    raise RuntimeError("403")
+m, f, q = fresh({"last_run": None, "last_complete_run": old, "processed_ids": []}, promo, broken)
+code = None
+try:
+    m.main()
+except SystemExit as e:
+    code = e.code
+st = json.loads(f.read_text())
+check("failed filing is counted and does not advance last_complete_run",
+      st.get("last_run_failed") == 1 and st.get("last_complete_run") == old and code is None, f"{st.get('last_run_failed')} {code}")
+try:
+    m.main()
+except SystemExit as e:
+    code = e.code
+check("second run in a row with nothing filed exits 1 (failure alert)", code == 1, str(code))
+
+# ── review of the above: slow catch-up, budget, deferred runs, old state. ────
+m, f, q = fresh({"last_run": old, "processed_ids": []}, promo, lambda a, retries=3: {})
+def slow(query, **k):
+    q.append(query)
+    if "newer_than:1d" not in query:
+        raise RuntimeError("timed out after 90s")
+    return promo
+m.get_gmail_messages = slow
+m.main()
+st = json.loads(f.read_text())
+check("state without the new keys catches up from last_run", "newer_than:1d" not in q[0], q[0])
+check("failed catch-up search falls back to the 1-day query and files new mail",
+      q[1] == "in:inbox newer_than:1d" and [e["id"] for e in st["processed_ids"]] == ["h1"], str(q))
+check("…without calling the catch-up complete", st.get("last_complete_run") == old, str(st.get("last_complete_run")))
+
+mods = []
+m, f, q = fresh({"last_run": None, "processed_ids": []}, promo, lambda a, retries=3: mods.append(a) or {})
+ticks = iter([False, True])
+m.past_budget = lambda: next(ticks, True)
+m.main()
+st = json.loads(f.read_text())
+check("out of time before the modify → deferred, not counted as failed",
+      not mods and st.get("last_run_failed") == 0 and not st["processed_ids"], f"{mods} {st.get('last_run_failed')}")
+
+m, f, q = fresh({"last_run": None, "processed_ids": [], "last_run_failed": 1}, promo, lambda a, retries=3: {})
+m.get_message_body = lambda *a, **k: None
+m.main()
+check("a run that only deferred keeps the earlier failed count", json.loads(f.read_text()).get("last_run_failed") == 1)
+
 print(f"\n{'ALL PASS' if fail == 0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

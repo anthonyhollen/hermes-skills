@@ -408,5 +408,119 @@ check("UOB marketing eDM ordinary subject → Auto-filed", c == "Auto-filed", f"
 c = cat("UOB <marketing@uob.com.sg>", "Security alert: unusual activity", ["CATEGORY_PROMOTIONS"])
 check("look-alike uob.com.sg marketing NOT matched (security → Unsure)", c == "Unsure", f"got {c!r}")
 
+# ── gate lap 6 (2026-12-27): login alerts, Singapore Pools, renewals, known
+#    people under "Updates", failed payments. ────────────────────────────────
+U = ["CATEGORY_UPDATES"]
+for frm, subj in [("uobsdevicealert@uobgroup.com", "New device login alert"),
+                  ("no-reply@grab.com", "New Device Login"),
+                  ("noreply@email.apple.com", "Your Apple Account was used to sign in to iCloud on an iPad mini (A17 Pro)"),
+                  ("donotreply@interactivebrokers.com", "New Two-factor Security Device Activated"),
+                  ("noreply@steampowered.com", "Steam Guard Mobile Authenticator recovery started"),
+                  ("noreply@uber.com", "New device sign-in"),
+                  ("info@account.netflix.com", "A new device is using your account"),
+                  ("notifications@link.com", "New login from macOS (Safari)"),
+                  ("notifications@ocbc.com", "New device used to access your account(s)")]:
+    c = cat(frm, subj, U)
+    check(f"login/device alert → Action: {subj[:40]!r}", c == "Action", f"got {c!r}")
+for frm, subj in [("noreply@x.com", "Your new login code"),
+                  ("hello@info.crunchyroll.com", "Confirm your new Crunchyroll login"),
+                  ("news@shop.com", "Set up your new device today")]:
+    c = cat(frm, subj, U)
+    check(f"code / setup mail stays Auto-filed: {subj[:36]!r}", c == "Auto-filed", f"got {c!r}")
+c = cat("Singpass <notifications@singpass.gov.sg>", "New device login", [])
+check(".gov.sg login alert → Action", c == "Action", f"got {c!r}")
+
+PL = "Singapore Pools <enews@singaporepools.com.sg>"
+PA = "account@singaporepools.com.sg"
+for labels in (["CATEGORY_PROMOTIONS"], U, []):
+    c = cat(PL, "Latest TOTO Draw Results", labels, "unsubscribe offer")
+    check(f"Pools draw results → ReadLater {labels}", c == "ReadLater", f"got {c!r}")
+for subj in ["TOTO $10 Million Cascade Draw", "Are You Aware of Responsible Gambling Tools?",
+             "Caution: Impersonation Scam alert", "Is your Account Information up to date?",
+             "Annual Account Update: Please review and update your account details"]:
+    for labels in (["CATEGORY_PROMOTIONS"], U):
+        c = cat(PA, subj, labels)
+        check(f"Pools other mail → Auto-filed: {subj[:30]!r} {labels}", c == "Auto-filed", f"got {c!r}")
+c = cat("customerservice@singaporepools.com.sg", "RE: [CAUTION: External] iOS app login bug", U, "unsubscribe offer")
+check("Pools reply to an enquiry is not archived", c == "Action", f"got {c!r}")
+c = cat(PA, "Your password has been reset", U)
+check("Pools account-security mail → Action", c == "Action", f"got {c!r}")
+c = cat("customerservice@singaporepools.com.sg", "Auto-Reply: Thank you for your enquiry", U)
+check("Pools auto-reply stays Auto-filed", c == "Auto-filed", f"got {c!r}")
+c = cat("enews@singaporepools.com.sg.evil.com", "Latest TOTO Draw Results", ["CATEGORY_PROMOTIONS"])
+check("look-alike Pools domain gets no pass", c == "Auto-filed", f"got {c!r}")
+
+for subj in ["Your subscription is expiring", "Your domain will expire soon", "Your membership is about to expire"]:
+    c = cat("no_reply@email.apple.com", subj, U)
+    check(f"renewal with filler words → ReadLater: {subj!r}", c == "ReadLater", f"got {c!r}")
+
+c = cat("Hector Sim <hector90@gmail.com>", "Tuesday", U, "that would be ideal, we offered 3pm")
+check("known person under Updates with 'ideal/offered' → not archived", c == "Action", f"got {c!r}")
+gt.KNOWN_CORRESPONDENTS = {"sales@shop.com"}
+c = cat("sales@shop.com", "Hello", U, "great deal inside. unsubscribe")
+check("bulk mail from an address ham once emailed still Auto-files", c == "Auto-filed", f"got {c!r}")
+gt.KNOWN_CORRESPONDENTS = set()
+c = cat("x@shop.com", "Tuesday", U, "that would be ideal")
+check("stranger under Updates with promo word still Auto-files", c == "Auto-filed", f"got {c!r}")
+
+for frm, body in [("info@account.netflix.com", "your payment failed. update it. unsubscribe"),
+                  ("no-reply@shop.com", "your card declined at checkout")]:
+    c = cat(frm, "We need your attention", U, body)
+    check(f"failed payment in body → Action ({frm})", c == "Action", f"got {c!r}")
+
+c = cat(PA, "Important: about your Singapore Pools account", U, "we detected a login attempt. reset your password now")
+check("Pools security wording in the body → Action", c == "Action", f"got {c!r}")
+for subj in ["TOTO Draw Results: did you win?", "Results of TOTO draw - enter your numbers to check",
+             "Successful withdrawal from your betting account"]:
+    c = cat(PA, subj, U)
+    check(f"Pools results / money mail is not archived: {subj[:36]!r}", c == "ReadLater", f"got {c!r}")
+c = cat(PL, "Win big in the next TOTO draw, see past results", ["CATEGORY_PROMOTIONS"])
+check("Pools advert that mentions results stays Auto-filed", c == "Auto-filed", f"got {c!r}")
+c = cat(PL, "Higher payouts on the Singapore Sweep this month", U)
+check("Pools 'higher payouts' advert stays Auto-filed", c == "Auto-filed", f"got {c!r}")
+
+# ── gate lap 7 (2026-12-27): review of lap 6. ────────────────────────────────
+def expect(want, frm, subj, labels=("CATEGORY_UPDATES",), body="", thread=None):
+    m = {"from": frm, "subject": subj, "snippet": "", "labels": list(labels), "threadId": thread}
+    c = gt.categorize(m, body)
+    check(f"{want:10} {subj[:44]!r}" + (f" [{body[:22]}]" if body else ""), c == want, f"got {c!r}")
+NR = "no-reply@service.com"
+expect("Action", NR, "Your subscription is expiring", body="we were unable to process payment. card declined")
+expect("Action", NR, "Your plan renews soon", body="your card was declined")
+expect("Action", "Jane Tan <jane.tan@acme.com>", "Re: our contract is due to expire", (), "please sign by friday")
+for subj in ["Your domain example.com is expiring", "Your subscription to iCloud+ is expiring",
+             "Your insurance policy will expire soon", "Your warranty is about to expire"]:
+    expect("ReadLater", NR, subj)
+expect("Auto-filed", NR, "Meal plan recipes expiring")
+for subj in ["Two-factor verification has been disabled", "Unusual login - verification required",
+             "2-Step Verification turned off", "New device signed in to your account",
+             "Sign-in from a new device", "Suspicious sign-in prevented", "A passkey was added to your account",
+             "Your recovery phone was changed", "Microsoft account security info was added",
+             "Your password was successfully changed", "Your account has been temporarily locked",
+             "[GitHub] A new SSH authentication public key was added to your account",
+             "$12.98 payment to Acme was unsuccessful", "Your payment to Netflix failed",
+             "Failed payment for your plan", "Your payment didn't go through", "We couldn't process your payment"]:
+    expect("Action", NR, subj)
+expect("Auto-filed", "news@brand.com", "Face ID can now be used to sign in")
+expect("Auto-filed", "news@game.com", "New login bonus: claim 500 gems")
+expect("Auto-filed", NR, "Your one-time password (OTP)", body="if your transaction failed, contact us")
+expect("Auto-filed", NR, "Your new login passcode")
+PA2 = "customerservice@singaporepools.com.sg"
+for subj in ["Your winnings have been credited", "Your withdrawal request", "Your account statement",
+             "Your account will be closed", "Your Singapore Pools membership is expiring"]:
+    expect("ReadLater", PA2, subj)
+expect("ReadLater", PA2, "TOTO Winning Numbers - Draw 4132", ("CATEGORY_PROMOTIONS",))
+expect("Auto-filed", PA2, "Lucky Draw: results announced soon, enter now", ("CATEGORY_PROMOTIONS",))
+gt.KNOWN_SENT_THREADS = {"TP"}
+expect("Action", "tan@singaporepools.com.sg", "Your refund for bet slip", thread="TP")
+expect("Action", "Sam <sam@vendor.com>", "Thursday", body="that sounds ideal. > unsubscribe", thread="TP")
+gt.KNOWN_SENT_THREADS = set()
+gt.KNOWN_CORRESPONDENTS = {"orders@shop.com", "hello@shop.com", "do-not-reply@shop.com", "amy@shop.com"}
+for who, subj in [("orders@shop.com", "Your order confirmation"), ("hello@shop.com", "Big year-end sale"),
+                  ("do-not-reply@shop.com", "Your e-receipt")]:
+    expect("Auto-filed", who, subj)
+expect("Action", "amy@shop.com", "Tuesday", body="that would be ideal")
+gt.KNOWN_CORRESPONDENTS = set()
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

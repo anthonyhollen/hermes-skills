@@ -35,6 +35,10 @@ _RUN_START = time.monotonic()
 # The full pass was ~15s of every ~23s hourly run.
 FULL_HARVEST_EVERY_H = 24
 
+# After an outage the inbox query reaches back to the last complete run, up to this
+# many days (2026-12-27; a fixed 1-day window lost anything older for good).
+CATCHUP_MAX_DAYS = 7
+
 SGT = timezone(timedelta(hours=8))
 
 # VIP senders
@@ -89,6 +93,19 @@ READ_LATER_SUBJECT_RULES = {
         [r"\bcards?\b", r"\be?statements?\b"],
     ),
 }
+
+# Singapore Pools: only draw RESULTS are worth reading; its other bulk mail is
+# marketing and Auto-files whatever Gmail tags it (ham, 2026-12-27). Matched on
+# the normalize_subject() form. "TOTO $10 Million Cascade Draw" is an advert,
+# not a result.
+POOLS_DOMAIN = "singaporepools.com.sg"
+DRAW_RESULT_RE = re.compile(r"\bdraw results?\b|\bwinning numbers\b"
+                            r"|\b(?:toto|4d|sweep)\b.*\bresults?\b|\bresults?\b.*\b(?:toto|4d|sweep)\b")
+_DRAW_ADVERT_RE = re.compile(r"\b(?:soon|enter now|bet now|win big|to win)\b")
+# Pools mail about ham's own money or account standing is not marketing.
+POOLS_PERSONAL_RE = re.compile(r"\byour (?:account )?(?:winnings?|withdrawal|refund|statement|payout)\b"
+                               r"|\b(?:withdrawal|refund)s?\b|\b(?:winnings?|payout) (?:has|have|is|was)\b"
+                               r"|\baccount\b.{0,20}\b(?:closed|closure|suspended|deactivated)\b")
 
 # Gov advertising senders — bulk promotional mail from gov agencies. These
 # override the `.gov.sg → ReadLater` rule and are Auto-filed.
@@ -189,8 +206,13 @@ RENEWAL_KEYWORDS = ["renewal", "renew", "contract expiration", "expiring", "subs
 # "weekly" alone is not either — a renewing weekly plan is still a renewal).
 _PROMO_WORD_RE = re.compile(r"\b(?:promo|promotion|deal|deals|offer|offers|sale|discount|"
                             r"newsletter|marketing|\d+ off|off sale)\b")
-RENEWAL_SUBJECT_RE = re.compile(r"\b(?:auto )?renew(?:al|als|ed|ing|s)?\b"
-                                r"|\bcontract expir|\bsubscription expir|\bplan expir")
+# "expiring" counts after a service noun, also with a name in between ("Your domain
+# x.com is expiring"): Apple's "Your subscription is expiring" was archived when the
+# two words had to be adjacent (2026-12-27).
+RENEWAL_SUBJECT_RE = re.compile(
+    r"\b(?:auto )?renew(?:al|als|ed|ing|s)?\b"
+    r"|\b(?:contract|subscription|plan|membership|domain|policy|certificate|warranty|coverage|licen[cs]e)"
+    r"(?: expir|(?: \w+){0,4}? (?:is|will|has|about to|due to|going to|set to)(?: \w+){0,2}? expir)")
 # Security/billing alerts matched on the normalized SUBJECT → Action, above every
 # Auto-filed path, so a no-reply account-security alert is never archived
 # (ham, 2026-09-28: Google "Critical security alert", Yahoo "Unexpected sign-in
@@ -198,6 +220,35 @@ RENEWAL_SUBJECT_RE = re.compile(r"\b(?:auto )?renew(?:al|als|ed|ing|s)?\b"
 # One-time/verification codes are intentionally NOT listed — they stay Auto-filed.
 SECURITY_SUBJECT_EXTRA = ["new sign in", "password has been updated", "password is updated",
                           "password was changed", "password has been changed", "password changed"]
+# Wordings the phrase lists miss (2026-12-27: "New device login alert", "Your Apple
+# Account was used to sign in…" and "…Authenticator recovery started" were all
+# being archived). Matched on the normalize_subject() form; not applied to one-time
+# code subjects, which stay Auto-filed.
+SECURITY_SUBJECT_RE = re.compile(
+    r"\bnew (?:device )?(?:log ?in|sign ?in)\b(?! (?:bonus|reward|event|experience|page|screen|look|feature)s?\b)"
+    r"|\bnew device (?:used to access|is using|was used|has signed in|signed in)\b"
+    r"|\b(?:log ?in|sign ?in|signed in) from (?:a )?new (?:device|location|browser)\b"
+    r"|\b(?:was|has been) used to sign ?in\b"
+    r"|\b(?:unusual|suspicious) (?:sign ?in|log ?in)\b"
+    r"|\bunrecogni[sz]ed (?:device|sign ?in|log ?in)\b"
+    r"|\b(?:two factor|2 factor|2fa)\b.{0,30}\b(?:activated|added|removed|disabled|changed)\b"
+    r"|\b(?:2|two) step verification\b.{0,30}\b(?:turned (?:on|off)|disabled|removed|changed)\b"
+    r"|\bauthenticator\b.{0,30}\b(?:recovery|added|removed|changed)\b"
+    r"|\bpasskey (?:was |has been )?(?:added|removed)\b"
+    r"|\brecovery (?:phone|email|number) (?:was |has been )?(?:changed|added|removed)\b"
+    r"|\bsecurity info(?:rmation)? (?:was |has been )?(?:added|changed|removed|replaced)\b"
+    r"|\bpassword (?:(?:has been |was )successfully|successfully) (?:reset|changed|updated)\b"
+    r"|\bpassword (?:has been|was) reset\b"
+    r"|\baccount (?:has been |was |is )?(?:temporarily )?(?:locked|suspended)\b"
+    r"|\bssh (?:\w+ ){0,3}key\b.{0,20}\badded\b"
+    r"|\bpayment\b.{0,30}\b(?:failed|unsuccessful|declined|did not go through|didn t go through)\b"
+    r"|\bfailed payment\b|\b(?:could not|couldn t|unable to) process (?:your )?payment\b"
+    r"|\b(?:card|transaction) (?:has been |has |was |is )?(?:declined|unsuccessful|failed)\b"
+)
+_ONE_TIME_CODE_RE = re.compile(r"\b(?:code|passcode|otp|one time)\b")
+# Failed-payment wording in a BODY that BILLING_KEYWORDS misses.
+BILLING_BODY_RE = re.compile(r"\b(?:card|payment) (?:was|has been) (?:declined|unsuccessful)\b"
+                             r"|\bpayment (?:was not successful|could not be processed)\b")
 # Automatic replies (vacation responders, ticketing-system acknowledgements) are
 # machine noise — Auto-filed even from a human-looking sender. Matched on the
 # normalized SUBJECT, anchored at the start, and placed above the ambiguity gate
@@ -441,6 +492,28 @@ def is_human_sender(msg) -> bool:
         return True
     return False
 
+def is_security_subject(subject_norm: str) -> bool:
+    """Account-security or billing-failure wording in a normalized SUBJECT."""
+    words = SECURITY_KEYWORDS + BILLING_KEYWORDS + SECURITY_SUBJECT_EXTRA
+    if any(re.search(r"\b" + re.escape(normalize_subject(k)) + r"\b", subject_norm) for k in words):
+        return True
+    return bool(SECURITY_SUBJECT_RE.search(subject_norm)) and not _ONE_TIME_CODE_RE.search(subject_norm)
+
+def in_conversation(msg) -> bool:
+    """Allowlisted, or writing in a thread ham has sent in."""
+    sender = extract_email(msg.get("from") or "")
+    return (any(sig in sender for sig in HUMAN_SENDER_SIGNALS)
+            or sender in VIP_EMAILS or sender in KNOWN_HUMANS
+            or msg.get("threadId") in KNOWN_SENT_THREADS)
+
+def is_personal_correspondent(msg) -> bool:
+    """An address ham has emailed that is not a role inbox (orders@, hello@…)."""
+    sender = extract_email(msg.get("from") or "")
+    if sender not in KNOWN_CORRESPONDENTS:
+        return False
+    roles = NONHUMAN_NAME_TOKENS | {"orders", "order", "hello", "shop", "store", "receipt", "receipts"}
+    return not any(seg in roles for seg in re.split(r"[._+-]+", sender.split("@")[0]))
+
 def categorize_vip(msg, body: str, combined: str) -> str:
     """Categorize a VIP sender's email.
 
@@ -479,6 +552,7 @@ def categorize(msg, body: str) -> str:
     body = body or ""
     combined = subject + " " + snippet + " " + body
     subject_norm = normalize_subject(subject)
+    subject_security = is_security_subject(subject_norm)
 
     # ══ ABSOLUTE VIP GATE (golden rule, layer 1) ════════════════════════════
     # A VIP sender's email can NEVER be Auto-filed. We short-circuit here —
@@ -532,7 +606,7 @@ def categorize(msg, body: str) -> str:
     # fall THROUGH this gate to the GOV_AD_SENDERS check below. Security/billing
     # language still escalates a gov email to Action.
     if is_gov_sg(msg) and sender not in GOV_AD_SENDERS:
-        if any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
+        if subject_security or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
             return "Action"
         return "ReadLater"
     # ════════════════════════════════════════════════════════════════════════
@@ -563,9 +637,25 @@ def categorize(msg, body: str) -> str:
     # so a real reply never becomes Unsure merely because the inherited subject
     # has a receipt word ("order no") plus "Re:" (ham, 2026-12-04).
     if sender in READ_LATER_AFTER_AUTOREPLY:
-        if any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
+        if subject_security or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS):
             return "Action"
         return "ReadLater"
+    # ════════════════════════════════════════════════════════════════════════
+
+    # ══ SINGAPORE POOLS — draw results ReadLater, other bulk mail Auto-filed ═
+    # Above the ambiguity gate and the CATEGORY_* branches: Gmail tags some draw
+    # results CATEGORY_PROMOTIONS and those were archived (2026-12-27). Security or
+    # billing wording, and a reply to ham's own enquiry, still reach ham.
+    if sender_domain == POOLS_DOMAIN or sender_domain.endswith("." + POOLS_DOMAIN):
+        if DRAW_RESULT_RE.search(subject_norm) and not _DRAW_ADVERT_RE.search(subject_norm):
+            return "ReadLater"
+        if (subject_security or subject.startswith(tuple(REPLY_PREFIXES))
+                or msg.get("threadId") in KNOWN_SENT_THREADS
+                or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS)):
+            return "Action"
+        if POOLS_PERSONAL_RE.search(subject_norm) or RENEWAL_SUBJECT_RE.search(subject_norm):
+            return "ReadLater"
+        return "Auto-filed"
     # ════════════════════════════════════════════════════════════════════════
 
     # ══ AMBIGUITY GATE — "if unsure, ask ham; don't guess" (golden rule) ════
@@ -585,8 +675,6 @@ def categorize(msg, body: str) -> str:
     strong_autofile = ("CATEGORY_PROMOTIONS" in labels
                        or any(k in subject for k in PROMO_KEYWORDS)
                        or any(k in subject for k in RECEIPT_KEYWORDS))
-    sec_words = [normalize_subject(k) for k in SECURITY_KEYWORDS + BILLING_KEYWORDS + SECURITY_SUBJECT_EXTRA]
-    subject_security = any(re.search(r"\b" + re.escape(k) + r"\b", subject_norm) for k in sec_words)
     critical_action = subject_security or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS)
     soft_action = (any(subject.startswith(p) for p in REPLY_PREFIXES)
                    or any(phrase in combined for phrase in ACTION_PHRASES))
@@ -604,10 +692,17 @@ def categorize(msg, body: str) -> str:
     if subject_security:
         return "Action"
     if "CATEGORY_PROMOTIONS" not in labels:
-        # Renewal: not a promo-keyword subject ("Renew your wardrobe: 30% off")
-        # and not a gov-ad blast (those stay Auto-filed).
+        # A failed payment outranks a renewal notice, and must not be archived by
+        # an "Unsubscribe" footer or a no-reply address further down (2026-12-27).
+        if (not _ONE_TIME_CODE_RE.search(subject_norm)
+                and (any(k in combined for k in BILLING_KEYWORDS) or BILLING_BODY_RE.search(combined))):
+            return "Action"
+        # Renewal: not a promo-keyword subject ("Renew your wardrobe: 30% off"),
+        # not a gov-ad blast (those stay Auto-filed), and not a person's reply
+        # about an expiry (that wants an answer: it falls through to Action).
         if (RENEWAL_SUBJECT_RE.search(subject_norm) and sender not in GOV_AD_SENDERS
-                and not _PROMO_WORD_RE.search(subject_norm)):
+                and not _PROMO_WORD_RE.search(subject_norm)
+                and not (subject.startswith(tuple(REPLY_PREFIXES)) and is_human_sender(msg))):
             return "ReadLater"
         if is_ocbc_transaction(msg, body):
             return "ReadLater"
@@ -625,6 +720,8 @@ def categorize(msg, body: str) -> str:
         # and should fall through to is_toto_email() for ReadLater classification.
         if "singaporepools" in sender or "singapore pools" in sender_raw.lower():
             pass  # don't auto-file here — let it fall through to Toto/SingaporePools checks
+        elif in_conversation(msg) or (is_personal_correspondent(msg) and "unsubscribe" not in combined):
+            pass  # a person writing: "ideal"/"offered" must not archive it (2026-12-27)
         else:
             promo_indicators = ["unsubscribe", "promo", "deal", "offer", "sale", "newsletter",
                                 "digest", "receipt", "order confirmation"]
@@ -1115,6 +1212,15 @@ def send_unsure_query(unsure_emails: list) -> list:
 EPOCH = "1970/01/01 00:00:00"
 REMINDER_HOUR = 21
 
+def query_window_days(last_complete, now) -> int:
+    """Days the inbox query must reach back: 1 normally, more after an outage."""
+    try:
+        gap = now - datetime.strptime(last_complete, "%Y/%m/%d %H:%M:%S").replace(tzinfo=SGT)
+    except (TypeError, ValueError):
+        return 1
+    days = -(-gap // timedelta(days=1))   # ceiling division
+    return max(1, min(CATCHUP_MAX_DAYS, int(days)))
+
 def main():
     now_sgt = datetime.now(SGT)
     now_str = now_sgt.strftime("%Y/%m/%d %H:%M:%S")
@@ -1135,6 +1241,12 @@ def main():
     learned = set()
 
     state = read_state()
+    # State written before these keys existed: start from the last run.
+    for key in ("last_finished_run", "last_complete_run"):
+        state.setdefault(key, state.get("last_run"))
+    # Read BEFORE any persist() rewrites the state.
+    window_days = query_window_days(state.get("last_complete_run"), now_sgt)
+    previously_failed = state.get("last_run_failed") or 0
     # Support both legacy flat-ID list and new [{id, category}] format
     raw_ids = state.get("processed_ids", [])
     if raw_ids and isinstance(raw_ids[0], str):
@@ -1242,10 +1354,22 @@ def main():
     # Query: all inbox emails from the last day (read + unread). processed_ids
     # dedupes by ID; the Hermes-label pre-check below catches anything already
     # labeled but missing from state (state reset/corruption).
-    query = "in:inbox newer_than:1d"
+    query, cap = "in:inbox newer_than:1d", 100
+    if window_days > 1:
+        # Catching up: leave out mail already filed so the cap holds untriaged mail.
+        query = (f"in:inbox newer_than:{window_days}d "
+                 "-label:hermes-action -label:hermes-readlater")
+        cap = 60   # the search fetches each result's headers inside one 90s call
     print(f"  Query: {query}")
 
-    messages = get_gmail_messages(query, max_results=100)
+    try:
+        messages = get_gmail_messages(query, max_results=cap, retries=1 if window_days > 1 else 3)
+    except RuntimeError as e:
+        if window_days == 1:
+            raise
+        # A slow catch-up search must not stop new mail being filed.
+        print(f"  [warn] catch-up search failed ({e}); using the 1-day query.", file=sys.stderr)
+        messages, cap = get_gmail_messages("in:inbox newer_than:1d", max_results=100), 0
     print(f"  Found {len(messages)} inbox email(s)")
 
     action_emails = []
@@ -1254,6 +1378,7 @@ def main():
     autofiled_emails = []
     unsure_emails = []
     deferred = 0
+    failed = 0
 
     for msg in messages:
         # Skip garbage — validate msg is a dict with an id
@@ -1367,6 +1492,10 @@ def main():
                 labels_to_apply = ["Hermes/Action"]
             labels_to_apply.append("Hermes/VIP")
 
+        if past_budget():
+            deferred += 1     # out of time, not a failure: filed on the next run
+            continue
+
         # Auto-filed = label + archive + mark read, in ONE atomic modify.
         archive = "Hermes/Auto-filed" in labels_to_apply
         labeled = apply_labels(msg_id, labels_to_apply, label_cache, existing_labels,
@@ -1376,6 +1505,7 @@ def main():
         # the inbox with no Hermes label, so the next run re-finds it and retries.
         # (bug 2026-06-06)
         if not labeled:
+            failed += 1
             print(f"    [warn] labeling failed for [{msg_id}] (category={category}); "
                   f"leaving untouched, will retry next run.", file=sys.stderr)
             if labeled is None:
@@ -1403,7 +1533,13 @@ def main():
         print(f"  [defer] {deferred} email(s) left untouched for the next run "
               f"(body fetch failed or run budget {RUN_BUDGET}s reached).", file=sys.stderr)
 
-    # Final write (also covers the pre-check additions and last_run).
+    # Final write (also covers the pre-check additions and last_run). The digest
+    # warns when last_finished_run is old or last_run_failed is non-zero.
+    state["last_finished_run"] = datetime.now(SGT).strftime("%Y/%m/%d %H:%M:%S")
+    # A run that only deferred proves nothing either way: keep the earlier count.
+    state["last_run_failed"] = failed or (previously_failed if deferred else 0)
+    if not failed and not deferred and len(messages) < cap:
+        state["last_complete_run"] = now_str
     persist()
 
     # Persist any newly-learned correspondents (thread repliers)
@@ -1466,6 +1602,13 @@ def main():
     end = datetime.now(SGT)
     print(f"[{end.strftime('%Y-%m-%d %H:%M:%S SGT')}] Triage complete "
           f"({(end - now_sgt).total_seconds():.0f}s).")
+
+    # Two runs in a row that filed nothing but had failures: exit non-zero so the
+    # job's failure alert fires (one transient failure stays quiet).
+    if failed and previously_failed and not (
+            action_emails or readlater_emails or autofiled_emails):
+        print(f"  [error] {failed} email(s) could not be filed, two runs in a row.", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

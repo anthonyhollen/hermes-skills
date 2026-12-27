@@ -37,12 +37,13 @@ scripts/gmail_state_heal_once.py — ⚠️ DEPRECATED (2026-06-03). One-shot or
 - `triaged_at` (added 2026-06-03) is the digest watermark key. New entries get the time they were **filed** (per email since 2026-09-28; previously the run's start time — unsafe once state is persisted per email); entries written before the feature, or already handled on a prior run (the already-labeled skip path), get `EPOCH` (`1970/01/01 00:00:00`) so they are never re-reported. Stamps use the fixed `%Y/%m/%d %H:%M:%S` format, so lexical comparison == chronological.
 - The digest selects `triaged_at > last_report_ts`, plus entries stamped exactly `last_report_ts` whose id is not in the log's `reported_at_watermark` (a digest can read a triage run half-way).
 - Other top-level keys (2026-09-28): `unsure_pending` + `unsure_attempts` (Unsure questions not yet delivered), `modify_unknown` (emails whose modify call failed ambiguously — next run reads their labels and records them if they were filed), `body_defers` (per-id count of failed body fetches; filed without the body on the 3rd), `reminder_date` (day the 9 PM reminder was done).
+- Run health (2026-12-27): `last_finished_run` (the digest warns when older than 2h), `last_run_failed` (emails that could not be filed; shown on the card), `last_complete_run` (nothing failed, deferred or capped; the inbox query reaches back to it after an outage, ≤7 days).
 
 ## Execution / failure model (2026-09-28)
 
 - Triage writes state atomically after **every** filed email, so a crash or SIGKILL keeps everything already filed. Each `google_api.py` call is capped at 90s; nothing new starts after 360s (watchdog 600s).
 - An Auto-filed email is labelled + archived + marked read in **one** `gmail modify` call.
-- Digest send failure → full digest in the run output, exit 1, watermark unchanged; the digest jobs' `failure_deliver: discord:1499972245437550602` turns that into a failure notice. Triage and digests are `deliver: local` — without that, a failure alerts nobody.
+- Digest send failure → full digest in the run output, exit 1, watermark unchanged; `failure_deliver: discord:1499972245437550602` (all four jobs) turns a non-zero exit into a failure notice, at most one per 6h. The jobs are `deliver: local` — without that, a failure alerts nobody. Triage exits 1 on a crash, or after two runs in a row that filed nothing but had failures.
 - Residual limits: an unreadable report log falls back to its mtime as the watermark, so an email filed in exactly that second can be missed; the Unsure queue drops after 24 failed posts (logged).
 
 > **Legacy format:** Very old state files may have `processed_ids` as a flat list of strings. The triage script converts them to dict form on its next run (with `triaged_at=EPOCH`, so they never surface in a digest). The report no longer has a Gmail-API "legacy fallback" — a bare-string state simply yields no selectable entries until triage normalizes it.

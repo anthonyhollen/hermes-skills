@@ -22,6 +22,16 @@ STATE_FILE = Path(f"{HERMES_HOME}/scripts/gmail_triage_state.json")
 REPORT_LOG_FILE = Path(f"{HERMES_HOME}/scripts/gmail_triage_report_log.json")
 DISCORD_CHANNEL = "1499972245437550602"
 DISCORD_MAX = 2000   # Discord bot message content limit, in UTF-16 code units
+STALE_AFTER = timedelta(hours=2)   # triage is hourly: two missed runs
+
+# Card layout (ham picked it 2026-12-27). Discord embed limits: 1024 per field,
+# 25 fields and 6000 characters per message — kept a little under.
+FIELD_MAX, EMBED_MAX, FIELDS_MAX = 1000, 5800, 25
+SUBJECT_MAX, SENDER_MAX = 90, 60
+# A Braille blank on its own line is the blank row that survives on iOS (a
+# zero-width space renders unevenly). Ends every section.
+GAP = "\n\u2800"
+RED, GREEN, AMBER = 0xED4245, 0x57F287, 0xFEE75C
 
 SGT = timezone(timedelta(hours=8))
 
@@ -221,19 +231,101 @@ def heal_metadata(msg_ids: list) -> dict:
     return out
 
 
-def _render_section(emoji: str, title: str, msgs: list, empty_text: str) -> str:
-    if not msgs:
-        return f"### {emoji} {title} (0)\n{empty_text}"
-    lines = [f"### {emoji} {title} ({len(msgs)})"]
-    for i, m in enumerate(msgs, 1):
-        sender = sanitize_discord(extract_email(m["from"])) or "(unknown sender)"
-        subject = sanitize_discord(m["subject"]) or "(no subject)"
-        lines.append(f"{i}. `{sender}`: {subject}")
-    return "\n".join(lines)
+def _clip(text: str, cap: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= cap else text[:cap - 1].rstrip() + "…"
 
 
-def build_report(report_slot_label: str, state: dict, report_log: dict):
-    """Build a digest for emails triaged since the last report.
+def _line(i: int, m: dict) -> str:
+    """`sender`: subject — untrusted text, so sanitized and markdown-escaped."""
+    sender = sanitize_discord(_clip(extract_email(m["from"]), SENDER_MAX)) or "(unknown sender)"
+    subject = sanitize_discord(_clip(m["subject"], SUBJECT_MAX)) or "(no subject)"
+    for ch in ("\\", "*", "_", "~", "|"):
+        subject = subject.replace(ch, "\\" + ch)
+    return f"{i}. `{sender}`: {subject}"
+
+
+def _chunks(lines: list) -> list:
+    """Lines grouped into field values, the last one ending in the blank row."""
+    out, cur = [], ""
+    for line in lines:
+        if cur and discord_len(cur) + 1 + discord_len(line) + len(GAP) > FIELD_MAX:
+            out.append(cur)
+            cur = ""
+        cur = cur + "\n" + line if cur else line
+    out.append(cur + GAP)
+    return out
+
+
+def card_messages(slot: str, description: str, colour: int, sections: list, footer: str) -> list:
+    """Discord payloads for one digest: one card, continued on further messages
+    only when it would not fit — nothing is ever cut from the lists."""
+    title = f"## 📬 Gmail Triage Digest — {slot}"
+    pages = [{"description": description, "color": colour, "fields": []}]
+    size = discord_len(description) + discord_len(footer)
+    for name, lines in sections:
+        for n, value in enumerate(_chunks(lines)):
+            page = pages[-1]
+            label = name if n == 0 else "\u200b"
+            need = discord_len(label) + discord_len(value)
+            if len(page["fields"]) >= FIELDS_MAX or size + need > EMBED_MAX:
+                page = {"color": colour, "fields": []}
+                pages.append(page)
+                label = name if n == 0 else f"{name} (continued)"
+                need = discord_len(label) + discord_len(value)
+                size = discord_len(footer)
+            page["fields"].append({"name": label, "value": value})
+            size += need
+    if footer:
+        pages[-1]["footer"] = {"text": footer}
+    return [{"content": title if i == 0 else f"{title} (page {i + 1})", "embeds": [page]}
+            for i, page in enumerate(pages)]
+
+
+def message_text(messages: list) -> str:
+    """Plain-text view of the payloads, for the run log."""
+    out = []
+    for m in messages:
+        out.append(m.get("content", ""))
+        for e in m.get("embeds", []):
+            out.append(e.get("description", ""))
+            for f in e.get("fields", []):
+                out += [f["name"], f["value"]]
+            out.append(e.get("footer", {}).get("text", ""))
+    return "\n".join(x for x in out if x)
+
+
+def triage_footer(state: dict, now: datetime) -> str:
+    stamp = state.get("last_finished_run") or state.get("last_run")
+    try:
+        last = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").replace(tzinfo=SGT)
+    except (TypeError, ValueError):
+        return ""
+    when = f"{last:%H:%M}" if last.date() == now.date() else f"{last:%d %b %H:%M}"
+    return f"Triage last ran {when} · {state.get('last_run_failed') or 0} failed"
+
+
+def health_warnings(state: dict, now: datetime) -> list:
+    """Lines that stop a broken triage from looking like a quiet day: it has not
+    finished a run lately, or its last run could not file something."""
+    out = []
+    stamp = state.get("last_finished_run") or state.get("last_run")
+    try:
+        last = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").replace(tzinfo=SGT)
+    except (TypeError, ValueError):
+        last = None
+    if last and now - last > STALE_AFTER:
+        hours = int((now - last).total_seconds() // 3600)
+        out.append(f"⚠️ **Triage has not finished a run since {last:%d %b %H:%M}** "
+                   f"({hours}h ago), so new mail is not being filed.")
+    failed = state.get("last_run_failed") or 0
+    if failed:
+        out.append(f"⚠️ **{failed} email(s) could not be filed** on the last triage run.")
+    return out
+
+
+def build_report(report_slot_label: str, state: dict, report_log: dict, now: datetime = None):
+    """Build the digest card(s) for emails triaged since the last report.
 
     Selection is a TIMESTAMP WATERMARK, not a set-difference of two capped
     lists: an email is "new" iff its triaged_at is strictly after the last
@@ -242,7 +334,7 @@ def build_report(report_slot_label: str, state: dict, report_log: dict):
     simply gone. There is no second list to drift out of sync, which is what
     used to re-report old emails (state cap 5000 vs report-log cap 500).
 
-    Returns (report_text, selected_entries, new_watermark, total).
+    Returns (discord_payloads, selected_entries, new_watermark, total).
     """
     last_report_ts = report_log.get("last_report_ts") or EPOCH
 
@@ -269,9 +361,14 @@ def build_report(report_slot_label: str, state: dict, report_log: dict):
                        and (e.get("triaged_at") or "") == last_report_ts
                        and e.get("id") not in at_wm)]
 
-    header = f"## 📬 Gmail Triage Digest — {report_slot_label}\n"
+    now = now or datetime.now(SGT)
+    warnings = health_warnings(state, now)
+    footer = triage_footer(state, now)
     if not new_entries:
-        return header + "\nNo new emails since last digest.", [], last_report_ts, 0
+        description = "\n".join(warnings + ["No new emails since last digest."]) + GAP
+        colour = AMBER if warnings else GREEN
+        return (card_messages(report_slot_label, description, colour, [], footer),
+                [], last_report_ts, 0)
 
     # Heal any selected entry missing sender/subject (rare header-strip race at
     # triage time). Read-only; loud. Merge healed values onto a working copy.
@@ -311,61 +408,18 @@ def build_report(report_slot_label: str, state: dict, report_log: dict):
     # Unsure/empty and never matched the section counts).
     total = len(action_msgs) + len(readlater_msgs) + len(autofiled_msgs)
 
-    action_block = _render_section("🔴", "Action — Needs Attention Today",
-                                   action_msgs, "No urgent emails.")
-    readlater_block = _render_section("🟡", "Read Later", readlater_msgs,
-                                      "No important emails.")
-    autofiled_block = _render_section("⚪", "Auto-filed", autofiled_msgs,
-                                      "No junk emails.")
-
-    total_line = (f"Total triaged since last digest: {total} | "
-                  f"🔴 Action: {len(action_msgs)} | "
-                  f"🟡 Read Later: {len(readlater_msgs)} | "
-                  f"⚪ Auto-filed: {len(autofiled_msgs)}")
+    counts = (f"🔴 **{len(action_msgs)}** action    🟡 **{len(readlater_msgs)}** later    "
+              f"⚪ **{len(autofiled_msgs)}** filed")
     if unsure_count:
-        total_line += f" | ❓ Unsure: {unsure_count}"
-
-    report = (header + "\n" + action_block + "\n\n" + readlater_block
-              + "\n\n" + autofiled_block + "\n\n" + total_line)
-
-    # Discord's bot limit is 2000 UTF-16 units (it was checked against 4000, so a
-    # 2001–4000 digest was rejected, the watermark never advanced, and every later
-    # digest was bigger still). Over the limit → compact summary, itself capped.
-    if discord_len(report) > DISCORD_MAX:
-        summary_lines = [header, "", total_line, ""]
-        if action_msgs:
-            summary_lines.append(f"### 🔴 Action — Needs Attention Today ({len(action_msgs)})")
-            for i, m in enumerate(action_msgs[:5], 1):
-                summary_lines.append(f"{i}. `{sanitize_discord(extract_email(m['from']))}`: {sanitize_discord(m['subject'])}")
-            if len(action_msgs) > 5:
-                summary_lines.append(f"…and {len(action_msgs) - 5} more Action emails")
-        if readlater_msgs:
-            summary_lines.append("")
-            summary_lines.append(f"### 🟡 Read Later ({len(readlater_msgs)})")
-            for i, m in enumerate(readlater_msgs[:3], 1):
-                summary_lines.append(f"{i}. `{sanitize_discord(extract_email(m['from']))}`: {sanitize_discord(m['subject'])}")
-            if len(readlater_msgs) > 3:
-                summary_lines.append(f"…and {len(readlater_msgs) - 3} more ReadLater emails")
-        if autofiled_msgs:
-            summary_lines.append("")
-            summary_lines.append(f"### ⚪ Auto-filed ({len(autofiled_msgs)})")
-            senders = {}
-            for m in autofiled_msgs:
-                s = sanitize_discord(extract_email(m["from"]))
-                senders[s] = senders.get(s, 0) + 1
-            for sender, count in sorted(senders.items(), key=lambda x: -x[1])[:5]:
-                suffix = f" ×{count}" if count > 1 else ""
-                summary_lines.append(f"• `{sender}`{suffix}")
-            if len(senders) > 5:
-                summary_lines.append(f"…and {len(senders) - 5} more senders")
-        report = "\n".join(summary_lines)
-        # Long subjects can still push the summary over — drop lines from the
-        # bottom (keeping header + footer totals) until it fits.
-        while discord_len(report) > DISCORD_MAX and len(summary_lines) > 4:
-            summary_lines.pop()
-            report = "\n".join(summary_lines + ["…(truncated — see Gmail labels)"])
-        if discord_len(report) > DISCORD_MAX:
-            report = report[:DISCORD_MAX // 2]
+        counts += f"    ❓ **{unsure_count}** unsure"
+    description = "\n".join(warnings + [counts]) + GAP
+    colour = RED if action_msgs else AMBER if warnings else GREEN
+    sections = [(name, [_line(i, m) for i, m in enumerate(msgs, 1)] or [empty])
+                for name, msgs, empty in (
+                    ("🔴 Action — Needs Attention Today", action_msgs, "No urgent emails."),
+                    ("🟡 Read Later", readlater_msgs, "No important emails."),
+                    ("⚪ Auto-filed", autofiled_msgs, "No junk emails."))]
+    report = card_messages(report_slot_label, description, colour, sections, footer)
 
     # New watermark = the max stamp actually included, so a triage run racing
     # this digest (a later stamp not yet read) is picked up next time, never
@@ -407,7 +461,7 @@ def advance_watermark(report_log: dict, new_entries: list, new_watermark: str) -
 
 # ─── Discord delivery ─────────────────────────────────────────────────────
 
-def send_discord(message: str):
+def send_discord(payload: dict):
     env = load_env()
     bot_token = env.get("DISCORD_BOT_TOKEN", "")
     if not bot_token:
@@ -427,7 +481,7 @@ def send_discord(message: str):
                     "Content-Type": "application/json",
                     "User-Agent": "DiscordBot (hermes-agent/1.0)",
                 },
-                json={"content": message, "allowed_mentions": {"parse": []}},
+                json={**payload, "allowed_mentions": {"parse": []}},
                 timeout=15
             )
         except requests.exceptions.ConnectionError as e:
@@ -485,13 +539,15 @@ def main():
     report_log = load_report_log()
     report, new_entries, new_watermark, total = build_report(slot_label, state, report_log)
 
-    print(f"  Report preview:\n{report[:500]}")
+    print(f"  Report preview:\n{message_text(report)[:500]}")
     print(f"  Total triaged: {total} emails")
 
     if total == 0 and not new_entries:
         print("  No new emails to report since last digest.")
 
-    success = send_discord(report)
+    # All pages or nothing: a failed page leaves the watermark, so the next
+    # digest sends the whole batch again.
+    success = all(send_discord(payload) for payload in report)
 
     if success:
         # Advance the watermark to the newest stamp we just reported. Because
@@ -505,7 +561,7 @@ def main():
         # failed (last_status=error). The watermark did not move, so the next
         # digest re-includes these emails.
         print("  [discord] DELIVERY FAILED — full digest follows; it will be re-included next slot.")
-        print(report)
+        print(message_text(report))
         print(f"[{datetime.now(SGT).strftime('%Y-%m-%d %H:%M:%S SGT')}] Report FAILED.")
         sys.exit(1)
 

@@ -1,5 +1,41 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.2.0 (2026-12-27) — complaint audit: partly-fixed items, silent failure, card digest
+
+ham asked whether past complaints were really addressed. Replaying the live rules over real mail
+showed four that were only partly fixed:
+
+- **Login/device alerts were still archived** (the 2026-09-28 fix listed too few wordings): 12 real
+  alerts since June (UOB, OCBC, Apple ×2, Interactive Brokers, Steam ×2, Grab ×2, Uber, Netflix,
+  link.com) plus GitHub "new SSH key". New `SECURITY_SUBJECT_RE` → Action. One-time/passcode
+  subjects stay Auto-filed.
+- **Singapore Pools** draw results tagged `CATEGORY_PROMOTIONS` were archived. ham: "Read Later for
+  draw results only. Other marketing materials = auto filed." New sender-domain gate above the
+  ambiguity gate. Money/account-standing mail (winnings, withdrawal, refund, statement, closure,
+  renewal) is not marketing → ReadLater; security, failed payment, replies and threads ham is in
+  → Action.
+- **Renewals:** "Your subscription is expiring" (Apple) was archived; filler words and names are now
+  allowed between the service noun and "expir". A person's reply about an expiry stays Action.
+- **"Emails left untriaged" had no guard:** the digest said "No new emails" when triage was dead.
+  It now warns when no run has finished for 2h or the last run could not file something; triage
+  exits 1 after two runs in a row that file nothing (hourly job now has `failure_deliver`); after
+  an outage the inbox query reaches back to the last complete run (≤7 days, 60 per run, 1-day
+  fallback if that search fails).
+
+Also: a known person under `CATEGORY_UPDATES` is no longer archived over "ideal"/"offered"; a
+failed payment is no longer archived by an unsubscribe footer or a no-reply address.
+
+**Digest is now a card** (ham picked it from playground samples): counts on top, then the same
+numbered `sender`: subject lines under each heading, a blank row (U+2800) after every section, footer
+"Triage last ran HH:MM · N failed". A long digest continues on further messages; the old compact
+summary, which dropped items for good, is gone.
+
+Backtest (read-only, 2,111 real messages from 180 days, old vs new): 20 change bucket, all
+intended (14 → Action, 3 → ReadLater, 3 Pools safety/scam notes ReadLater → Auto-filed).
+Reviewed by independent reviewers in three rounds; their reproduced findings are fixed and tested
+(billing below renewal, Pools money mail archived, `verification` cancelling real alerts, role
+addresses once emailed flooding Action, catch-up search timeouts, false failed counts).
+
 ## Version 2.1.3 (2026-12-24) — explicit auto-file senders (UOB marketing)
 
 ham: "mark marketing emails from this UOB address as auto-filed in the future." Trigger:

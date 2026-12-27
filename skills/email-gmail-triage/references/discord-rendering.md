@@ -8,24 +8,10 @@ Key rules already captured there:
 - Consecutive blank lines collapse to one; explicit `---` forces visual separation
 - Link preview suppression: `embeds: []` + `unfurl_media: false` + `unfurl_links: false` + `disable_web_page_preview: true`
 
-## gmail_report.py Specific Issue (2026-05-07)
+## gmail_report.py: embed card (2026-12-27)
 
-**Bug**: `"\\n".join([action_block, readlater_block, autofiled_block])` produced inconsistent spacing — empty sections ended with a single `\n`, non-empty sections ended with trailing content, so the join's `\n` appeared mid-line rather than at line start, causing Discord to render spacing erratically.
-
-**Fix**: Single `---\n` between header and Action section. Blank line between each of the three content sections. Blank line before footer. Format:
-
-```
-**📬 Gmail Triage Digest — 7:10 AM SGT**
----
-**🔴 Action — Needs Attention Today (0)**
-No urgent emails.
-
-**🟡 Read Later (0)**
-No important emails.
-
-**⚪ Auto-filed (4)**
-1. `sender@email.com`: Subject line
-...
-
-Total triaged since last digest: 4 | 🔴 Action: 0 | 🟡 Read Later: 0 | ⚪ Auto-filed: 4
-```
+The digest is an embed card, not a plain message. ham reads it on an iPhone:
+- End **every** section (and the counts line) with `\n\u2800` (Braille blank). A zero-width space
+  (`\u200b`) still looked cramped on iOS.
+- Keep numbered `sender`: subject lines; show layout samples in #playground before changing the layout.
+- Limits: 1024 per field, 25 fields, 6000 embed characters per message; `card_messages()` pages beyond that.

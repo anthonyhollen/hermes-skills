@@ -41,9 +41,22 @@ def entry(i, cat="Auto-filed", stamp=None):
 
 def run_digest(state, report_log):
     """Mirror main()'s successful-send watermark advance."""
-    report, new_entries, new_wm, total = gr.build_report("TEST SLOT", state, report_log)
+    messages, new_entries, new_wm, total = gr.build_report("TEST SLOT", state, report_log)
     report_log = gr.advance_watermark(report_log, new_entries, new_wm)   # main()'s own update
-    return report, new_entries, total, report_log
+    return gr.message_text(messages), new_entries, total, report_log
+
+def within_limits(messages):
+    """Discord's embed limits, per message."""
+    for m in messages:
+        if gr.discord_len(m.get("content", "")) > 2000 or len(m["embeds"]) != 1:
+            return False
+        e = m["embeds"][0]
+        fields = e.get("fields", [])
+        size = gr.discord_len(e.get("description", "")) + gr.discord_len(e.get("footer", {}).get("text", ""))
+        size += sum(gr.discord_len(f["name"]) + gr.discord_len(f["value"]) for f in fields)
+        if size > 6000 or len(fields) > 25 or any(gr.discord_len(f["value"]) > 1024 or not f["value"] for f in fields):
+            return False
+    return True
 
 
 # ── 1) THE core invariant: reported once → never re-reported, well past 500. ──
@@ -114,11 +127,12 @@ rlog = {"last_report_ts": ts(0)}
 report, new_entries, total, _ = run_digest(state, rlog)
 check("footer total = Action+ReadLater+Auto-filed (excludes Unsure/empty)",
       total == 4, f"total={total}")
-check("footer line shows total 4", "Total triaged since last digest: 4" in report, report)
-check("footer reconciles: 2 Action / 1 ReadLater / 1 Auto-filed",
-      "🔴 Action: 2" in report and "🟡 Read Later: 1" in report and "⚪ Auto-filed: 1" in report,
+check("counts line reconciles: 2 Action / 1 ReadLater / 1 Auto-filed",
+      "🔴 **2** action" in report and "🟡 **1** later" in report and "⚪ **1** filed" in report,
       report)
-check("Unsure surfaced as its own count", "❓ Unsure: 1" in report, report)
+check("Unsure surfaced as its own count", "❓ **1** unsure" in report, report)
+check("numbered 'sender: subject' lines", "1. `sender1@\u200bexample.com`: Subject 1" in report
+      and "2. `sender2@\u200bexample.com`: Subject 2" in report, report)
 
 # ── 5) Category routing into the right sections. ─────────────────────────────
 check("Action subject rendered under Action", "Subject 1" in report and "Subject 2" in report)
@@ -130,7 +144,7 @@ check("empty-category subject NOT rendered", "Subject 6" not in report)
 # VIP category (re-encountered already-labeled VIP) surfaces under Action.
 state = {"processed_ids": [entry(7, "VIP", ts(10))]}
 report, new_entries, total, _ = run_digest(state, {"last_report_ts": ts(0)})
-check("VIP category surfaces under Action", "🔴 Action: 1" in report and "Subject 7" in report, report)
+check("VIP category surfaces under Action", "🔴 **1** action" in report and "Subject 7" in report, report)
 
 # ── 6) Empty selection leaves the watermark unchanged. ───────────────────────
 state = {"processed_ids": [entry(1, "Action", ts(10))]}
@@ -141,17 +155,30 @@ check("no new emails → 'No new emails since last digest.'",
 check("empty selection does not move the watermark", new_rlog["last_report_ts"] == ts(50),
       f"watermark={new_rlog['last_report_ts']}")
 
-# ── 7) 2026-09-28: Discord bot limit is 2000 UTF-16 units (was checked vs 4000).
-state = {"processed_ids": [dict(entry(i, "Auto-filed", ts(10 + i)),
-                                subject="A fairly long promotional subject line number %d here" % i)
-                           for i in range(30)]}
-report, new_entries, total, new_rlog = run_digest(state, {"last_report_ts": ts(0)})
-check("30-row digest (full form would be >2000) fits Discord's 2000-unit limit",
-      gr.discord_len(report) <= 2000, str(gr.discord_len(report)))
-check("…and it still reports all 30 in the footer total", "Total triaged since last digest: 30" in report, report[:200])
-state = {"processed_ids": [dict(entry(i, "Action", ts(10 + i)), subject="X" * 900) for i in range(8)]}
-report, *_ = run_digest(state, {"last_report_ts": ts(0)})
-check("summary fallback with huge subjects still ≤2000", gr.discord_len(report) <= 2000, str(gr.discord_len(report)))
+# ── 7) The card: within Discord's limits, and nothing is ever cut. ────────────
+def many(n, cat="Auto-filed", subject="A fairly long promotional subject line number %d here"):
+    return {"processed_ids": [dict(entry(i, cat, ts(10 + i)), subject=subject % i) for i in range(n)]}
+msgs = gr.build_report("S", many(13), {"last_report_ts": ts(0)})[0]
+check("an ordinary digest is ONE message", len(msgs) == 1 and within_limits(msgs))
+fields = msgs[0]["embeds"][0]["fields"]
+# A section split over two fields gets its blank row on the LAST one only.
+ends = [f for i, f in enumerate(fields) if i + 1 == len(fields) or fields[i + 1]["name"] != "\u200b"]
+check("every section ends with the blank row (iOS)", len(ends) == 3 and all(f["value"].endswith("\n\u2800") for f in ends)
+      and msgs[0]["embeds"][0]["description"].endswith("\n\u2800"), str([f["value"][-3:] for f in fields]))
+check("empty sections keep their wording", "No urgent emails." in gr.message_text(msgs)
+      and "No important emails." in gr.message_text(msgs))
+msgs = gr.build_report("S", many(150), {"last_report_ts": ts(0)})[0]
+txt = gr.message_text(msgs)
+check("150 emails: several messages, each within limits", len(msgs) > 1 and within_limits(msgs), str(len(msgs)))
+check("150 emails: every one listed exactly once", all(txt.count("number %d here" % i) == 1 for i in range(150)))
+check("continued pages are labelled", "(page 2)" in msgs[1]["content"])
+msgs = gr.build_report("S", many(8, "Action", "%d " + "X" * 900), {"last_report_ts": ts(0)})[0]
+check("huge subjects are clipped, all 8 listed, within limits",
+      within_limits(msgs) and gr.message_text(msgs).count("…") == 8 and "8. `" in gr.message_text(msgs))
+txt = gr.message_text(gr.build_report("S", many(1, "Action", "**bold** ||spoil|| [a](http://x.co) @everyone %d"),
+                                      {"last_report_ts": ts(0)})[0])
+check("untrusted subject is neutralised", "**bold**" not in txt and "||spoil" not in txt
+      and "](" not in txt and "://" not in txt and "@everyone" not in txt, txt)
 
 # ── 8) 2026-09-28: a failed send exits non-zero and does NOT move the watermark;
 #    an unreadable report log falls back to its mtime, never EPOCH. ────────────
@@ -178,6 +205,17 @@ gr.REPORT_LOG_FILE.write_text(_json.dumps({"last_report_ts": ts(0)}))
 gr.main()
 check("send success → watermark advanced + log still valid JSON",
       _json.loads(gr.REPORT_LOG_FILE.read_text())["last_report_ts"] == ts(10))
+# A later page failing must not mark the batch as sent.
+gr.STATE_FILE.write_text(_json.dumps(many(150)))
+gr.REPORT_LOG_FILE.write_text(_json.dumps({"last_report_ts": ts(0)}))
+sent_pages = []
+gr.send_discord = lambda msg: sent_pages.append(msg) or len(sent_pages) < 2
+try:
+    gr.main(); code = 0
+except SystemExit as e:
+    code = e.code
+check("page 2 fails → exit 1, watermark unchanged", code == 1 and len(sent_pages) == 2
+      and _json.loads(gr.REPORT_LOG_FILE.read_text())["last_report_ts"] == ts(0), f"{code} {len(sent_pages)}")
 
 # ── 9) 2026-09-28 gate lap 1: a digest reading a HALF-WRITTEN triage run (per-
 #    email persist) must not lose the emails filed later in the same second. ───
@@ -212,6 +250,25 @@ check("legacy log: empty same-second digest keeps ties (no re-report next time)"
       sel == [] and sel2 == [], f"{[e['id'] for e in sel]} {[e['id'] for e in sel2]}")
 rl = gr.advance_watermark({"last_report_ts": ts(20)}, [], ts(20))
 check("no tie info at all → stays strict (key not invented)", "reported_at_watermark" not in rl, str(rl))
+
+# ── 2026-12-27: a broken triage must not look like a quiet day. ──────────────
+NOW = datetime(2030, 1, 10, 7, 10, 0, tzinfo=gr.SGT)
+def hb(minutes):
+    return (NOW - timedelta(minutes=minutes)).strftime("%Y/%m/%d %H:%M:%S")
+log = {"last_report_ts": "2030/01/01 00:00:00"}
+def warned(state):
+    return gr.message_text(gr.build_report("S", state, log, now=NOW)[0])
+txt = warned({"processed_ids": [], "last_finished_run": hb(10)})
+check("healthy triage: no warning, footer shows the last run", "⚠️" not in txt and "Triage last ran 07:00 · 0 failed" in txt, txt)
+txt = warned({"processed_ids": [], "last_finished_run": hb(3 * 24 * 60)})
+check("dead triage: the empty digest warns", "not finished a run" in txt and "72h ago" in txt, txt)
+txt = warned({"processed_ids": [], "last_run": hb(200)})
+check("older state without last_finished_run falls back to last_run", "not finished a run" in txt, txt)
+txt = warned({"processed_ids": [], "last_finished_run": hb(10), "last_run_failed": 2})
+check("failed filings are reported", "2 email(s) could not be filed" in txt and "2 failed" in txt, txt)
+big = [entry(i, "Action", "2030/01/05 10:00:00") for i in range(80)]
+txt = warned({"processed_ids": big, "last_finished_run": hb(600)})
+check("a full digest keeps the warning", "not finished a run" in txt, txt[:200])
 
 print(f"\n{'ALL PASS' if fail == 0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)
