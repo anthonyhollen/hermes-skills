@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Monday chore nudge (no_agent cron): a thread in #general listing the chores
-due by Sunday. Skipped while you're away on a trip.
+"""Monday chore nudge (no_agent cron): the task tracker in a new thread in
+#general. Skipped while you're away on a trip.
 
 Prints [SILENT] when there is nothing for the scheduler to post; a failure is
 printed so it reaches the job's delivery channel.

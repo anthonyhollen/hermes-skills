@@ -314,30 +314,16 @@ check("dry run writes nothing", rc == 0 and DATA.read_bytes() == before and not 
       and not (tmp / "task-tracker.undo.json").exists(), out)
 
 # --- Monday nudge: the due-only view
-from datetime import date as date_cls
-rows = reset(); before = DATA.read_bytes()
-r = subprocess.run([sys.executable, str(SCRIPT), "--nudge", "1", "--json"], env=ENV, capture_output=True, text=True, timeout=60)
-due = [row for s in json.loads(r.stdout) for row in s["rows"]]
-full = [row for s in json.loads(run("--json")[1]) for row in s["rows"]]
-late = {row[1] for row in full if row[5] != "On track"}
-check("nudge view numbers rows 1..n", r.returncode == 0 and [x[0] for x in due] == [str(i + 1) for i in range(len(due))], r.stderr)
-check("nudge view keeps every overdue / never-done task", late <= {x[1] for x in due}, late - {x[1] for x in due})
-check("nudge view has no plain 'On track' rows", all(x[5] != "On track" for x in due), due)
-check("nudge preview writes nothing", DATA.read_bytes() == before)
-check("nudge view stops at Sunday", all(int(x[5].split()[2][:-1]) <= 6 - date_cls.today().weekday()
-      for x in due if x[5].startswith("Due in")), due)
-
 # --- Monday nudge: posting flow, with Discord faked
 import importlib.util
 from datetime import date, datetime, timedelta
-spec = importlib.util.spec_from_file_location("tt", SCRIPT)
+reset()
 tt = importlib.util.module_from_spec(spec); spec.loader.exec_module(tt)
 mon = date(2026, 12, 28)
-data = {"tasks": [{"id": i, "name": i, "category": "weekly", "last_done": (mon - timedelta(days=ago)).isoformat()}
-                  for i, ago in (("late", 10), ("today", 7), ("sunday", 1), ("later", 0))]}
-view = tt.due_sections(data, tt.build_sections(data, mon), mon, 6)
-check("due by Sunday: in at 6 days, out at 7", [x[1] for x in view[0]["rows"]] == ["late", "today", "sunday"]
-      and [x[5] for x in view[0]["rows"]] == ["3d overdue", "Due today", "Due in 6d"], view)
+def week(*ages):
+    return tt.build_sections({"tasks": [{"id": "t%d" % a, "name": "t%d" % a, "category": "weekly",
+                                         "last_done": (mon - timedelta(days=a)).isoformat()} for a in ages]}, mon)
+view = week(10, 7, 0)  # one overdue, two not
 calls, cards, outcome = [], [], ["ok"]
 tt.env_value = {"DISCORD_ALLOWED_USERS": "111,222", "DISCORD_APP_ID": "999"}.get
 tt.render_tables = lambda secs: {s["title"]: str(tmp / "no-such.png") for s in secs}
@@ -347,10 +333,10 @@ def api(token, method, path, body=None):
     return {"id": "555" if path.endswith("threads") else "444"}
 tt.discord_api = api
 SNAP = tmp / "task-tracker.last-shown.json"
-def nudged(result="ok"):
+def nudged(result="ok", sections=view):
     calls.clear(); cards.clear(); outcome[0] = result; SNAP.write_text("{}")
     try:
-        tt.nudge("tok", "123", view, mon); return None
+        tt.nudge("tok", "123", sections, mon); return None
     except RuntimeError as e:
         return str(e)
 def snaps():
@@ -358,11 +344,14 @@ def snaps():
 err = nudged()
 check("nudge: message, then a thread on it", err is None and [c[:2] for c in calls] ==
       [("POST", "channels/123/messages"), ("POST", "channels/123/messages/444/threads")], (err, calls))
-check("nudge pings only the user", calls[0][2]["allowed_mentions"] == {"parse": [], "users": ["111"]}, calls[0])
+check("nudge pings only the user and counts what's overdue", "1 overdue" in calls[0][2]["content"]
+      and calls[0][2]["allowed_mentions"] == {"parse": [], "users": ["111"]}, calls[0])
 check("nudge card goes into the thread and says how to reply", cards[0][0] == "555" and "<@999> `done 2,5`" in cards[0][1], cards)
-snap = snaps().get("discord:555", {})
-check("nudge records its rows for that thread, flagged due-only", snap.get("due_only") is True
-      and [snap["rows"][k]["id"] for k in "123"] == ["late", "today", "sunday"], snap)
+rows_555 = snaps().get("discord:555", {}).get("rows", {})
+check("nudge records every task, on track or not, for that thread",
+      [rows_555[k]["id"] for k in "123"] == ["t10", "t7", "t0"], rows_555)
+err = nudged(sections=week(1, 0))
+check("nothing overdue: still posts the list", err is None and "all on track" in calls[0][2]["content"] and cards, (err, calls))
 err = nudged("rejected")
 check("card rejected: thread and starter removed, nothing recorded, error", err and
       [c[:2] for c in calls[2:]] == [("DELETE", "channels/555"), ("DELETE", "channels/123/messages/444")] and not snaps(), (err, calls))
@@ -399,49 +388,20 @@ check("discord_api: 200 with an id passes; 403, junk or no id raise",
 tt = importlib.util.module_from_spec(spec); spec.loader.exec_module(tt)
 def boom(*a):
     raise RuntimeError("boom")
-reset()
-d = json.loads(DATA.read_text()); d["tasks"][0]["last_done"] = "2020-01-01"; DATA.write_text(json.dumps(d))
 tt.load_token, tt.nudge, real_argv = (lambda: "tok"), boom, sys.argv
-sys.argv = ["task-tracker.py", "--nudge", "1"]
-try:
-    tt.main(); code = None
-except SystemExit as e:
-    code = str(e.code)
-sys.argv = real_argv
+def run_nudge():
+    sys.argv = ["task-tracker.py", "--nudge", "1"]
+    try:
+        tt.main(); return None
+    except SystemExit as e:
+        return str(e.code)
+    finally:
+        sys.argv = real_argv
+code = run_nudge()
 check("a failed nudge exits with the error", code == "ERROR: boom", code)
-
-# --- after a nudge: row numbers and "all" in its thread, and without --target
-def as_nudge():
-    rows = reset()
-    d = json.loads(DATA.read_text())
-    for t in d["tasks"]:
-        t["last_done"] = "2020-01-01"  # so anything marked today shows as a change
-    DATA.write_text(json.dumps(d))
-    full = json.loads((tmp / "task-tracker.last-shown.json").read_text())["discord:1"]["rows"]
-    by_cat = {}
-    for t in load().values():
-        by_cat.setdefault(t["category"], []).append(t["id"])
-    shown = by_cat["monthly"][:1]
-    (tmp / "task-tracker.last-shown.json").write_text(json.dumps({
-        "discord:1": {"shown_at": "2026-01-01T00:00:00", "rows": full},
-        "discord:2": {"shown_at": "2026-01-08T00:00:00", "due_only": True,
-                      "rows": {"1": {"id": shown[0], "name": load()[shown[0]]["name"]}}}}))
-    return shown[0], by_cat["monthly"]
-def changed(before):
-    return sorted(k for k, v in load().items() if v["last_done"] != before[k]["last_done"])
-shown, monthly = as_nudge(); before = load()
-rc, out = run("done", "all monthly", "--target", "discord:2")
-check("'all monthly' in the nudge thread marks only what it lists", rc == 0 and changed(before) == [shown], (out, changed(before)))
-shown, monthly = as_nudge(); before = load()
-rc, out = run("done", "1")
-check("a bare row number after a nudge is refused", rc == 1 and "--target" in out and not changed(before), out)
-rc, out = run("done", "all monthly")
-check("a bare 'all monthly' after a nudge is refused", rc == 1 and "--target" in out and not changed(before), out)
-rc, out = run("done", "all monthly", "--target", "discord:1")
-check("'all monthly' elsewhere still means every monthly chore", rc == 0 and changed(before) == sorted(monthly), out)
 bad = json.loads(DATA.read_text()); bad["tasks"] = {}; DATA.write_text(json.dumps(bad))
-rc, out = run("--nudge", "1", "--json")
-check("unreadable task list fails loudly instead of 'nothing due'", rc != 0 and "no task list" in out, out)
+code = run_nudge()
+check("unreadable task list fails loudly", bool(code) and "no tasks to show" in code, code)
 
 # --- the cron wrapper
 import contextlib, io

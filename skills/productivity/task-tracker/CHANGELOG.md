@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.1 — 2026-12-27
+
+The Monday nudge shows the **full tracker**, not only what is due (user: they also do chores early when convenient, so every chore must be there to mark). It posts even when nothing is overdue. The due-only view and its special rules from 1.10.0 (in-thread `done all` scoping, refusing bare row numbers) are gone before ever running; `show` / `done` / `move` behave as in 1.9.0.
+
 ## 1.10.0 — 2026-12-27
 
 Monday nudge (user request: nudge on Mondays, in a thread in #general like their own "task tracker" threads). The tracker only posted when asked, and 13 of 32 chores were overdue.
