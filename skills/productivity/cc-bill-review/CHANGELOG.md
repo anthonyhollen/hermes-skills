@@ -5,6 +5,22 @@ what the agent needs to *act*; the war stories live here.
 
 ---
 
+## v3.8.0 — 2026-12-27 — The review is one Discord card per statement
+
+User: "update the CC bill review output to have the Discord tile format similar to task
+tracker … to improve the readability", then picked sample A (text cards, so the `#` ids can
+be copied) over table images and an action-first layout.
+
+- Upload and "show the review" post one message: header, a coloured card per card, a note
+  tile. Merchant list and approval replies unchanged.
+- Long statements split across fields / cards / messages inside Discord's limits.
+- A rejected card falls back to the plain-text review.
+- A blank line under each section (user: "looks very cramped on mobile devices").
+- A review pass before release restored what the first cards dropped: the country code on
+  merchant and foreign lines, and the annual fee's date and description.
+
+---
+
 ## v3.7.0 — 2026-12-27 — Trip merchants can be marked one-off; approval slips closed
 
 From a review against the user's complaints (trip merchants kept coming back to be

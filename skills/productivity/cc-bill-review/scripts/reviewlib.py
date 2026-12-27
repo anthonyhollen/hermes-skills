@@ -51,6 +51,14 @@ _SYSTEM_LIKE = (
 # "ANNUAL FEE REVERSAL".
 _ANNUAL_LIKE = ("%ANNUAL FEE%",)
 
+CARD_NAMES = {"5999": "365 (5999)", "7008": "90°N (7008)"}
+
+# Discord card colours and limits (characters counted as UTF-16 units, to be safe).
+_NEEDS_YOU, _ALL_CLEAR, _NOTE = 0xFEE75C, 0x57F287, 0x99AAB5
+_FIELD_MAX, _FIELDS_PER_EMBED, _EMBEDS_PER_MESSAGE, _EMBED_TEXT_MAX = 1024, 25, 10, 6000
+_GAP = "\n\u200b"   # a blank line under a section: the cards look cramped on a phone without it
+_FOOTER = "approve #id · approve all · one-off #id (trip / one-time buy) · one-off all"
+
 # What never belongs in a merchant approval list (a/b sections, approve all).
 _APPROVAL_EXCLUDE = _SYSTEM_LIKE + _ANNUAL_LIKE
 
@@ -347,12 +355,31 @@ def _uid(m) -> str:
     return f"#{m['merchant_uid']}" if m["merchant_uid"] is not None else "#?"
 
 
+def card_data(cur, card: str, ym: str, stmt_date: str, due_date: str,
+              total_due: float) -> dict:
+    """Everything one card/month review shows. The text and the tile renderer both
+    read this, so they can't disagree. "shown" lists {"uid", "new", "ym"} for every
+    merchant id displayed — the set `approve all` acts on (see approve.py)."""
+    fees = annual_fee(cur, card, ym)
+    merchants = unapproved_in_statement(cur, card, ym)
+    return {
+        "card": card, "ym": ym, "stmt_date": stmt_date, "due_date": due_date,
+        "total": total_due,
+        "hv": high_value(cur, card, ym),
+        "fees": list(zip(fees, annual_fee_reversals(cur, card, ym))) if fees else [],
+        "fg": foreign(cur, card, ym),
+        "new": [m for m in merchants if m["is_new"] == 1],
+        "seen": [m for m in merchants if m["is_new"] == 0],
+        "shown": [{"uid": m["merchant_uid"], "new": m["is_new"] == 1, "ym": ym}
+                  for m in merchants if m["merchant_uid"] is not None],
+    }
+
+
 def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
                         total_due: float, with_hint: bool = True):
-    """Render one card/month review block.
-
-    Returns (lines, shown) where `shown` lists {"uid", "new", "ym"} for every merchant
-    id the block displays — the set `approve all` acts on (see approve.py)."""
+    """Render one card/month review block as text (print-only runs, and the fallback
+    if Discord rejects the tiles). Returns (lines, shown) — see `card_data`."""
+    d = card_data(cur, card, ym, stmt_date, due_date, total_due)
     out = [
         f"### 💳 {card} - {display_ym(ym)}",
         f"Statement date: {stmt_date}",
@@ -361,7 +388,7 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
         "",
     ]
 
-    hv = high_value(cur, card, ym)
+    hv = d["hv"]
     if hv:
         out.append("**🔴 High-value (>$100):**")
         for txn_dt, merchant, amt, ccy in hv:
@@ -371,17 +398,17 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
             out.append(f"  {txn_dt} | **S${amt:,.2f}** | {esc_md(merchant)}{ccy_suffix}")
         out.append("")
 
-    af = annual_fee(cur, card, ym)
+    af = d["fees"]
     if af:
-        back = annual_fee_reversals(cur, card, ym)
-        out.append("**💳 Annual Fee — already reversed, nothing to do:**" if all(back)
+        out.append("**💳 Annual Fee — already reversed, nothing to do:**"
+                   if all(when for _fee, when in af)
                    else "**💳 Annual Fee — call bank to reverse:**")
-        for (txn_dt, merchant, amt), when in zip(af, back):
+        for (txn_dt, merchant, amt), when in af:
             done = f" — ✅ reversed on {when}" if when else ""
             out.append(f"  {txn_dt} | S${amt:,.2f} | {esc_md(merchant)}{done}")
         out.append("")
 
-    fg = foreign(cur, card, ym)
+    fg = d["fg"]
     if fg:
         out.append("**🌍 Foreign transactions:**")
         for txn_dt, merchant, amt, ccy, raw in fg:
@@ -390,11 +417,7 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
             out.append(f"  {txn_dt} | S${amt:,.2f} | {esc_md(merchant)} | {ccy or '??'}{fx_s}")
         out.append("")
 
-    merchants = unapproved_in_statement(cur, card, ym)
-    new = [m for m in merchants if m["is_new"] == 1]
-    seen = [m for m in merchants if m["is_new"] == 0]
-    shown = [{"uid": m["merchant_uid"], "new": m["is_new"] == 1, "ym": ym}
-             for m in merchants if m["merchant_uid"] is not None]
+    new, seen, shown = d["new"], d["seen"], d["shown"]
 
     if new:
         out.append("**🆕 NEW merchants — never seen before:**")
@@ -437,6 +460,137 @@ def render_statement(cur, card: str, ym: str, stmt_date: str, due_date: str,
                      total_due: float) -> list[str]:
     """Render one card/month review block. Returns a list of lines."""
     return render_statement_ex(cur, card, ym, stmt_date, due_date, total_due)[0]
+
+
+# ---------------------------------------------------------------------------
+# Tiles: the posted review — one Discord card (embed) per statement
+# ---------------------------------------------------------------------------
+def _units(text: str) -> int:
+    return len(text) + sum(1 for c in text if ord(c) > 0xFFFF)
+
+
+def _day(iso: str) -> str:
+    """'2026-11-05' -> '05 Nov' (anything else is shown as it is)."""
+    name = MONTH_NAMES.get(iso[5:7])
+    return f"{iso[8:10]} {name}" if name else iso
+
+
+def _due_label(due_date: str) -> str:
+    """'24-12-2026' -> '24 Dec'."""
+    parts = due_date.split("-")
+    name = MONTH_NAMES.get(parts[1]) if len(parts) == 3 else None
+    return f"{int(parts[0])} {name}" if name else due_date
+
+
+def _sections(d: dict) -> list:
+    """[(heading, lines)] of one card, in the order shown."""
+    out = []
+    for key, heading in (("new", "🆕 New merchants"), ("seen", "🔁 Seen before, still unapproved")):
+        if d[key]:
+            out.append((f"{heading} ({len(d[key])})", [
+                f"`{_uid(m)}` {esc_md(m['merchant_normalized'])}"
+                + (f" · {m['n_txns']}x" if m["n_txns"] > 1 else "")
+                + f" · S${m['total']:,.2f}"
+                + (f" · {m['ccy']}" if m["ccy"] and m["ccy"] != "SG" else "") for m in d[key]]))
+    if d["hv"]:
+        out.append(("🔴 High-value (over S$100)", [
+            f"{_day(dt)} · **S${amt:,.2f}** · {esc_md(name)}"
+            + (f" · {ccy}" if ccy and ccy != "SG" else "") for dt, name, amt, ccy in d["hv"]]))
+    if d["fees"]:
+        out.append(("💳 Annual fee", [
+            f"{_day(dt)} · S${amt:,.2f} · {esc_md(name)} — "
+            + (f"✅ reversed {_day(when)}, nothing to do" if when
+               else "**call the bank to reverse**")
+            for (dt, name, amt), when in d["fees"]]))
+    if d["fg"]:
+        out.append((f"🌍 Foreign ({len(d['fg'])})", [
+            f"{_day(dt)} · S${amt:,.2f} · {esc_md(name)} · {ccy or '??'}"
+            + (f" · {fx_detail(raw)}" if fx_detail(raw) else "")
+            for dt, name, amt, ccy, raw in d["fg"]]))
+    return out
+
+
+def _field_values(lines: list) -> list:
+    """Lines joined into as few field values as Discord's 1024 limit allows. An
+    absurdly long line (a mis-parsed name) is wrapped, never cut."""
+    out, cur = [], ""
+    step = _FIELD_MAX // 2   # even all-emoji pieces stay under the limit
+    for line in (ln[i:i + step] for ln in lines for i in range(0, len(ln), step)):
+        joined = f"{cur}\n{line}" if cur else line
+        if cur and _units(joined) > _FIELD_MAX - _units(_GAP):
+            out.append(cur)
+            cur = line
+        else:
+            cur = joined
+    return out + [cur] if cur else out
+
+
+def _embed_units(e: dict) -> int:
+    return (_units(e.get("title", "")) + _units(e.get("description", ""))
+            + _units(e.get("footer", {}).get("text", ""))
+            + sum(_units(f["name"]) + _units(f["value"]) for f in e.get("fields", [])))
+
+
+def card_embeds(d: dict, show_month: bool = False, show_due: bool = False) -> list:
+    """The tile(s) of one card: one, unless the statement is too long for one."""
+    title = f"{CARD_NAMES.get(d['card'], d['card'])} — S${d['total']:,.2f}"
+    if show_month:
+        title += f" · {display_ym(d['ym'])}"
+    needs = d["new"] or d["seen"] or any(not when for _fee, when in d["fees"])
+    notes = [f"Due **{_due_label(d['due_date'])}**"] if show_due else []
+    if not (d["new"] or d["seen"]):
+        notes.append("✅ Nothing to approve" if d["hv"] or d["fees"] or d["fg"]
+                     else "✅ No flags — nothing high-value, foreign, or waiting for approval")
+    first = {"title": title, "color": _NEEDS_YOU if needs else _ALL_CLEAR, "fields": []}
+    sections = _sections(d)
+    if notes:
+        first["description"] = "\n".join(notes) + (_GAP if sections else "")
+    out = [first]
+    for n, (heading, lines) in enumerate(sections):
+        values = _field_values(lines)
+        if n < len(sections) - 1:
+            values[-1] += _GAP
+        for i, value in enumerate(values):
+            field = {"name": heading if i == 0 else f"{heading} (continued)", "value": value,
+                     "inline": False}
+            last = out[-1]
+            if last["fields"] and (len(last["fields"]) == _FIELDS_PER_EMBED or _embed_units(last)
+                                   + _units(field["name"] + value + _FOOTER) > _EMBED_TEXT_MAX):
+                last = {"title": f"{title} (continued)", "color": first["color"], "fields": []}
+                out.append(last)
+            last["fields"].append(field)
+    return out
+
+
+def review_messages(blocks: list, intro: str = "", tail: str = "") -> list:
+    """[(content, embeds)] — one Discord message unless the review is too long.
+    `intro` (warnings, failed uploads) goes above the cards, `tail` (backlog count,
+    reminder status) in a small tile under them."""
+    if not blocks:
+        return [("\n\n".join(x for x in (intro, tail) if x), [])]
+    months = {b["ym"] for b in blocks}
+    dues = {b["due_date"] for b in blocks}
+    header = "## 💳 Card Review"
+    if len(months) == 1:
+        header += f" — {display_ym(blocks[0]['ym'])}"
+    if len(dues) == 1:
+        header += f"\nDue **{_due_label(blocks[0]['due_date'])}**"
+        if len(blocks) == 2 and len(months) == 1:
+            header += f" · both cards **S${sum(b['total'] for b in blocks):,.2f}**"
+    embeds = [e for b in blocks
+              for e in card_embeds(b, show_month=len(months) > 1, show_due=len(dues) > 1)]
+    if any(b["shown"] for b in blocks):
+        embeds[-1]["footer"] = {"text": _FOOTER}
+    if tail:
+        embeds.append({"description": tail[:4000], "color": _NOTE})
+    groups = [[]]
+    for e in embeds:
+        if groups[-1] and (len(groups[-1]) == _EMBEDS_PER_MESSAGE or sum(
+                map(_embed_units, groups[-1])) + _embed_units(e) > _EMBED_TEXT_MAX):
+            groups.append([])
+        groups[-1].append(e)
+    content = "\n\n".join(x for x in (intro, header) if x)
+    return [(content if i == 0 else "", group) for i, group in enumerate(groups)]
 
 
 # ---------------------------------------------------------------------------

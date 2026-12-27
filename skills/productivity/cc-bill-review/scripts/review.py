@@ -115,6 +115,7 @@ def main():
     cur = conn.cursor()
     try:
         shown: list[dict] = []
+        messages = None   # a review is posted as one tile per card
         if args.merchants_only:
             body = render_merchants_only(cur, args.card, shown)
             source = "merchant"
@@ -125,11 +126,12 @@ def main():
                 reviewlib.say("No statement matches that card/month." if (args.card or args.month)
                               else "No statements imported yet.")
                 return 0
-            blocks = []
+            blocks, tiles = [], []
             for card, ym, stmt_dt, due_dt, total_due in statements:
                 lines, s = reviewlib.render_statement_ex(
                     cur, card, ym, stmt_dt, due_dt, total_due, with_hint=False)
                 blocks.append("\n".join(lines).rstrip())
+                tiles.append(reviewlib.card_data(cur, card, ym, stmt_dt, due_dt, total_due))
                 shown.extend(s)
             body = "\n\n---\n\n".join(blocks)
             if shown:
@@ -137,8 +139,10 @@ def main():
             backlog = reviewlib.backlog_note(cur, [s_[0] for s_ in statements], shown)
             if backlog:
                 body += "\n\n" + backlog
+            messages = reviewlib.review_messages(tiles, tail=backlog)
             source = "review"
-        from scripts.discord_post import post_messages, resolve_target, session_target
+        from scripts.discord_post import (post_messages, post_rich, resolve_target,
+                                          session_target)
         if args.post is None:
             print(body)   # print-only: NOT recorded as shown (the user may never see it)…
             if session_target():   # …and inside an agent session an older list must not stay live
@@ -158,7 +162,9 @@ def main():
                           "in a minute.")
             return 3
         # per-run salt: asking for the same list again must post it again
-        res = post_messages(target, body, seed=f"{source}:{uuid.uuid4().hex}")
+        seed = f"{source}:{uuid.uuid4().hex}"
+        res = (post_rich(target, messages, fallback=body, seed=seed) if messages
+               else post_messages(target, body, seed=seed))
         uniq = len({m["uid"] for m in shown})
         if res["ok"]:
             if not _record(conn, shown, source, target):

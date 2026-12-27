@@ -75,13 +75,17 @@ def _parse_args(argv: list[str]) -> tuple[list[str], bool, str | None, bool]:
     return args, post, explicit, force
 
 
-def build_review(responses: list[dict], failures: list) -> tuple[str, list[dict], str]:
-    """Return (body, shown_merchants, reminder_line)."""
+def build_review(responses: list[dict], failures: list) -> tuple[str, list[dict], str, list]:
+    """Return (text_body, shown_merchants, reminder_line, tile_messages)."""
     parts, shown = [], []
+    blocks, intro, tail = [], [], []
     if responses:
         parts.append(format_import_summary(responses, include_reminders=False))
+        intro.append(format_import_summary(responses, include_reminders=False,
+                                           include_cards=False))
     for pdf, exc in failures:
         parts.append(format_import_failure(exc, pdf_path=pdf))
+        intro.append(format_import_failure(exc, pdf_path=pdf))
     reminder_line = ""
     if responses:
         conn = get_db()
@@ -98,20 +102,24 @@ def build_review(responses: list[dict], failures: list) -> tuple[str, list[dict]
                     "WHERE card_suffix=? AND year_month=?", (card, ym)).fetchone()
                 if not row:
                     continue
-                lines, s = reviewlib.render_statement_ex(
-                    cur, card, ym, row["statement_date"], row["due_date"],
-                    row["total_due"], with_hint=False)
+                args = (cur, card, ym, row["statement_date"], row["due_date"], row["total_due"])
+                lines, s = reviewlib.render_statement_ex(*args, with_hint=False)
                 parts.append("\n".join(lines).rstrip())
+                blocks.append(reviewlib.card_data(*args))
                 shown.extend(s)
             if shown:
                 parts.append(reviewlib.APPROVE_HINT)
-            parts.append(reviewlib.backlog_note(cur, [c for c, _ym in seen], shown))
+            tail.append(reviewlib.backlog_note(cur, [c for c, _ym in seen], shown))
+            parts.append(tail[-1])
         finally:
             conn.close()
         conf = reminder_confirmation()
         parts.append(conf)
+        tail.append(conf)
         reminder_line = conf.splitlines()[0] if conf else ""
-    return "\n\n".join(p for p in parts if p), shown, reminder_line
+    messages = reviewlib.review_messages(blocks, "\n\n".join(x for x in intro if x),
+                                         "\n\n".join(x for x in tail if x))
+    return "\n\n".join(p for p in parts if p), shown, reminder_line, messages
 
 
 def _record(shown, target, blocked=None) -> bool:
@@ -182,7 +190,7 @@ def main(argv: list[str]) -> int:
             failures.append((pdf, exc))
 
     try:
-        body, shown, reminder_line = build_review(responses, failures)
+        body, shown, reminder_line, messages = build_review(responses, failures)
     except Exception as exc:  # noqa: BLE001 — the import is committed; say so
         log.exception("build_review failed")
         say(f"🚨 Imported {len(responses)} statement(s), but building the review failed "
@@ -201,7 +209,7 @@ def main(argv: list[str]) -> int:
         f"{uniq} merchant(s) awaiting approval" if responses else "",
         status if responses else "") if x)
 
-    from scripts.discord_post import post_messages, session_target
+    from scripts.discord_post import post_rich, session_target
     if not post:
         print(body)
         if responses and session_target():
@@ -217,7 +225,7 @@ def main(argv: list[str]) -> int:
     if responses and not _record(shown, target, blocked="posting in progress"):
         say(f"🚨 Imported {cards}, but the review database was busy, so nothing was posted.")
         return 3
-    res = post_messages(target, body, seed=seed)
+    res = post_rich(target, messages, fallback=body, seed=seed)
     if responses:
         ok = _record(shown, target) if res["ok"] else _record(
             shown, target, blocked=f"post failed after {res['posted']}/{res['total']}")

@@ -189,10 +189,10 @@ def _urlopen_bounded(req, timeout: float, deadline: float | None) -> bytes:
     return box["data"]
 
 
-def send_discord(channel_id: str, content: str, *, nonce: str | None = None,
-                 allowed_mentions: dict | None = None, deadline: float | None = None,
-                 _attempt: int = 0):
-    """POST one message (content must already fit). Never raises.
+def send_discord(channel_id: str, content: str, *, embeds: list | None = None,
+                 nonce: str | None = None, allowed_mentions: dict | None = None,
+                 deadline: float | None = None, _attempt: int = 0):
+    """POST one message (content and embeds must already fit). Never raises.
 
     Returns (ok, detail, message_id, may_have_posted). Any 2xx is success (a
     non-JSON 2xx body still means Discord accepted it). 429 is retried after
@@ -206,6 +206,8 @@ def send_discord(channel_id: str, content: str, *, nonce: str | None = None,
         return False, "DISCORD_BOT_TOKEN not found in ~/.hermes/.env", None, False
     body = {"content": content,
             "allowed_mentions": NO_MENTIONS if allowed_mentions is None else allowed_mentions}
+    if embeds:
+        body["embeds"] = embeds
     if nonce:
         body.update(nonce=nonce, enforce_nonce=True)
     req = urllib.request.Request(
@@ -254,8 +256,9 @@ def send_discord(channel_id: str, content: str, *, nonce: str | None = None,
     if deadline is not None and time.monotonic() + retry_wait + 3 > deadline:
         return False, "gave up: posting deadline reached", None, True
     time.sleep(retry_wait)
-    return send_discord(channel_id, content, nonce=nonce, allowed_mentions=allowed_mentions,
-                        deadline=deadline, _attempt=_attempt + 1)
+    return send_discord(channel_id, content, embeds=embeds, nonce=nonce,
+                        allowed_mentions=allowed_mentions, deadline=deadline,
+                        _attempt=_attempt + 1)
 
 
 _DISCORD_EPOCH_MS = 1420070400000
@@ -274,30 +277,56 @@ POST_DEADLINE_S = 90   # an interactive post must finish well inside the agent's
 def post_messages(target: str, content: str, *, seed: str = "",
                   allowed_mentions: dict | None = None,
                   deadline_s: float = POST_DEADLINE_S) -> dict:
-    """Split `content` and post every chunk, in order, stopping at the first
-    failure. Returns {"ok", "posted", "total", "message_ids", "detail",
+    """Split `content` and post every chunk, in order (see `_post_all`)."""
+    return _post_all(target, [(c, None) for c in split_message(content)], seed=seed,
+                     allowed_mentions=allowed_mentions, deadline_s=deadline_s)
+
+
+def post_rich(target: str, messages: list, *, fallback: str, seed: str = "",
+              deadline_s: float = POST_DEADLINE_S) -> dict:
+    """Post [(content, embeds)]. Over-long content goes first as plain messages. If
+    Discord rejects a card as invalid before any card landed, post the plain-text
+    `fallback` instead, so a layout fault never costs the review."""
+    payloads = []
+    for content, embeds in messages:
+        chunks = split_message(content)
+        if embeds:
+            payloads += [(c, None) for c in chunks[:-1]]
+            payloads.append((chunks[-1] if chunks else "", embeds))
+        else:
+            payloads += [(c, None) for c in chunks]
+    res = _post_all(target, payloads, seed=seed, allowed_mentions=None, deadline_s=deadline_s)
+    if (not res["ok"] and "HTTP 400" in res["detail"]
+            and not any(e for _c, e in payloads[:res["posted"]])):
+        return post_messages(target, fallback, seed=seed + ":text", deadline_s=deadline_s)
+    return res
+
+
+def _post_all(target: str, payloads: list, *, seed: str, allowed_mentions: dict | None,
+              deadline_s: float) -> dict:
+    """Post [(content, embeds)] in order, stopping at the first failure. Returns {"ok", "posted", "total", "message_ids", "detail",
     "may_have_posted", "already_there"}. Re-running with the same
     content/target/seed within a few minutes is deduplicated by the per-chunk
     nonces: Discord returns the EXISTING message, counted in "already_there"
     (its id is older than this run), so the caller can say so."""
-    chunks = split_message(content)
-    res = {"ok": True, "posted": 0, "total": len(chunks), "message_ids": [],
+    res = {"ok": True, "posted": 0, "total": len(payloads), "message_ids": [],
            "detail": "", "may_have_posted": False, "already_there": 0}
     started_ms = int(time.time() * 1000)
     deadline = time.monotonic() + deadline_s
-    for i, chunk in enumerate(chunks):
+    for i, (chunk, embeds) in enumerate(payloads):
         if i:
             if time.monotonic() + SEND_GAP_S + 5 > deadline:
                 res.update(ok=False, may_have_posted=False,
-                           detail=f"gave up before message {i + 1}/{len(chunks)}: "
+                           detail=f"gave up before message {i + 1}/{len(payloads)}: "
                                   f"posting deadline reached")
                 break
             time.sleep(SEND_GAP_S)
+        key = (target, seed, i, chunk) + ((embeds,) if embeds else ())
         ok, detail, mid, may = send_discord(
-            target, chunk, nonce=make_nonce(target, seed, i, chunk),
+            target, chunk, embeds=embeds, nonce=make_nonce(*key),
             allowed_mentions=allowed_mentions, deadline=deadline)
         if not ok:
-            res.update(ok=False, detail=f"message {i + 1}/{len(chunks)}: {detail}",
+            res.update(ok=False, detail=f"message {i + 1}/{len(payloads)}: {detail}",
                        may_have_posted=may)
             break
         res["posted"] += 1

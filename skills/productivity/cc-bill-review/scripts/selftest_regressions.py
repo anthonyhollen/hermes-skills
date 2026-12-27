@@ -139,6 +139,7 @@ def run_all(t) -> None:
     _reminder_windows(t)
     _payments(t)
     _one_off(t)
+    _tiles(t)
     _cron_health(t)
     _parser_identity(t)
     _import_flow(t)
@@ -807,6 +808,155 @@ def _one_off(t):
         conn.close()
 
 
+def _tiles(t):
+    """v3.8.0: the posted review is one Discord card per statement, within Discord's
+    limits, with nothing dropped, and plain text if Discord rejects the cards."""
+    import contextlib as _cl
+    from scripts import discord_post as D
+    from scripts import import_and_review, review, reviewlib
+    here = "111111111111111111"
+    key = f"agent:main:discord:thread:{here}:{here}"
+
+    def units(e):
+        return reviewlib._embed_units(e)
+
+    def within_limits(messages):
+        return all(len(embeds) <= 10 and sum(map(units, embeds)) <= 6000
+                   and all(len(e.get("fields", [])) <= 25 and len(e.get("title", "")) <= 256
+                           and all(len(f["value"]) <= 1024 for f in e.get("fields", []))
+                           for e in embeds)
+                   for _content, embeds in messages)
+
+    def text_of(messages):
+        return "\n".join(f["value"] for _c, embeds in messages for e in embeds
+                         for f in e.get("fields", []))
+
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            for card, total in (("5999", 560.02), ("7008", 281.93)):
+                _ins_stmt(conn, card, "2026-10", "01-10-2026", "24-10-2026", total)
+            _ins_txn(conn, "5999", "2026-10", "2026-09-05", "SMP**HAIR", "SMP**HAIR", 175.0,
+                     approved=1)
+            _ins_txn(conn, "5999", "2026-10", "2026-09-06", "TRIP CAFE", "TRIP CAFE", 4.4, cc="ES")
+            _ins_txn(conn, "5999", "2026-10", "2026-09-07", "ANNUAL FEE", "ANNUAL FEE", 196.2)
+            _ins_txn(conn, "7008", "2026-10", "2026-09-08", "POWER CO", "POWER CO", 167.32,
+                     approved=1)
+        P._assign_merchant_uids(conn)
+        conn.commit()
+        cur = conn.cursor()
+
+        def data(card, total):
+            return reviewlib.card_data(cur, card, "2026-10", "01-10-2026", "24-10-2026", total)
+
+        msgs = reviewlib.review_messages([data("5999", 560.02), data("7008", 281.93)],
+                                         tail="reminders are set")
+        content, embeds = msgs[0]
+        t.assert_eq("tiles: one post, a card each and a note tile",
+                    (len(msgs), [e.get("title") for e in embeds]),
+                    (1, ["365 (5999) — S$560.02", "90°N (7008) — S$281.93", None]))
+        t.assert_eq("tiles: header carries month, due date and the two-card total",
+                    content, "## 💳 Card Review — Oct 2026\nDue **24 Oct** · both cards **S$841.95**")
+        t.assert_eq("tiles: yellow = needs you, green = nothing to do",
+                    [e["color"] for e in embeds[:2]], [0xFEE75C, 0x57F287])
+        t.assert_eq("tiles: sections of the card that needs you",
+                    [f["name"] for f in embeds[0]["fields"]],
+                    ["🆕 New merchants (1)", "🔴 High-value (over S$100)", "💳 Annual fee",
+                     "🌍 Foreign (1)"])
+        body = text_of(msgs)
+        t.assert_eq("tiles: a blank line under every section but the card's last",
+                    [f["value"].endswith("\n\u200b") for f in embeds[0]["fields"]],
+                    [True, True, True, False])
+        t.assert_eq("tiles: id to copy, escaped name, fee call, foreign line",
+                    ("`#" in body, "SMP\\*\\*HAIR" in body, "call the bank to reverse" in body,
+                     "06 Sep · S$4.40 · TRIP CAFE · ES" in body), (True, True, True, True))
+        t.assert_eq("tiles: the fee keeps its date and description; new merchants their country",
+                    ("07 Sep · S$196.20 · ANNUAL FEE — " in body,
+                     "TRIP CAFE · S$4.40 · ES" in body), (True, True))
+        with conn:
+            _ins_txn(conn, "7008", "2026-10", "2026-09-09",
+                     "STEAM GAMES FOREIGN CURRENCY USD 30.00", "STEAM GAMES", 41.0, cc="GB",
+                     approved=1)
+        t.assert_eq("tiles: a foreign line keeps the country beside the currency",
+                    "STEAM GAMES · GB · USD 30.00" in
+                    text_of(reviewlib.review_messages([data("7008", 281.93)])), True)
+        long_line = "x" * 1500 + " END"
+        t.assert_eq("tiles: an over-long line is wrapped, not cut",
+                    "".join(reviewlib._field_values([long_line])).replace("\n", ""), long_line)
+        t.assert_eq("tiles: a card with nothing to approve says so; how-to under the cards",
+                    ("Nothing to approve" in embeds[1].get("description", ""),
+                     "one-off all" in embeds[1].get("footer", {}).get("text", "")), (True, True))
+
+        with conn:
+            for n in range(150):
+                name = f"LONG TRAVEL MERCHANT NUMBER {n:03d} BARCELONA"
+                _ins_txn(conn, "5999", "2026-10", "2026-09-20", name, name, 2.0, cc="ES")
+        P._assign_merchant_uids(conn)
+        conn.commit()
+        msgs = reviewlib.review_messages([data("5999", 560.02), data("7008", 281.93)])
+        body = text_of(msgs)
+        t.assert_eq("tiles: a long statement stays within Discord's limits",
+                    (within_limits(msgs), len(msgs) > 1), (True, True))
+        t.assert_eq("tiles: and lists every merchant once under New and once under Foreign",
+                    {body.count(f"NUMBER {n:03d} ") for n in range(150)}, {2})
+
+        # --- rejected cards fall back to plain text; review.py posts cards
+        os.environ["HERMES_SESSION_KEY"] = key
+        real_open, real_sleep = D.urllib.request.urlopen, D.time.sleep
+        D.time.sleep = lambda s: None
+        real_argv = review.sys.argv
+        try:
+            fake = FakeDiscord([400])
+            D.urllib.request.urlopen = fake
+            res = D.post_rich(here, [("head", [{"title": "x"}])], fallback="plain review", seed="f")
+            t.assert_eq("cards rejected (400): the plain text is posted instead",
+                        (res["ok"], [("embeds" in p["body"], p["body"]["content"])
+                                     for p in fake.posts]),
+                        (True, [(True, "head"), (False, "plain review")]))
+            fake = FakeDiscord([403])
+            D.urllib.request.urlopen = fake
+            res = D.post_rich(here, [("head", [{"title": "x"}])], fallback="plain", seed="g")
+            t.assert_eq("any other failure is reported, not swapped for text",
+                        (res["ok"], len(fake.posts)), (False, 1))
+            fake = FakeDiscord()
+            D.urllib.request.urlopen = fake
+            review.sys.argv = ["review.py", "--card", "7008", "--post"]
+            out = io.StringIO()
+            with _cl.redirect_stdout(out):
+                rc = review.main()
+            sent = [e for p in fake.posts for e in p["body"].get("embeds", [])]
+            t.assert_eq("review.py --post posts the card",
+                        (rc, [e.get("title") for e in sent]), (0, ["90°N (7008) — S$281.93"]))
+        finally:
+            D.urllib.request.urlopen, D.time.sleep = real_open, real_sleep
+            review.sys.argv = real_argv
+            os.environ.pop("HERMES_SESSION_KEY", None)
+        conn.close()
+
+    # --- an upload posts the cards
+    with sandbox(seed_db=False):
+        real = (P.read_pdf_text, D.urllib.request.urlopen, D.time.sleep,
+                import_and_review.pdf_reader_available)
+        os.environ["HERMES_SESSION_KEY"] = key
+        try:
+            P.read_pdf_text = lambda p: synth_statement(
+                "7008", "01-10-2026", "24-10-2026", [("04/09", "80.00", "TILE SHOP", "SG")], 80.0)
+            fake = FakeDiscord()
+            D.urllib.request.urlopen, D.time.sleep = fake, lambda s: None
+            import_and_review.pdf_reader_available = lambda: True
+            with _cl.redirect_stdout(io.StringIO()):
+                rc = import_and_review.main(["x", "--post", "/t.pdf"])
+            sent = [e for p in fake.posts for e in p["body"].get("embeds", [])]
+            t.assert_eq("upload: the review is posted as a card plus the reminder note",
+                        (rc, sent[0].get("title"), len(sent),
+                         "TILE SHOP" in json.dumps(sent[0]), "reminders" in json.dumps(sent[1])),
+                        (0, "90°N (7008) — S$80.00", 2, True, True))
+        finally:
+            (P.read_pdf_text, D.urllib.request.urlopen, D.time.sleep,
+             import_and_review.pdf_reader_available) = real
+            os.environ.pop("HERMES_SESSION_KEY", None)
+
+
 def _cron_health(t):
     with sandbox(seed_db=False) as tmp:
         jobs = tmp / "cron" / "jobs.json"
@@ -1456,14 +1606,14 @@ def _lap2(t):
             # killed mid-post -> the record says "in progress", never the previous list
             def killed(*a, **k):
                 raise KeyboardInterrupt()
-            real_pm = D.post_messages
-            D.post_messages = killed
+            real_pm = D._post_all   # the sender text and card posts share
+            D._post_all = killed
             try:
                 with _cl.redirect_stdout(io.StringIO()):
                     import_and_review.main(["x", "--post", "/a.pdf"])
             except KeyboardInterrupt:
                 pass
-            D.post_messages = real_pm
+            D._post_all = real_pm
             t.assert_eq("a post killed midway leaves a blocked record",
                         bool(reviewlib.last_shown(P.get_db()).get("blocked")), True)
             # failed post -> blocked

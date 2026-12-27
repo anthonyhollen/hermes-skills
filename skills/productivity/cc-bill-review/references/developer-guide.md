@@ -15,7 +15,7 @@ scripts/
   import_and_review.py    ENTRYPOINT on upload: import PDF(s) + post the review (--post)
   review.py               review / merchant list (print, or --post)
   approve.py              ENTRYPOINT on approval replies (strict fail-closed grammar)
-  discord_post.py         byte-safe Discord delivery (session target, ≤2000-unit chunks,
+  discord_post.py         byte-safe Discord delivery, text and cards (session target, ≤2000-unit chunks,
                           nonce + enforce_nonce, retries, 90 s deadline for interactive posts)
   reminder.py             reminder windows + missing-statement note: due_messages() / mark_fired() / upcoming() /
                           reminder_confirmation(); read-only CLI
@@ -114,6 +114,13 @@ skill dir; `DB_PATH` resolves relative to `scripts/`.
   `||`, `<@ <# <t: <a: <:`. Pings are blocked server-side too (`allowed_mentions {"parse": []}`).
 - `render_statement_ex()` returns (lines, shown); the multi-card callers print the approve hint
   once.
+
+**Tiles (v3.8.0).** `card_data()` is the one set of queries; `render_statement_ex()` (text) and
+`card_embeds()` (Discord card) both read it, so change what a review shows there.
+`review_messages()` keeps to Discord's limits (field 1024, 25 fields, 10 embeds and 6000
+characters per message) by splitting, never truncating a list. `discord_post.post_rich()`
+posts them and falls back to the plain text if a card is rejected with HTTP 400 before any
+card landed. Entry scripts pass both: the tiles and the text fallback.
 
 ## "Last shown" — what `approve all` acts on
 

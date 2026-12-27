@@ -41,6 +41,7 @@ from datetime import date, timedelta
 sys.path.insert(0, str(__file__).rsplit("/", 2)[0])
 from scripts import payments
 from scripts.parse_ocbc import get_config, get_db, log, set_config
+from scripts.reviewlib import CARD_NAMES
 
 REMINDER_DAYS_BEFORE = 3
 FIRE_ON_DUE_DATE = True
@@ -53,8 +54,6 @@ NUDGE_MAX_MONTHS = 3    # nothing newer than this: the card is probably gone, st
 # this id in allowed_mentions, so only this user is ever pinged.
 NOTIFY_USER_ID = os.environ.get("CC_REVIEW_NOTIFY_USER", "470611394698412052")
 _MENTION = f"<@{NOTIFY_USER_ID}> " if NOTIFY_USER_ID else ""
-
-CARD_NAMES = {"5999": "365 (5999)", "7008": "90°N (7008)"}
 
 
 def _parse_due(due_date_str: str) -> date:

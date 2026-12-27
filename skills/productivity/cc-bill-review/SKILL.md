@@ -1,7 +1,7 @@
 ---
 name: cc-bill-review
 category: productivity
-version: 3.7.0
+version: 3.8.0
 description: Review OCBC credit card statements (cards 5999 / 7008) — import the bill PDFs, flag high-value / foreign / annual-fee / new-merchant charges, handle "approve #…" and "one-off #…" replies, and send automatic payment-due reminders.
 triggers:
   - "review my credit card bill"
@@ -60,6 +60,14 @@ cd ~/.hermes/skills/productivity/cc-bill-review    # ALWAYS run from here
 is always flagged and never approvable; never `DELETE FROM merchants` (it wipes
 approvals); never write a review, a confirmation or merchant names into your reply
 yourself (you drop the `\*` escapes in names like `SMP**JUNG` and corrupt the formatting).
+
+## What the review looks like
+
+One Discord post: a header (month, due date, two-card total), one card per statement (yellow =
+something needs the user, green = nothing to do; sections for new / still-unapproved merchants,
+high-value, annual fee, foreign) and a small note tile (unapproved from other statements,
+reminder status). Parser warnings and failed uploads sit above the header. Print-only runs, the
+merchant list and approval confirmations are plain text.
 
 ## What the review flags
 

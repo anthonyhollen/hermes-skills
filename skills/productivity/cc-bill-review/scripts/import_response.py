@@ -82,7 +82,8 @@ def _fmt_cron_block(responses: list[dict]) -> str | None:
     return f"🚨 Reminder cron: **unhealthy** — {notes}"
 
 
-def format_import_summary(responses: Iterable[dict], *, include_reminders: bool = True) -> str:
+def format_import_summary(responses: Iterable[dict], *, include_reminders: bool = True,
+                          include_cards: bool = True) -> str:
     """Format one or more process_pdf() results into a Discord message.
 
     Set include_reminders=False when the caller appends its own reminder
@@ -102,7 +103,8 @@ def format_import_summary(responses: Iterable[dict], *, include_reminders: bool 
     responses = list(responses)
     if not responses:
         return "(no PDFs imported)"
-    parts: list[str] = [_fmt_response_line(r) for r in responses]
+    # include_cards=False: the tiles already show each card and total
+    parts: list[str] = [_fmt_response_line(r) for r in responses] if include_cards else []
     for r in responses:
         w = _fmt_warning_block(r)
         if w:
