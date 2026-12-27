@@ -1,5 +1,20 @@
 # Changelog — vault-audit
 
+## 1.4.0 — 2026-12-27 (self-updating: fix drift instead of asking)
+- **Why:** the saved runs showed the same items waiting for a person for up to six weeks (missing Routines rows, the job
+  count, archived skills not listed, dead install paths). Ham wants the audit to need no input.
+- **Now fixed automatically:** Routines rows (added / retired / restored), schedules, scripts and counts; stale job ids,
+  schedules and times in other notes; moved or removed skill paths; MOC and archive bookkeeping; dangling links; env-key
+  and channel-id mentions; VIP senders; a note for each new skill Ham built.
+- **Still reported:** a `curator.enabled` flip, a family email the triage skill does not protect, rows it cannot safely
+  edit, checks that could not run, and bulk changes.
+- **Safety:** `--fix` re-checks and never repeats a fix that did not hold; removals are moves; bulk changes are refused;
+  history sentences and hand remarks are never rewritten.
+- **Prose is edited only inside reference tags**, and only values the job really had (each run now remembers schedules
+  in `.vault_audit_state.json`). Free sentences are never rewritten; claims that disagree are reported. Independent
+  review showed that guessing from wording ("was", "until") rewrote true sentences.
+- **When unsure, report:** a tag or cell with day or time wording the audit cannot regenerate exactly is not edited.
+
 ## 1.3.1 — 2026-10-15 (Hermes v0.22.0: PyYAML for the cron wrapper)
 - **Problem:** since the Hermes v0.22.0 update (10-14 20:39), the scheduler runs no_agent
   scripts on its Python 3.14 dependency venv, which has no PyYAML.

@@ -1,8 +1,8 @@
 ---
 name: vault-audit
 category: productivity
-version: 1.3.1
-description: 'Run the vault audit — check the Obsidian vault for drift against live ground truth (config, cron, installed skills, VIP roster); auto-fixes machine-verifiable facts, flags the rest. Also: clean up MEMORY.md against the vault.'
+version: 1.4.0
+description: 'Run the vault audit — check the Obsidian vault for drift against live ground truth (config, cron, installed skills, VIP roster) and fix drift itself; only what it cannot safely decide is reported. Also: clean up MEMORY.md against the vault.'
 author: ham
 triggers:
   - "audit the vault"
@@ -22,11 +22,12 @@ metadata:
 
 ## Overview
 Keeps Ham's Obsidian vault (`~/.hermes/memories/ObsidianHam`, Hermes's long-term memory) accurate by comparing what
-the notes claim against live ground truth on the Pi. Pure Python, zero LLM tokens.
+the notes claim against live ground truth on the Pi, and updating the notes itself. Ham wants it to need no input from
+them. Pure Python, zero LLM tokens.
 
 ## When to use
 - Ham says "run vault audit", "audit the vault", "check my obsidian vault", "is the vault out of date".
-- The weekly cron (Sun 10:30 SGT) runs it automatically and only pings Discord when there is something to report.
+- The weekly cron (Sun 10:30 SGT) runs it automatically and only pings Discord when it changed something or cannot decide something.
 - After a config / model / cron / skill change, to confirm the vault caught up.
 
 ## How to run
@@ -43,40 +44,46 @@ Exit codes: `0` clean / everything fixed · `1` something left to review (normal
 
 ## What it checks
 Two severities — `references/checks.md` has the full registry and how to add a check.
-- **auto** (fixed in place with `--fix`): model `default`/`fallback`/`pro` in Operations; the Routines jobs table's
-  schedule expr when the words around it stay true (same days; a fixed time of day whose HH:MM is rewritten with it,
-  or only the minute changed), that HH:MM, and the `**[PAUSED]**` marker;
-  installed skill versions vs the per-skill notes; Skills-MOC grouping vs each note's origin marker; orphaned
-  `~/.hermes/cron/output/<id>/` dirs of deleted jobs (moved to a quarantine).
-- **review** (reported, never auto-edited): VIP roster; dangling `[[wikilinks]]`; a documented skill whose install path
-  is gone; `.env` key-name drift; channel ids; cron rows/jobs missing on either side, Script-column and header-count
-  drift, a schedule cell it can't fix safely; retired job ids or wrong schedules quoted in other notes; archive
-  bookkeeping; `curator.enabled` (a deliberate decision — reported, never rewritten); and **anything it could not verify** (a missing note or
-  anchor line, an unreadable `jobs.json`/`.env`) — an unverifiable check is reported, never passed.
+- **auto** (fixed by `--fix`, then re-checked):
+  - models in Operations;
+  - the Routines table: missing rows added, rows of removed jobs moved to "Retired jobs" (and back), schedules, scripts,
+    `**[PAUSED]**`, the active/paused count;
+  - job schedules and times in other notes' reference tags (`` `id` - `expr` (Tue 07:25) ``, `` 21:00 (cron `id`) ``), and
+    the mark on removed job ids;
+  - skill versions; moved or removed skill paths;
+  - a note for each new skill Ham built; the Skills MOC (grouping, missing notes, archived list);
+  - dangling `[[wikilinks]]` (retargeted when exactly one note matches, else plain text);
+  - `.env` key mentions, the home channel id, VIP senders missing from the vault;
+  - orphaned `~/.hermes/cron/output/<id>/` dirs (quarantined).
+- **review** (the only things left to a person): `curator.enabled` flipped against the recorded decision; a family email
+  in the vault that the triage skill does not protect; a Routines row it cannot safely edit (stray `|`, hand wording in
+  the Script column or a schedule cell, a jobs table with no current job); **anything it could not verify** (a missing note or anchor line,
+  an unreadable `jobs.json`/`.env`); and **bulk changes** (many removals or unlinks at once usually means broken input).
 
 ## Safety rules (do not weaken)
-- **Subjective content is never auto-edited** — preferences, working style, family relationships, decision rationale
-  (incl. `Decisions.md`) have no machine ground truth, so they are only ever flagged for Ham/LLM confirmation.
-- **Every note fix backs up first** to `<note>.bak-audit-<ts>` and only edits when the stale token is found **exactly
-  once** (else it downgrades to review). The write is re-validated after each edit. Backups are pruned after 30 days
-  (by the timestamp in the name).
-- **Orphaned cron output dirs** are moved to `~/.hermes/scripts/.vault_audit_orphans/<ts>/` (kept 30 days), and only
-  when `jobs.json` was read cleanly and few dirs look orphaned; otherwise it reports. Never `rm` cron output by hand.
+- **Never invent facts.** Every edit comes from a ground truth on the Pi. Preferences, working style, relationships and
+  decision rationale have none, so their prose is never rewritten.
+- **Nothing is lost.** Every edited note is backed up first to `<note>.bak-audit-<ts>` (pruned after 30 days). Removed
+  table rows move to "Retired jobs", broken links keep their words, orphaned output goes to a 30-day quarantine.
+- **Bulk changes are refused** and reported instead.
+- **Sentences, history and hand remarks stay as written.** Outside the Routines table only reference tags are
+  rewritten, and only values the job really had (`references/checks.md`). When writing a job reference into a note,
+  use a tag shape so it stays current.
+- **A fix that does not hold is reported, never repeated.** `--fix` re-checks after fixing.
 - **Never print secret values** — `.env` is checked by key *name* only; a learned rule can't target a credential path.
 - Source of truth for skill categorisation is each skill's **own note** (its origin marker); the MOC mirrors the notes.
 
 ## Handling review items
-Review findings are never touched by `--fix` — fix them in the note, then rerun the detect-only command until it
-prints `✓ Vault in sync` (exit 0). Back up each note first to `<note>.bak-manual-<YYYYmmdd_HHMM>`, and edit only the
-line the finding names.
-- **Active job missing from Routines** — add a row from `jobs.json`: `| <id> | <name> | <schedule gloss> (<expr>) | <script> | <skill link> |`. Derive the last cell from the job's `deliver`: `local` needs no arrow; `discord:<id>` → `→ Discord <id>`, matching the existing rows. Fix the `**N active + M paused**` header in the same pass — adding rows alone leaves the count finding red.
-- **Archived skill not listed in the MOC** — the check only counts bare backticked names (`[\w.-]+`) in `## Archived`. A `[[wikilink]]` or a path containing `/` does not satisfy it; list the archive directory name itself, e.g. `traffic-camera`.
-- **Skill note references an install path that is gone** — if the skill is archived, rewrite the path to `~/.hermes/skills/.archive/<name>` (the check accepts any path that exists on disk, so the `(vX.Y.Z)` beside it is fine); if it was renamed, point at the new install path.
-- "Routines row … has no job in jobs.json" — ask Ham whether the job was deleted on purpose before touching the row or
-  any cron output; it can mean a job vanished.
-- "could not read / not verified" — the check did not run; fix the note or file, don't treat the run as clean.
-- `📌 recurring (N of the last M audit days)` — seen on N distinct days; fix it in the vault, or codify the check
-  (see *Feedback loop*).
+There should rarely be any. Do not "tidy" what the audit handles itself; run it with `--fix`.
+- A Routines row or table "not checked" — repair that row (usually a stray `|`); do not hand-edit the values.
+- "says `<id>` runs at …" or "mentions job `<id>`" — the audit could not prove the value is stale. Read the sentence:
+  if it states the current schedule, correct that value; if it is history, say so in the sentence ("was …").
+- `curator.enabled` differs from the note — do not edit the decision. Ask Ham whether the config change was intended.
+- "family email … is not in the skill VIP_EMAILS" — that sender is not protected from auto-filing. Add it to the triage
+  skill's `VIP_EMAILS` if Ham agrees.
+- "too many to be real removals" or "could not read / not verified" — the input is broken. Fix the file it names
+  (usually `jobs.json` or a note), then rerun.
+- `📌 seen on N of the last M audit days` — the same item keeps coming back.
 
 ## Cron job
 - `b807fa57ef4b`, `no_agent`, `30 10 * * 0` (Sun 10:30 SGT), `deliver: local`, script `vault_audit_cron.py` →

@@ -6,19 +6,17 @@ Compares what the vault NOTES claim against the live GROUND TRUTH on the Pi
 the email-gmail-triage VIP roster). Pure Python — zero LLM tokens.
 
 Two severities:
-  - auto   : machine-verifiable + safely fixable in place (model names, cron
-             schedule expr (+ the HH:MM beside it), cron [PAUSED] marker, skill
-             versions, Skills-MOC grouping, orphaned cron output dirs). Applied
-             only with --fix, always after a per-file .bak-audit-<ts> backup
-             (orphaned output dirs are MOVED to a 30-day quarantine, never
-             deleted outright), and only when the stale token is found EXACTLY
-             ONCE (else downgraded to review). The file is re-validated after
-             each edit.
-  - review : flagged for a human/LLM (VIP roster, dangling wikilinks, missing
-             skill paths, env-key drift, archive bookkeeping, channel IDs, cron
-             script/name/count drift, retired job ids in notes, and any check
-             that could NOT run — a missing note or an unreadable jobs.json is
-             reported, never silently passed). Never auto-edited.
+  - auto   : everything with a ground truth: model names, the Routines table (rows,
+             schedules, scripts, counts, [PAUSED]), job ids/times quoted in other notes,
+             skill versions and paths, notes for new skills you built, the Skills MOC,
+             dangling wikilinks, env-key and channel-id mentions, VIP senders, orphaned
+             cron output. Applied only with --fix, always after a per-file .bak-audit-<ts>
+             backup. Nothing is deleted outright: removed rows move to "Retired jobs",
+             broken links become plain text, orphaned output goes to a 30-day quarantine.
+  - review : only what the audit cannot safely decide: curator.enabled flipped against a
+             recorded decision, a family email the triage skill does not protect, a check
+             that could NOT run (never silently passed), and any change so large that it
+             looks like broken input rather than drift.
 
 Usage:
   vault_audit.py                 # detect, print report to stdout (no edits, no post)
@@ -29,7 +27,8 @@ Usage:
 Exit code: 0 = clean or all drift auto-fixed; 1 = anything unresolved (unfixed drift or review items);
 2 = bad CLI input; 3 = a requested Discord post was not (fully) delivered; 4 = internal error.
 """
-import argparse, datetime, glob, hashlib, json, math, os, re, shutil, subprocess, sys, time, traceback, urllib.request, urllib.error
+import argparse, datetime, glob, hashlib, json, math, os, re, shutil, subprocess, sys, time, traceback, unicodedata
+import urllib.request, urllib.error
 
 import yaml  # PyYAML 6.x, present in the hermes venv
 try:
@@ -67,8 +66,8 @@ _WARNED = set()        # (kind, key) pairs already reported this run, so a missi
 _JOBS = []             # one jobs.json snapshot per run, shared by every cron check: [loaded?, jobs|None]
 
 
-def add(check, sev, target, detail, fix=None, action=None):
-    FINDINGS.append(dict(check=check, sev=sev, target=target, detail=detail, fix=fix, action=action, applied=False))
+def add(check, sev, target, detail, fix=None, action=None, at=None):
+    FINDINGS.append(dict(check=check, sev=sev, target=target, detail=detail, fix=fix, action=action, at=at, applied=False))
 
 
 def _warn_once(kind, key, check, target, detail):
@@ -87,11 +86,12 @@ def _yaml(path):
 
 
 def gt_models():
-    m = (_yaml(CONFIG).get("model") or {})
+    model = lambda path: (lambda m: m if isinstance(m, dict) else {})(_yaml(path).get("model"))
+    m = model(CONFIG)
     profiles = {}
     for pc in sorted(glob.glob(os.path.join(HOME, "profiles", "*", "config.yaml"))):
         prof = os.path.basename(os.path.dirname(pc))
-        profiles[prof] = (_yaml(pc).get("model") or {}).get("default")
+        profiles[prof] = model(pc).get("default")
     return {"default": m.get("default"), "fallback": m.get("fallback"), "profiles": profiles}
 
 
@@ -136,7 +136,9 @@ def gt_crons():
         paused = (not j.get("enabled", True)) or bool(j.get("paused_at"))
         sched = j.get("schedule") if isinstance(j.get("schedule"), dict) else {}
         out.append({"id": str(j.get("id")), "name": j.get("name"), "expr": sched.get("expr"),
-                    "script": j.get("script"), "paused": paused})
+                    "script": j.get("script"), "paused": paused, "kind": sched.get("kind"),
+                    "display": sched.get("display") or j.get("schedule_display"),
+                    "deliver": j.get("deliver"), "skills": j.get("skills") or []})
     return out
 
 
@@ -179,7 +181,10 @@ def gt_skills():
         rel = os.path.relpath(os.path.dirname(sk), INSTALL)
         if {".archive", "backups"} & set(rel.split(os.sep)):
             continue
-        out[rel] = {"name": _frontmatter(sk).get("name"), "version": _fm_version(sk)}
+        version = re.sub(r"^[vV]", "", _fm_version(sk))
+        if not re.fullmatch(r"\d+(?:\.\d+)*", version):       # the notes can only hold (vN.N.N)
+            version = ""
+        out[rel] = {"name": _frontmatter(sk).get("name"), "version": version}
     return out
 
 
@@ -211,7 +216,7 @@ def gt_env_keys():
     """Key NAMES in .env, or None if the file can't be read (unknown, not 'no keys')."""
     keys = set()
     try:
-        for l in open(ENVF, encoding="utf-8"):
+        for l in open(ENVF, encoding="utf-8-sig"):
             m = re.match(r"\s*(?:export\s+)?([A-Z][A-Z0-9_]+)\s*=", l)
             if m:
                 keys.add(m.group(1))
@@ -222,7 +227,7 @@ def gt_env_keys():
 
 def gt_env_value(key):
     try:
-        for l in open(ENVF, encoding="utf-8"):
+        for l in open(ENVF, encoding="utf-8-sig"):
             m = re.match(r"\s*(?:export\s+)?%s\s*=\s*(.+)" % re.escape(key), l)
             if m:
                 return m.group(1).strip().strip('"').strip("'")
@@ -286,7 +291,7 @@ def all_notes():
         rel = os.path.relpath(p, VAULT)
         if not os.path.isfile(p):          # a dir named *.md, or a dangling symlink: not a note
             continue
-        _TITLES.add(os.path.splitext(os.path.basename(rel))[0].lower())
+        _TITLES.add(unicodedata.normalize("NFC", os.path.splitext(os.path.basename(rel))[0]).lower())
         try:
             out[rel] = open(p, encoding="utf-8").read()
         except Exception as e:
@@ -302,23 +307,32 @@ def _backup(path):
         _BACKED_UP.add(path)
 
 
-def apply_fix(rel, old, new):
-    """Exactly-once anchored replacement with backup + atomic write + validation. Returns (ok, err)."""
+def apply_fix(rel, old, new=None):
+    """Backup + atomic write + validation. `old` is either a string to replace exactly once with
+    `new`, or a function(current text, or None for a missing note) -> new text / None. Returns (ok, err)."""
     path = _vault_path(rel)
     if not path:
         return False, "path escapes vault"
-    try:
-        text = open(path, encoding="utf-8").read()
-    except Exception as e:
-        return False, "unreadable: %s" % e
-    n = text.count(old)
-    if n != 1:
-        return False, "anchor not unique (%d matches)" % n
-    new_text = text.replace(old, new, 1)
+    text = None
+    if os.path.lexists(path) or not callable(old):
+        try:
+            text = open(path, encoding="utf-8").read()
+        except Exception as e:
+            return False, "unreadable: %s" % e
+    if callable(old):
+        new_text = old(text)
+        if new_text is None:
+            return False, "the text to change is no longer there"
+    else:
+        n = text.count(old)
+        if n != 1:
+            return False, "anchor not unique (%d matches)" % n
+        new_text = text.replace(old, new, 1)
     if new_text == text:
         return False, "no change"
     try:
-        _backup(path)
+        if text is not None:
+            _backup(path)
         _atomic_write(path, new_text)
         if open(path, encoding="utf-8").read() != new_text:
             return False, "write-back validation failed"
@@ -382,6 +396,606 @@ def _prune_backups(days=KEEP_DAYS):
                 shutil.rmtree(p, ignore_errors=True)
 
 
+# ---------- helpers for the automatic fixes ----------
+RETIRED_H = "## Retired jobs"
+RETIRED_MARK = " (retired job)"
+GONE_MARK = " (no longer installed)"
+NOENV_MARK = " (not in .env)"
+VIP_H = "## VIP senders (mirrored from email-gmail-triage)"
+MANY = 5    # more removals/unlinks than this in one run looks like broken input: reported, not applied
+_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+_UPPER = {"sg", "cc", "lta", "ai", "llm", "api", "pdf"}
+_LINK = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
+
+
+def _today():
+    return datetime.datetime.now().strftime("%Y-%m-%d")
+
+
+def _norm(s):
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFC", str(s)).lower())
+
+
+def _near(s):
+    """Same note name bar case, spaces, hyphens and underscores ("C" is not "C++")."""
+    return re.sub(r"[\s_-]+", "", unicodedata.normalize("NFC", str(s)).lower())
+
+
+def _read_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _plain(s, limit=240):
+    """One clean sentence: no links, backticks or line breaks that another check would read as a claim."""
+    s = re.sub(r"\[\[|\]\]|`|~/", "", re.sub(r"\s+", " ", str(s or ""))).strip()
+    first = re.split(r"(?<=[.!?])\s", s)[0]
+    return first if len(first) <= limit else first[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def _edit(fn):
+    """A fix computed on the note's CURRENT text: fn(lines) -> new lines, or None if the target has gone."""
+    def run(text):
+        out = None if text is None else fn(text.split("\n"))
+        return None if out is None else "\n".join(out)
+    return run
+
+
+def _swap_line(old, new):
+    return _edit(lambda ls: [new if l == old else l for l in ls] if old in ls else None)
+
+
+def _swap_text(old, new):
+    return lambda text: text.replace(old, new, 1) if text and old in text else None
+
+
+def _append_to_section(heading, line, before="## Related"):
+    """Add `line` at the end of the section starting with `heading`, creating the section if needed."""
+    def fn(ls):
+        if line in ls:
+            return None
+        i = next((n for n, l in enumerate(ls) if l.startswith(heading)), None)
+        if i is None:
+            j = next((n for n, l in enumerate(ls) if l.startswith(before)), len(ls))
+            add_lines = ["", heading, line]
+        else:
+            j = next((n for n in range(i + 1, len(ls)) if ls[n].startswith("## ")), len(ls))
+            add_lines = [line]
+        while j and not ls[j - 1].strip() and j - 1 != i:
+            j -= 1
+        return ls[:j] + add_lines + ls[j:]
+    return _edit(fn)
+
+
+def _title_of(bullet):
+    m = re.search(r"\[\[([^\]\|#]+)", bullet)
+    return m.group(1).strip() if m else ""
+
+
+def _block_end(ls, n):
+    """One past the bullet at `n` and the indented lines that belong to it."""
+    k = n + 1
+    while k < len(ls) and ls[k][:1] in (" ", "\t") and ls[k].strip():
+        k += 1
+    return k
+
+
+def _insert_bullet(ls, heading, block):
+    """`ls` with a `- [[X]]` bullet (and its sub-lines) placed alphabetically under `heading`."""
+    i = next((n for n, l in enumerate(ls) if l.startswith(heading)), None)
+    if i is None:
+        return None
+    j = next((n for n in range(i + 1, len(ls)) if ls[n].startswith("## ")), len(ls))
+    bullets = [n for n in range(i + 1, j) if ls[n].startswith("- [[")]
+    at = next((n for n in bullets if _title_of(ls[n]).lower() > _title_of(block[0]).lower()),
+              _block_end(ls, bullets[-1]) if bullets else i + 1)
+    return ls[:at] + block + ls[at:]
+
+
+def _mask(text, inline=True):
+    """`text` with code blanked, offsets unchanged: fences (indented or unclosed too), 4-space
+    blocks and, with inline=True, `spans`. Nothing inside code is ever checked or edited."""
+    blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))
+    body = re.sub(r"(?ms)^[ \t]*(`{3,})[^`\n]*$.*?(?:^[ \t]*\1`*[ \t]*$|\Z)", blank, text)
+    body = re.sub(r"(?ms)^[ \t]*(~{3,})[^\n]*$.*?(?:^[ \t]*\1~*[ \t]*$|\Z)", blank, body)
+    out, col, gap, block = [], 0, True, False          # col: content column of the open list item
+    for line in body.split("\n"):
+        if not line.strip():
+            gap = True
+            out.append(line)
+            continue
+        depth = len(line[:len(line) - len(line.lstrip())].expandtabs(4))
+        item = re.match(r"\s*(?:[-*+]|\d+[.)])\s+", line)
+        if item and (col or depth < 4):
+            col, block = len(item.group(0).expandtabs(4)), False
+        elif depth >= col + 4 and (gap or block):
+            block, line = True, " " * len(line)
+        else:
+            block = False
+            if not depth:
+                col = 0
+        gap = bool(re.match(r"\s{0,3}#{1,6}\s", line))           # code may follow a heading directly
+        out.append(line)
+    body = "\n".join(out)
+    return re.sub(r"(`+)[^\n]*?\1", blank, body) if inline else body
+
+
+def _unlistable(root):
+    """True if part of the tree can't be listed: what looks missing there may only be unreadable."""
+    bad = []
+    for _ in os.walk(root, onerror=bad.append):
+        pass
+    return bool(bad)
+
+
+# What records the past is never brought up to date. Three strengths:
+#   record — a dated entry or history section: not edited, not reported
+#   _PAST  — the sentence says so itself ("was 07:00"): not edited, not reported
+#   hedged — might not state a current fact ("until …", "proposed", UTC): never edited, but reported
+_DATE_LED = re.compile(r"^\s*(?:[-*|]\s*)?\**\d{2,4}-\d{2}")
+_PAST_WORDS = r"was|were|originally|previously|formerly|used to"
+_ARROW = r"(?:\d:\d\d|[\d*]`)\**\s*(?:→|->|=>|⇒)\s*\**(?:\d{1,2}:\d\d|`[\d*])"      # "06:00 → 07:25"
+_PAST = re.compile(r"(?i)\b(?:%s)\b|%s" % (_PAST_WORDS, _ARROW))
+_HEDGE_WORDS = re.compile(r"(?i)\b(?:%s|until|old|proposed?|planned|plan to|do not|don't|not applied|not yet|no longer|stopped|moved|changed"
+                          r"|switched|rescheduled|rollback|incident|replaced|retired|disabled|earlier|previous|ran|failed|succeeded|skipped|missed"
+                          r"|last (?:good |successful )?(?:run|ran|fired|success|failure))\b" % _PAST_WORDS)
+_SHIFTED = re.compile(r"(?i:\b(?:UTC|GMT|PST|PDT|EST|EDT|JST|HKT|IST)\b)|%s" % _ARROW)   # another zone, or a change record
+_HEDGED = re.compile("%s|%s" % (_HEDGE_WORDS.pattern.replace("(?i)", "(?i:", 1) + ")", _SHIFTED.pattern))
+_SKILL_PAST = re.compile(r"(?i)\b(?:%s|released|moved off)\b" % _PAST_WORDS)
+_MONTHS = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+_DATE = r"(?:\d{4}-\d{2}(?:-\d{2})?|\d{1,2}(?:st|nd|rd|th)? %s\b|\b%s \d{1,4}\b)" % (_MONTHS, _MONTHS)
+# a section (never the note's "# Title") that records the past: dated, or named for it
+_RECORD_HEAD = re.compile(r"(?i)^#{2,6}(?:.*%s|[^\w\n]*(?:history|change ?log|archived?|retired|previous|old)\b"
+                          r"|.*\b(?:history|change ?log|archive)\s*(?:\([^()]*\))?\s*$)" % _DATE)
+# a parent bullet that makes what is nested under it a record
+_RECORD_ITEM = re.compile(r"(?i)%s|^\s*(?:[-*+]|\d+[.)])\s+\**(?:before|old|original|previous|history|changes?)\b" % _DATE)
+# a label before a tag saying it records what was, or what to put back ("Before:", "To revert:")
+_LEAD_LABEL = re.compile(r"(?i)^\s*(?:(?:[-*+]|\d+[.)])\s+)?\**(?:before|original(?:ly)?|initial(?:ly)?|(?:to )?revert|added|removed)\b[^:`]{0,20}:")
+
+
+def _sentence(line, pos):
+    """The sentence of `line` that holds position `pos`."""
+    start = 0
+    for m in re.finditer(r"(?<=[.!?;])\s+", line):
+        if m.start() >= pos:
+            return line[start:m.start()]
+        start = m.end()
+    return line[start:]
+
+
+def _past(line, pos):
+    """The words leading up to `pos` say it is history ("originally ran …")."""
+    return bool(_PAST.search(re.split(r"(?<=[.!?;])\s+", line[:pos])[-1]))
+
+
+def _hedged(line, pos, end):
+    """The claim at line[pos:end] may not be a current fact. Words count when they lead up to it or follow
+    it directly: "…(`0 9 * * *`, both cards) - never run manually" still states the schedule, and a
+    "(was 06:00)" aside doesn't count."""
+    sentence = _sentence(line, pos)
+    lead = re.split(r"(?<=[.!?;])\s+", line[:pos])[-1]
+    tail = re.split(r"[,;]|\s[-–—]\s|(?<=[.!?])\s", re.sub(r"^\s*[-–—,;:.]+\s*", "", line[end:]))[0]
+    near = re.sub(r"\([^()]*\b(?:%s|moved from)\b[^()]*\)" % _PAST_WORDS, "", lead + "\0" + tail)
+    return bool(_SHIFTED.search(sentence) or re.search("(?i)" + _DATE, sentence) or _HEDGE_WORDS.search(near))
+
+
+def _past_skill(line, pos, end):
+    """Is the skill reference at `pos` a record? Judged by the sentence leading up to it: "when a skill
+    was last used. Skill: `path` (v1.1.0)" is a current claim."""
+    lead = re.split(r"(?<=[.!?;])\s+", line[:pos])[-1].replace("Retired skill", "")
+    return bool(_DATE_LED.match(line) or _SKILL_PAST.search(lead) or re.match(r"`?\s*(?:was|were)\b", line[end:]))
+
+
+def _record_lines(rel, lines):
+    """Numbers of the lines in a dated note or a history/dated section, and dated lines."""
+    if re.search(r"(?i)\d{4}-\d{2}-\d{2}[^/]*$|(?:^|/)(?:journal|daily(?: notes?)?)/|(?:change ?log|history)[^/]*\.md$", rel):
+        return set(range(len(lines)))
+    out, stack, parents = set(), [], []
+    heads = _mask("\n".join(lines), inline=False).split("\n")          # "# tail the log" in code is no heading
+    for n, line in enumerate(lines):
+        h = re.match(r"(#{1,6})\s", heads[n])
+        if h:
+            stack = [s for s in stack if s[0] < len(h.group(1))] + [(len(h.group(1)), bool(_RECORD_HEAD.match(line)))]
+        depth = len(line[:len(line) - len(line.lstrip())].expandtabs(4))
+        if line.strip():
+            parents = [p for p in parents if p[0] < depth]
+        if _DATE_LED.match(line) or any(r for _, r in stack) or any(r for _, r in parents):
+            out.add(n)
+        if re.match(r"\s*(?:[-*+]|\d+[.)])\s", line):
+            parents.append((depth, bool(_RECORD_ITEM.search(line))))
+    return out
+
+
+# The only words allowed between a job id and a time/expr for it to count as that job's schedule.
+_SCHED_WORDS = (r"(?:\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?s?\b"
+                r"|\b(?:daily|weekly|monthly|every|other|day|weekdays?|SGT|at|cron|job|runs|fires|scheduled|schedule"
+                r"|expr|expression|is|posts|sends|starts|daytime|overnight)\b"
+                r"|`(?:no_agent|[\w.-]+\.(?:py|sh))`|\d{1,2}(?:st|nd|rd|th)\b|\d{1,2}:\d{2}|[\s,/&*+()–—\-:])*?")
+_CLOCK = r"(?<![\d:])(\d{1,2}:\d{2})(?![\d:]|\s*[ap]\.?m\b)"
+_CELL_WORDS = re.compile(
+    r"(?i)(?:\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?s?\b"
+    r"|\b(?:daily|weekly|monthly|hourly|every|other|days?|weekdays?|hours?|mins?|minutes?|morning|afternoon|evening|night|noon|midnight"
+    r"|SGT|cron|at|on|the|and|or|then|retry|runs?|fires?|cadence)\b|\b24/7\b|\d{1,2}(?:st|nd|rd|th)\b"
+    r"|\d{1,2}(?:[:.]\d{2})?\s*[ap]\.?m\b|\d{1,2}:\d{2}|:\d{2}\b|\d{1,2}\.\d{2}\b|\d{1,2}\s*[-–]\s*\d{1,2}\b|\d{1,2}h\b|[\s,/&*+()–—\-:.])*")
+
+
+def _quiet_spans(line, keep):
+    """`line` with every backtick span except those in `keep` blanked (offsets unchanged)."""
+    fine = re.compile(r"`(?:no_agent|[\w.-]+\.(?:py|sh))`")
+    return re.sub(r"`[^`]*`", lambda m: m.group(0) if m.group(0) in keep or fine.fullmatch(m.group(0))
+                  else " " * len(m.group(0)), line)
+
+
+def _claimed_times(line, jid):
+    """(start, end) of every time this line states as job `jid`'s schedule: "`id` … 07:25" through
+    schedule words, or "Sun 09:00 (cron `id`)". "Posted by 09:00, `id` is stuck" is neither."""
+    ref = "`%s`" % jid
+    body = _quiet_spans(line, (ref,))
+    pats = (re.escape(ref) + _SCHED_WORDS + _CLOCK,
+            _CLOCK + r"(?:\s*SGT)?\**\s*[,(]\s*(?:cron|job)\s+" + re.escape(ref))
+    return sorted({m.span(1) for pat in pats for m in re.finditer(pat, body)})
+
+
+_TAG_END = r"(?=\s*(?:$|[.;,+]|[-–—]\s|->|→))"      # a tag closes its phrase
+
+
+def _reference_tags(line, jid):
+    """(start, end) of the compact references on `line` that state job `jid`'s schedule:
+        `id` - `expr` (Tue 07:25)          `id` (daytime `expr`, Fri 20:00)
+        `id`, `no_agent`, **27th 09:30 SGT** (`expr`)
+        (Sun 09:00, cron `id`)             21:00 (cron `id`)
+    Only these are ever edited. A sentence that merely puts a time or an expr near the id
+    ("we stopped running `id` at 06:00") is none of them."""
+    ref = re.escape("`%s`" % jid)
+    expr = r"`(?:@\w+|[-0-9A-Za-z*,/]+(?: [-0-9A-Za-z*,/]+){4})`"
+    shapes = (ref + r"\s*[-–—]\s*" + expr + r"(?:\s*\([^()`]*\))?",
+              ref + r"\s*\(\s*(?:(?:daytime|overnight|morning|evening|night)\s+)?" + expr + r"(?:,[^()]*)?\)",
+              ref + r"(?:,\s*`no_agent`)?,\s*\*\*[^*`]{0,30}\*\*\s*\(" + expr + r"\)",
+              r"\((?:[^()`]*,\s*)?(?:cron|job)\s+" + ref + r"(?:,(?:\s*`[^`]*`\s*|[^()`,]*))*\)",
+              r"(?<![\d:])\d{1,2}:\d{2}(?:\s*SGT)?\s*\((?:cron|job)\s+" + ref + r"\)")
+    return sorted({m.span() for s in shapes for m in re.finditer(s + _TAG_END, line)})
+
+
+_DAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?s?"
+_ORD = r"\d{1,2}(?:st|nd|rd|th)"
+# one plain statement of a schedule: "Tue/Wed/Thu 07:25", "Mon-Wed 22:00", "27th 09:30", "daily 07:30", "18:00"
+_PHRASE = re.compile(r"(?i)(?:\b(daily|weekdays|%s(?:\s*[-–/,&]\s*%s)*|%s(?:\s*[-–]\s*%s)?)\s+)?(?<![\d:])(\d{1,2}:\d{2})(?![\d:]|\s*[ap]\.?m\b)"
+                     % (_DAY, _DAY, _ORD, _ORD))
+# anything else that speaks of when: if a tag has some, its words are not ours to edit
+_OTHER_WHEN = re.compile(r"(?i)\d|\b%s\b|\b(?:daily|weekly|monthly|hourly|yearly|every|each|other|alternate|weekdays?|weekends?"
+                         r"|noon|midnight|[ap]\.?m|starts?|ends?|was|until|since|before|after)\b" % _DAY)
+
+
+def _expr_days(expr):
+    f = (_cron_norm(str(expr or "")) or "").split()
+    if len(f) != 5:
+        return None
+    one = lambda x, dow: "*" if x == "*" else (_field_set(x, dow) or x)
+    return one(f[2], False), f[3], one(f[4], True)
+
+
+def _spec_days(spec):
+    s = spec.lower()
+    if s == "daily":
+        return "*", "*", "*"
+    if s == "weekdays":
+        return "*", "*", frozenset(range(1, 6))
+    nums = [int(x) for x in re.findall(r"(\d{1,2})(?:st|nd|rd|th)", s)]
+    if nums:
+        return frozenset(range(nums[0], nums[-1] + 1) if len(nums) == 2 and re.search(r"[-–]", s) else nums), "*", "*"
+    days, ranging = [], False
+    for m in re.finditer(r"(sun|mon|tue|wed|thu|fri|sat)[a-z]*|([-–])", s):
+        if m.group(2):
+            ranging = True
+            continue
+        d = [x.lower() for x in _DAYS].index(m.group(1))
+        k = days[-1] if ranging and days else d
+        while k != d:
+            k = (k + 1) % 7
+            days.append(k)
+        if not (ranging and days and days[-1] == d):
+            days.append(d)
+        ranging = False
+    return "*", "*", frozenset(days)
+
+
+def _update_tag(tag, expr, old):
+    """`tag` brought from one of the `old` exprs to `expr`, else None (left for review). Its words are
+    edited only when they are exactly one plain form of the old schedule."""
+    exprs = [t for t in re.findall(r"`([^`]+)`", tag) if _cron_norm(t)]
+    words = re.sub(r"`[^`]*`", lambda m: " " * len(m.group(0)), tag)           # same offsets as `tag`
+    words = re.sub(r"(?i)(?<=[,;(])\s*(?:%s|moved from)\b[^,;()]*" % _PAST_WORDS, lambda m: " " * len(m.group(0)), words)
+    hits = list(_PHRASE.finditer(words))
+    if len(exprs) > 1 or len(hits) > 1 or _OTHER_WHEN.search(_PHRASE.sub(" ", words)):
+        return None
+    if exprs and not any(_cron_equal(exprs[0], o) for o in old):
+        return None
+    out = tag
+    if hits:
+        m, want = hits[0], _expr_hm(expr)
+        spec, hm = m.group(1), _hm_tokens(m.group(2))
+        was = [o for o in (exprs or old)
+               if hm and _expr_hm(o) == hm[0] and (not spec or _spec_days(spec) == _expr_days(o))]
+        if not (was and want):
+            return None
+        if _expr_days(was[-1]) == _expr_days(expr):
+            out = tag[:m.start(2)] + "%02d:%02d" % want + tag[m.end(2):]
+        elif spec and _gloss(expr):
+            out = tag[:m.start(1)] + _gloss(expr) + tag[m.end(2):]
+        elif exprs and not spec:                                  # "(18:00)" beside the expr names no days
+            out = tag[:m.start(2)] + "%02d:%02d" % want + tag[m.end(2):]
+        else:                                                     # "21:00 (cron `id`)": the sentence may name the days
+            return None
+    elif not exprs:
+        return None
+    return out.replace("`%s`" % exprs[0], "`%s`" % expr, 1) if exprs else out
+
+
+def _seen_schedules():
+    """{job id: every cron expr an earlier audit run saw on it} — what a stale note may still quote."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f).get("schedules")
+        return {k: [str(e) for e in v] for k, v in d.items() if isinstance(v, list)} if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _retired_span(ls):
+    i = next((n for n, l in enumerate(ls) if l.strip() == RETIRED_H), None)
+    if i is None:
+        return range(0)
+    return range(i, next((n for n in range(i + 1, len(ls)) if ls[n].startswith("## ")), len(ls)))
+
+
+def _retired_rows(ls):
+    inside = {ls[n] for n in _retired_span(ls)}
+    return [r for r in _job_rows(ls) if r[0] in inside]
+
+
+def _ordinal(n):
+    return "%d%s" % (n, "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th"))
+
+
+def _gloss(expr):
+    """Plain words for a cron expr ("Tue/Wed/Thu 07:25"), or "" when there is no short honest way to say it."""
+    f = (_cron_norm(str(expr or "")) or "").split()
+    if len(f) != 5 or f[3] != "*":
+        return ""
+    mi, hr, dom, _, dow = f
+    if hr == "*" and dom == "*" and dow == "*":
+        if mi == "0":
+            return "every hour"
+        if re.fullmatch(r"\*/\d{1,2}", mi):
+            return "every %d min" % int(mi[2:])
+        return "every hour at minute %d" % int(mi) if re.fullmatch(r"\d{1,2}", mi) else ""
+    if not (re.fullmatch(r"\d{1,2}", mi) and int(mi) < 60):
+        return ""
+    if dom == "*" and dow == "*":
+        m = re.fullmatch(r"\*/(\d{1,2})", hr)
+        if m:
+            return "every %dh" % int(m.group(1))
+        m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", hr)
+        if m and int(m.group(1)) < int(m.group(2)) < 24:
+            return "hourly %02d:%02d–%02d:%02d" % (int(m.group(1)), int(mi), int(m.group(2)), int(mi))
+    if not re.fullmatch(r"\d{1,2}(,\d{1,2})*", hr):
+        return ""
+    hours = [int(h) for h in hr.split(",")]
+    if max(hours) > 23:
+        return ""
+    times = ", ".join("%02d:%02d" % (h, int(mi)) for h in hours)
+    if dom == "*" and dow == "*":
+        return "daily " + times
+    if dom == "*":
+        s = _field_set(dow, True)
+        if not s or max(s) > 6:
+            return ""
+        order = sorted((d - 1) % 7 for d in s)                  # Mon=0 .. Sun=6
+        names = [_DAYS[(d + 1) % 7] for d in order]
+        run = len(order) > 3 and order[-1] - order[0] == len(order) - 1
+        return "%s %s" % ("%s-%s" % (names[0], names[-1]) if run else "/".join(names), times)
+    if dow == "*":
+        s = _field_set(dom)
+        if not s or min(s) < 1 or max(s) > 31:
+            return ""
+        d = sorted(s)
+        if len(d) > 2 and d[-1] - d[0] == len(d) - 1:
+            return "%s–%s %s" % (_ordinal(d[0]), _ordinal(d[-1]), times)
+        return "%s %s" % (", ".join(map(_ordinal, d)), times)
+    return ""
+
+
+_REMARK = re.compile(r"(?i)\b(?:was|previously|formerly|originally|moved|since|until|till|by|before|after|window|starts?|ends?"
+                     r"|finish(?:es)?|done|lands|arrives|deadline|cut-?off|timeout|feeds?|ready)\b|\b(?:UTC|GMT|PST|PDT|EST|EDT|JST|HKT|IST)\b")
+
+
+def _split_remark(cell):
+    """(schedule part, hand-written remark after ";" or " — "). The remark is kept exactly as it is.
+    A separator only starts a remark when the schedule is already stated before it and what follows
+    is not more schedule ("`30 7 * * *` — daily 07:30" is all schedule)."""
+    for m in re.finditer(r"\s*;|\s+—\s", cell):
+        head, tail = cell[:m.start()], cell[m.end():]
+        stated = _hm_tokens(head) or any(_cron_norm(t) for t in re.findall(r"`([^`]+)`", head))
+        more = any(_cron_norm(t) for t in re.findall(r"`([^`]+)`", tail)) or (
+            tail.strip() and _CELL_WORDS.fullmatch(tail))
+        if stated and not more:
+            return head, cell[m.start():]
+    return cell, ""
+
+
+def _schedule_cell(job, old=""):
+    """A whole Routines schedule cell written from jobs.json, keeping hand remarks."""
+    expr = str(job.get("expr") or "")
+    if expr:
+        g = _gloss(expr)
+        core = "%s (`%s`)" % (g, expr) if g else "`%s`" % expr
+    else:
+        core = _plain(job.get("display") or job.get("kind") or "on demand", 60).replace("|", "/")
+    main, remark = _split_remark(old)
+    kept = [p for p in re.findall(r"\([^()`]*\)", main)
+            if _REMARK.search(p) or not (_hm_tokens(p) or _CELL_WORDS.fullmatch(p[1:-1]))]
+    extra = []                      # hand wording between commas survives a rewrite, or there is no rewrite
+    first, *after = re.split(r"[,;]", re.sub(r"`[^`]*`|\([^()]*\)", "", main))
+    if not _CELL_WORDS.fullmatch(re.sub(r"\bwas\b", "", first)):
+        return None
+    for c in after:
+        c = c.strip()
+        if not c or (_CELL_WORDS.fullmatch(c) and not _REMARK.search(c)):
+            continue
+        if not (_REMARK.search(c) or not re.search(r"\d", c)):
+            return None
+        extra.append(c)
+    return " %s%s%s " % (" ".join([core] + kept), "".join(", " + c for c in extra), remark.rstrip())
+
+
+def _skill_label(job):
+    """The note link (or skill name) for a new Routines row."""
+    script = os.path.basename(str(job.get("script") or ""))
+    inv = gt_skills()
+    dirs = [d for d in inv if script and os.path.exists(os.path.join(INSTALL, d, "scripts", script))]
+    if script and not dirs:
+        mention = re.compile(r"(?<![\w.-])%s(?![\w-])" % re.escape(script))
+        hits = [d for d in inv if mention.search(_read_file(os.path.join(INSTALL, d, "SKILL.md")))]
+        dirs = hits if len(hits) == 1 else []
+    notes = {r: t for r, t in all_notes().items()
+             if os.path.dirname(r) == os.path.join("Hermes Agent", "Skills") and os.path.basename(r) != "Skills MOC.md"}
+    title = lambda r: "[[%s]]" % os.path.basename(r)[:-3]
+    if not dirs:
+        hits = [r for r, t in notes.items() if script and script in t]
+        if len(hits) == 1:
+            return title(hits[0])
+        dirs = [d for d in inv if os.path.basename(d) in (job.get("skills") or [])]
+    for d in dirs:
+        ref = re.compile(r"~/\.hermes/skills/%s(?![\w-])" % re.escape(d))
+        for r, t in notes.items():
+            if ref.search(t):
+                return title(r)
+    return os.path.basename(dirs[0]) if dirs else "—"
+
+
+def _job_row(job, col, width, routines):
+    """A complete Routines row for `job`, in the table's own column order."""
+    deliver, label = str(job.get("deliver") or ""), _skill_label(job)
+    if deliver.startswith("discord:"):
+        ch = deliver.split(":")[1]
+        short = "→ Discord %s" % ch[-3:]          # the table's shorthand for the home channel
+        label += " " + (short if ch == gt_env_value("DISCORD_HOME_CHANNEL") and short in routines else "→ Discord %s" % ch)
+    elif deliver and deliver != "local":
+        label += " → " + _plain(deliver, 60)
+    name = _plain(job.get("name") or job["id"], 80).replace("|", "\\|")
+    values = {"id": "`%s`" % job["id"], "name": name + (" **[PAUSED]**" if job["paused"] else ""),
+              "schedule": _schedule_cell(job).strip(),
+              "script": os.path.basename(str(job.get("script") or "")).replace("|", "\\|"),
+              "label": label.replace("|", "\\|")}
+    cells = [""] * width
+    for key, i in col.items():
+        cells[i] = " %s " % values[key]
+    return "|".join(cells)
+
+
+def _row_id(line):
+    m = re.match(r"\|\s*`([0-9a-f]{6,})`\s*\|", line)
+    return m.group(1) if m else None
+
+
+def _live_rows(lines, byid):
+    """Rows of the tables that list at least one current job. A table listing none is a record (a
+    hand-kept "retired" table), as is anything under "Retired jobs". If no table lists a current job,
+    all rows."""
+    table, table_of = None, {}
+    skip = {lines[n] for n in set(_retired_span(lines)) | _record_lines("Routines.md", lines)}
+    rows = [r for r in _job_rows(lines) if r[0] not in skip]
+    for i, l in enumerate(lines):
+        if "|" in l and _DELIM.fullmatch(l):
+            table = i
+        elif _row_id(l):
+            table_of.setdefault(l, table)
+    live = {table_of.get(r[0]) for r in rows if _row_id(r[0]) in byid}
+    return [r for r in rows if not live or table_of.get(r[0]) in live]
+
+
+def _add_row(row, jid, byid):
+    def fn(ls):
+        rows = _live_rows(ls, byid)
+        if not rows or any(_row_id(r[0]) == jid for r in rows):
+            return None
+        kept = next((r[0] for r in _retired_rows(ls) if _row_id(r[0]) == jid and r[1:] == rows[-1][1:]), None)
+        if kept:                                  # the job is back: so is its row, as it was written
+            ls = list(ls)
+            ls.remove(kept)
+        at = max(n for n, l in enumerate(ls) if l == rows[-1][0])
+        return ls[:at + 1] + [kept or row] + ls[at + 1:]
+    return _edit(fn)
+
+
+def _retire_row(line):
+    """Move the whole row, untouched, into a table under "Retired jobs"."""
+    def fn(ls):
+        if line not in ls:
+            return None
+        k = ls.index(line)
+        d = next((n for n in range(k, 0, -1) if "|" in ls[n] and _DELIM.fullmatch(ls[n])), None)
+        if d is None:
+            return None
+        head, ls = [ls[d - 1], ls[d]], ls[:k] + ls[k + 1:]
+        span = _retired_span(ls)
+        if span:
+            j, add_lines = span.stop, [line]
+            while j > span.start + 1 and not ls[j - 1].strip():
+                j -= 1
+            last = next((n for n in range(j - 1, span.start, -1) if "|" in ls[n] and _DELIM.fullmatch(ls[n])), None)
+            joins = ls[j - 1].lstrip().startswith("|") and last is not None and _cells(ls[last - 1].strip()) == _cells(head[0].strip())
+            if not joins:                                # never into a table of another shape
+                add_lines = [""] + head + add_lines
+        else:
+            j = next((n for n, l in enumerate(ls) if l.startswith("## Related")), len(ls))
+            while j and not ls[j - 1].strip():
+                j -= 1
+            add_lines = ["", RETIRED_H] + head + [line]
+        return ls[:j] + add_lines + ls[j:]
+    return _edit(fn)
+
+
+def _was_job(jid):
+    """Something on disk says this id was a cron job (so it isn't, say, a commit hash)."""
+    return (jid in _seen_schedules() or os.path.isdir(os.path.join(CRON_OUT, jid)) or bool(glob.glob(os.path.join(glob.escape(ORPHAN_TRASH), "*", jid)))
+            or any(_row_id(r[0]) == jid for r in _retired_rows(_read_file(os.path.join(HA, "Routines.md")).split("\n"))))
+
+
+def _prose_links(text):
+    """(start, end, inner text, target) for every [[link]] that isn't inside code."""
+    for m in _LINK.finditer(_mask(text)):                                 # same offsets as `text`
+        if m.group(1)[:1].isspace():
+            continue                                                      # shell: [[ -n "$x" ]]
+        tgt = re.split(r"\\?\|", m.group(1))[0].split("#")[0].strip().rstrip("\\").strip()
+        yield m.start(), m.end(), text[m.start(1):m.end(1)], tgt
+
+
+def _relink(target, new):
+    """Point every [[target]] at note `new`, or (new=None) turn it into plain text. Any #heading stays."""
+    def run(text):
+        if text is None:
+            return None
+        out = text
+        for s, e, raw, tgt in reversed(list(_prose_links(text))):
+            if tgt != target:
+                continue
+            m = re.search(r"\\?\|", raw)
+            full = (raw[:m.start()] if m else raw).strip()
+            suffix = full[full.index("#"):] if "#" in full else ""
+            alias = raw[m.end():] if m else full.split("/")[-1]
+            if new and not m:
+                alias = tgt.split("/")[-1]
+            in_table = text[text.rfind("\n", 0, s) + 1:s].lstrip().startswith("|")
+            sep = m.group(0) if m else ("\\|" if in_table else "|")
+            out = out[:s] + ("[[%s%s%s%s]]" % (new, suffix, sep, alias) if new else alias) + out[e:]
+        return out if out != text else None
+    return run
+
+
 # ---------- checks ----------
 def check_models():
     rel = "Hermes Agent/Operations.md"
@@ -397,18 +1011,34 @@ def check_models():
     # backticked label) so a mid-sentence mention of `default`/`fallback`/`pro`
     # elsewhere in the note can't be picked as the edit target. The line-prefix is
     # captured in group 1 so the replacement (group1+truth+group3) preserves it.
-    specs = [("default", gm["default"], r"(?m)(^[\t *-]*`default`[^\n]*?\*\*`)([^`]+)(`\*\*)"),
-             ("fallback", gm["fallback"], r"(?m)(^[\t *-]*`fallback`[^\n]*?\*\*`)([^`]+)(`\*\*)"),
-             ("pro profile", gm["profiles"].get("pro"), r"(?m)(^[\t *-]*`pro`[^\n]*?: `)([^`]+)(`)")]
-    for label, truth, pat in specs:
+    specs = [("default", gm["default"], "default", r"\*\*`([^`]+)`\*\*", "**`%s`**"),
+             ("fallback", gm["fallback"], "fallback", r"\*\*`([^`]+)`\*\*", "**`%s`**"),
+             ("pro profile", gm["profiles"].get("pro"), "pro", r": `([^`]+)`", ": `%s`")]
+    for label, truth, key, pat, shape in specs:
         if not truth:
             continue
-        m = re.search(pat, text)
-        if not m:
-            add("models", "review", rel, "could not find the `%s` model line in the expected format — not verified (actual '%s')" % (label.split()[0], truth))
-        elif m.group(2) != truth:
-            old, new = m.group(0), m.group(1) + truth + m.group(3)
-            add("models", "auto", rel, "%s: note says '%s', actual '%s'" % (label, m.group(2), truth), (rel, old, new))
+        # anchored to the START of a definition line, so a mid-sentence mention is never edited
+        m = re.search(r"(?m)^[\t *-]*`%s`[^\n]*$" % key, text)
+        found = re.findall(pat, m.group(0)) if m else []
+        if key == "pro" and m:            # "`pro` (alias: `p`): `model` (fallback: `x`)": the one after the label
+            own = re.match(r"[\t *-]*`pro`(?:[^:`()]|\([^)]*\))*:\s*\**`([^`\s]+)`", m.group(0))
+            found = [own.group(1)] if own else []
+        if not found:
+            add("models", "review", rel, "could not find the `%s` model line in the expected format — not verified (actual '%s')" % (key, truth))
+        elif truth not in found:
+            if len(found) > 1 and key != "pro":
+                add("models", "review", rel, "the `%s` line names several models and none is '%s'" % (key, truth))
+                continue
+            line, old = m.group(0), found[-1]
+            if key == "pro" and "`%s`" % truth in line:     # "`a` → `b`", "`provider` · `model`": not ours to guess
+                add("models", "review", rel, "the `pro` line names '%s' but also '%s' — not changed" % (old, truth))
+                continue
+            if key == "pro":
+                head, tail = line[:own.start(1) - 1], line[own.end(1) + 1:]
+                shape = "`%s`"
+            else:
+                head, _, tail = line.rpartition(shape % old)
+            add("models", "auto", rel, "%s: note says '%s', actual '%s'" % (label, old, truth), (rel, _swap_line(line, head + shape % truth + tail)))
 
 
 def check_curator():
@@ -463,20 +1093,18 @@ def _hm_tokens(text):
     return out
 
 
-def _fix_hm(cell, want):
-    """Rewrite the ONE valid 24h HH:MM outside backtick spans to `want`, by its exact span.
-    Returns the new cell, or None when there isn't exactly one such time, it is written
-    with am/pm, or the result doesn't re-read as exactly [want] (never guess)."""
+def _fix_hm(cell, want, old):
+    """Rewrite the ONE 24h HH:MM outside backtick spans that reads `old` to `want`, by its exact span.
+    Returns the new cell, or None when there isn't exactly one such time (never guess)."""
     parts = re.split(r"(`[^`]*`)", cell)
     hits = [(i, m) for i, part in enumerate(parts) if not part.startswith("`")
-            for m in _HM_RE.finditer(part) if int(m.group(1)) < 24 and int(m.group(2)) < 60
+            for m in _HM_RE.finditer(part) if (int(m.group(1)), int(m.group(2))) == old
             and not re.match(r"\s*[ap]\.?m\b", part[m.end():], re.I)]
     if len(hits) != 1:
         return None
     i, m = hits[0]
     parts[i] = parts[i][:m.start()] + "%02d:%02d" % want + parts[i][m.end():]
-    new = "".join(parts)
-    return new if _hm_tokens(re.sub(r"`[^`]*`", "", new)) == [want] else None
+    return "".join(parts)
 
 
 def _cron_tokens(text):
@@ -549,8 +1177,12 @@ def _header_cols(l):
     col = {}
     for j, c in enumerate(hdr):
         for key in ("id", "name", "schedule", "script"):
-            if key not in col and (c == key or (key in ("schedule", "script") and c.startswith(key))):
+            if key not in col and (c == key or (key in ("schedule", "script") and re.fullmatch(key + r"\s*\(.*\)", c))):
                 col[key] = j
+    for j, c in enumerate(hdr):
+        if j not in col.values() and re.search(r"\b(?:skill|deliver|delivery|notes?|docs?)\b", c):
+            col["label"] = j
+            break
     return (col, len(hdr)) if {"id", "name", "schedule"} <= set(col) else None
 
 
@@ -597,153 +1229,232 @@ def check_crons():
     if crons is None:
         return
     byid = {c["id"]: c for c in crons}
-    lines = text.splitlines()
+    lines, earlier = text.splitlines(), _seen_schedules()
     canon = re.compile(r"\s*\*\*\[PAUSED\]\*\*", re.I)
     loose = re.compile(r"\s*(?:\*\*\[PAUSED\]\*\*|\[PAUSED\]|\(PAUSED\)|\*\*PAUSED\*\*)", re.I)
-    rows = _job_rows(lines)
+    rows = _live_rows(lines, byid)
     if not rows:
         add("cron", "review", rel, "could not find the jobs table (a header with ID | Name | Schedule columns) — cron rows not checked")
+    split = lambda l: _cells(l if l.rstrip().endswith("|") else l + "|")
+    stale = [r for r in rows if _row_id(r[0]) not in byid]
+    mass = bool(stale) and (not crons or len(stale) > max(3, len(rows) // 4))
+    if mass:
+        add("cron", "review", rel, "%d of %d Routines rows have no job in jobs.json — too many to be real removals, so none were retired (check jobs.json)" % (len(stale), len(rows)))
     documented = set()
+    heading, checked = "", {r[0] for r in rows} | {r[0] for r in _retired_rows(lines)}
+    others = {r[0] for r in _job_rows(lines)} - checked
+    for line in lines:
+        if line.startswith("#"):
+            heading = line
+        elif line in others and not re.search(r"(?i)\b(?:retired|history|removed|old|before|archived?|previous|log|changelog)\b", heading):
+            add("cron", "review", rel, "`%s` is in a jobs table that lists no current job — not checked" % _row_id(line))
     for line, col, width in rows:
-        jid = re.match(r"\|\s*`([0-9a-f]{6,})`\s*\|", line).group(1)
+        jid = _row_id(line)
         documented.add(jid)
         trail = line.rstrip().endswith("|")     # a row may omit the closing pipe (valid markdown)
-        cells = _cells(line if trail else line + "|")
+        cells = split(line)
         name = cells[col["name"]].strip() if len(cells) > col["name"] else ""
         job = byid.get(jid)
         if not job:
-            add("cron", "review", rel, "Routines row `%s` (%s) has no job in jobs.json — deleted on purpose? then drop the row; if not, the job is gone" % (jid, name or "?"))
+            if not mass:
+                label = _plain(canon.sub("", name), 80) or "?"
+                add("cron", "auto", rel, "`%s` (%s) is no longer in jobs.json — row moved to \"Retired jobs\"" % (jid, label),
+                    (rel, _retire_row(line)))
             continue
         if len(cells) != width:
             add("cron", "review", rel, "Routines row `%s` has %d cells but the header has %d (stray `|`?) — row not checked" % (jid, len(cells), width))
             continue
+        unknown = not job["expr"] and not job["kind"]              # no schedule recorded: leave the cell be
         sched_cell = cells[col["schedule"]]
         new_cells, notes = cells[:], []
         # The documented expr: the ONE cron-shaped backticked token in the schedule cell —
-        # daily 07:30 (`30 7 * * *`) or bare. Zero or several candidates ⇒ never edited, so a
-        # decoy backtick span (`after 999de4b21eec`, `backup_hermes.py`) can't be overwritten.
+        # daily 07:30 (`30 7 * * *`) or bare. A decoy backtick span (`after 999de4b21eec`,
+        # `backup_hermes.py`) is never taken for one.
         claimed = raw = None
-        raws = [t for t in re.findall(r"`([^`]+)`", sched_cell) if _cron_norm(t)]
+        main, remark = _split_remark(sched_cell)          # only `main` states the schedule
+        raws = [t for t in re.findall(r"`([^`]+)`", main) if _cron_norm(t)]
         named = [t for t in raws if not re.fullmatch(r"[0-9*,/ -]+", t.strip())]
-        hand = False                                  # True once this cell is sent to review: edit nothing in it
+        bad = False                              # can't be patched in place: rewrite the cell from jobs.json
         if len(raws) > 1 or named:
-            # Several exprs, or a named one (MON-FRI, @daily): compared, never edited.
-            if not all(_cron_equal(t, job["expr"]) for t in raws):
-                add("cron", "review", rel, "`%s` schedule cell has %s (%s) — keep one current expr, `%s`, and fix the row by hand"
-                    % (jid, "%d exprs" % len(raws) if len(raws) > 1 else "a named expr",
-                       ", ".join("`%s`" % t.strip() for t in raws), job["expr"]))
-                hand = True
+            bad = not all(_cron_equal(t, job["expr"]) for t in raws)
         elif raws:
             raw, claimed = raws[0], raws[0].strip()
-        gloss = re.sub(r"`[^`]*`", "", re.sub(r"\(`[^`]*`\)", "", sched_cell))
+        gloss = re.sub(r"`[^`]*`", "", re.sub(r"\(`[^`]*`\)", "", main))
         want = _expr_hm(job["expr"])
-        # The human HH:MM beside the expr is the same fact. The time is fixed with the expr only
-        # in the plain case (one valid 24h time, a job that fires at one time); otherwise the
-        # whole cell goes to review and STAYS there until a human edits it — fixing just the expr
-        # used to leave rows like "07:28 (`25 7 * * 2,3,4`)" that the audit then called clean.
-        cell = sched_cell
+        cell = main
+        bad = bad or (claimed is not None and not job["expr"])
         expr_drift = claimed is not None and bool(job["expr"]) and not _cron_equal(claimed, job["expr"])
         if expr_drift:
-            # Auto-fix only a change whose human copy can be rewritten too: the days unchanged AND
-            # either a fixed time of day both before and after (its HH:MM is rewritten with it), or
-            # only the minute changed. Anything else ("24/7", "08-21", "every 2h", "Sun", "daily",
-            # "1st–5th" around a changed hour or day) would be left contradicting the new expr.
+            # Patch in place only a change whose human copy can be rewritten too: the days unchanged AND
+            # either a fixed time of day both before and after, or only the minute changed. Anything
+            # else would leave words contradicting the new expr, so the whole cell is rewritten.
             old, new = claimed.split(), str(job["expr"]).split()
-            # A time written any other way ("8am", "7.30", ":00", "evening", "on the hour") can't be
-            # rewritten either, so it rules the auto-fix out.
             other_time = re.search(r"\b\d{1,2}\s*[ap]\.?m\b|\b\d{1,2}\.\d{2}\b|(?<![\d:]):\d{2}\b|\b(?:morning|afternoon|evening|night|noon|midnight|on the hour)\b",
                                    re.sub(r"(?<![\d:])\d{1,2}:\d{2}(?![\d:])(\s*[ap]\.?m\b)?", "", gloss), re.I)
             safe = len(new) == 5 and not other_time and _cron_equal(claimed, job["expr"], fields=(2, 3, 4)) and (
                 (_expr_hm(claimed) and want) or (old[1] == new[1] and old[0].isdigit() and new[0].isdigit()))
             if not safe:
-                add("cron", "review", rel, "`%s` schedule cell '%s' doesn't match jobs.json `%s` (the schedule changed) — fix the row by hand"
-                    % (jid, sched_cell.strip(), job["expr"]))
-                expr_drift, hand = False, True      # nothing else in this cell is checked or edited
+                expr_drift, bad = False, True
         if expr_drift:
             cell = cell.replace("`%s`" % raw, "`%s`" % job["expr"], 1)
-        hms = _hm_tokens(gloss)
+        # A time in the cell is the schedule's when its clause is pure schedule wording, or when the job
+        # provably had it. Any other ("feeds the 08:00 digest", a timeout) is not ours to change.
+        old_hms = {_expr_hm(e) for e in earlier.get(jid, []) + ([claimed] if claimed else [])} - {None, want}
+        clauses = [c for c in re.split(r"[,;()]", gloss) if not _REMARK.search(c)]
+        hms = sorted({t for c in clauses for t in _hm_tokens(c) if _CELL_WORDS.fullmatch(c) or t in old_hms})
+        said = [t for c in clauses for t in _hm_tokens(c)]
+        if want and not hms and len(said) == 1 and said[0] != want:       # the only time it gives, and it differs
+            add("cron", "review", rel, "`%s` schedule cell says %02d:%02d; the job runs %02d:%02d" % ((jid,) + said[0] + want))
         time_ok = not hms or bool(want and hms == [want])
         # Rewrite the time only when the cell's ONE expr is (now) right — never next to stale exprs.
-        if not time_ok and want and len(hms) == 1 and raws and not hand:
-            fixed = _fix_hm(cell, want)
+        if not bad and not time_ok and want and len(hms) == 1 and raws:
+            fixed = _fix_hm(cell, want, hms[0])
             if fixed is not None:
                 cell, time_ok = fixed, True
                 notes.append("schedule time %02d:%02d -> %02d:%02d" % (hms[0][0], hms[0][1], want[0], want[1]))
-        if not time_ok and (expr_drift or (want and want not in hms)) and not hand:
-            add("cron", "review", rel, "`%s` schedule cell '%s' doesn't match jobs.json `%s` — fix the row by hand"
-                % (jid, sched_cell.strip(), job["expr"]))
-            cell, notes = sched_cell, []
+        if not time_ok and (expr_drift or (want and want not in hms)):
+            bad = True
+        if _every_hour(job["expr"]) and any(re.search(r"(?<![\d-])\d{1,2}\s*[-–]\s*\d{1,2}(?![\d-])", c) for c in clauses):
+            bad = True                           # "08-21" beside an expr that runs every hour
+        cell += remark
+        if unknown:
+            cell, bad, expr_drift, notes = sched_cell, False, False, []
+        if bad:
+            cell, notes = _schedule_cell(job, sched_cell), []
+            if cell is None:
+                add("cron", "review", rel, "`%s` schedule is now `%s`; the cell '%s' has wording that can't be rewritten safely"
+                    % (jid, job["expr"], sched_cell.strip()))
+                cell = sched_cell
+            elif cell.strip() == sched_cell.strip():
+                add("cron", "review", rel, "`%s` schedule cell '%s' can't be reconciled with jobs.json `%s`" % (jid, sched_cell.strip(), job["expr"]))
+                cell = sched_cell
+            else:
+                notes = ["schedule rewritten from jobs.json (was '%s')" % sched_cell.strip()]
         elif expr_drift:
             notes.insert(0, "schedule expr '%s' -> '%s'" % (claimed, job["expr"]))
         new_cells[col["schedule"]] = cell
-        if _every_hour(job["expr"]) and re.search(r"\b\d{1,2}\s*[-–]\s*\d{1,2}\b", gloss):
-            add("cron", "review", rel, "`%s` schedule gloss '%s' implies an hour-window but expr runs every hour" % (jid, gloss.strip()))
         script = os.path.basename(str(job.get("script") or ""))
-        if script and "script" in col and len(cells) > col["script"]:
+        if script and "script" in col:
             claimed_script = cells[col["script"]].strip().strip("`").strip()
-            if claimed_script and claimed_script != script:
+            if re.fullmatch(r"[\w.-]+\.(?:py|sh)", claimed_script) and claimed_script != script:
+                new_cells[col["script"]] = " %s " % script
+                notes.append("script %s -> %s" % (claimed_script, script))
+            elif claimed_script and script not in claimed_script:           # hand wording: not ours to replace
                 add("cron", "review", rel, "`%s` Script column says `%s` but the job runs `%s`" % (jid, claimed_script, script))
         # Paused-state marker: the canonical bold **[PAUSED]** token in the Name cell. ADD it when
-        # the job is paused (normalising a non-standard [PAUSED]/(PAUSED)/**PAUSED** there instead
-        # of stacking a second one), REMOVE it when the job is active. Any other marker form on an
-        # active job's row is reported, never guessed at; the plain word "paused" is not a marker.
+        # the job is paused (normalising a non-standard [PAUSED]/(PAUSED)/**PAUSED** there), REMOVE
+        # any marker when the job is active. The plain word "paused" is not a marker.
         name_cell = new_cells[col["name"]]
+        trailing = re.compile(r"(?:%s)+\s*$" % loose.pattern, re.I)    # a marker is the LAST thing in the Name cell
         if job["paused"] and not canon.search(name_cell):
-            base = loose.sub("", name_cell).rstrip() if loose.search(name_cell) else name_cell.rstrip()
-            new_cells[col["name"]] = base + " **[PAUSED]** "
+            new_cells[col["name"]] = trailing.sub("", name_cell).rstrip() + " **[PAUSED]** "
             notes.append("add [PAUSED] marker (paused in jobs.json)")
-        elif not job["paused"] and canon.search(name_cell):
-            stripped = canon.sub("", name_cell)
-            new_cells[col["name"]] = stripped if stripped.endswith(" ") else stripped + " "
+        elif not job["paused"] and trailing.search(name_cell):
+            new_cells[col["name"]] = trailing.sub("", name_cell).rstrip() + " "
             notes.append("remove [PAUSED] marker (active in jobs.json)")
-        elif not job["paused"] and loose.search(line):
+        elif not job["paused"] and re.search(r"\[PAUSED\]|\(PAUSED\)|\*\*PAUSED\*\*", line) and not _PAST.search(line):
             add("cron", "review", rel, "`%s` is active in jobs.json but its row still says paused" % jid)
         new_line = "|".join(new_cells)
         if not trail:
             new_line = new_line[:-1]
         if notes and new_line != line:
             # ONE finding per row, so two drifts on the same row can't invalidate each other's anchor.
-            add("cron", "auto", rel, "`%s` %s" % (jid, "; ".join(notes)), (rel, line, new_line))
-    for c in crons:
-        if not c["paused"] and c["id"] not in documented:
-            add("cron", "review", rel, "active job `%s` (%s) missing from Routines table" % (c["id"], c["name"]))
-    mc = re.search(r"\*\*(\d+) active \+ (\d+) paused\*\*", text)
-    if mc:
-        act = sum(1 for c in crons if not c["paused"])
-        pau = len(crons) - act
+            add("cron", "auto", rel, "`%s` %s" % (jid, "; ".join(notes)), (rel, _swap_line(line, new_line)))
+    routine = [c for c in crons if c["kind"] != "once"]          # one-shot reminders aren't routines
+    for c in routine:
+        if rows and c["id"] not in documented:
+            if re.search(r"(?m)^\|\s*%s\s*\|" % re.escape(c["id"]), text) or not (c["expr"] or c["kind"]):
+                add("cron", "review", rel, "job `%s` (%s) is missing from Routines table or listed in a form the audit can't use" % (c["id"], c["name"]))
+                continue
+            if not re.fullmatch(r"[0-9a-f]{6,}", c["id"]):
+                add("cron", "review", rel, "job `%s` (%s) is missing from Routines table and its id can't be listed there" % (c["id"], c["name"]))
+                continue
+            add("cron", "auto", rel, "added missing job `%s` (%s) to the Routines table" % (c["id"], c["name"]),
+                (rel, _add_row(_job_row(c, rows[-1][1], rows[-1][2], text), c["id"], byid)))
+    old_lines = _record_lines(rel, lines)          # a dated "was 7 active + 2 paused" stays
+    mc = next(filter(None, (re.search(r"\*\*(\d+) active \+ (\d+) paused\*\*", l) for n, l in enumerate(lines)
+                            if n not in old_lines and not _PAST.search(l))), None)
+    if mc and not mass:
+        act = sum(1 for c in routine if not c["paused"])
+        pau = len(routine) - act
         if (int(mc.group(1)), int(mc.group(2))) != (act, pau):
-            add("cron", "review", rel, "header says %s active + %s paused; jobs.json has %d active + %d paused" % (mc.group(1), mc.group(2), act, pau))
+            add("cron", "auto", rel, "job count %s + %s paused -> %d active + %d paused" % (mc.group(1), mc.group(2), act, pau),
+                (rel, _swap_text(mc.group(0), "**%d active + %d paused**" % (act, pau))))
 
 
 def check_job_refs():
-    """Job ids / schedules quoted OUTSIDE the Routines table (skill notes, People notes):
-    a backticked 12-hex id that is no longer a job, and — on a line naming exactly one known
-    job — a cron expr or HH:MM that disagrees with it. Review only."""
+    """Job ids / schedules quoted OUTSIDE the Routines table (skill notes, People notes). Only a compact
+    reference tag is edited (see _reference_tags), and only a value the job really had before, as
+    remembered from earlier runs. Anything else that disagrees is reported."""
     crons = gt_crons()
     if not crons:          # unreadable (already reported) or empty: nothing to compare against
         return
-    byid = {c["id"]: c for c in crons}
+    byid, earlier = {c["id"]: c for c in crons}, _seen_schedules()
+    routines = os.path.join("Hermes Agent", "Routines.md")
+    seen, lines = set(), []
     for rel, text in all_notes().items():
-        if rel == os.path.join("Hermes Agent", "Routines.md"):
+        if rel == routines:
             continue
-        for line in text.splitlines():
-            ids = sorted({t for t in re.findall(r"`([0-9a-f]{12})`", line)
+        all_lines = text.split("\n")
+        code, records = _mask(text, inline=False).split("\n"), _record_lines(rel, all_lines)
+        for n, line in enumerate(all_lines):
+            ids = sorted({t for t in re.findall(r"`([0-9a-f]{12})`", code[n])
                           if re.search(r"[a-f]", t) and re.search(r"\d", t)})
-            unknown = [t for t in ids if t not in byid]
-            for t in unknown:
+            if ids and n not in records and (rel, line) not in seen:
+                seen.add((rel, line))
+                lines.append((rel, line, ids))
+
+    def dead(line, ids):
+        return [t for t in ids if t not in byid and "`%s`%s" % (t, RETIRED_MARK) not in line
+                and not _past(line, line.find("`%s`" % t))
+                and not re.search(r"(?i)\b(?:commit|sha|hash|rev|revision|checksum)\b[\s:*(]*`%s`" % t, line)]
+
+    # A 12-hex token is taken for a removed job only with evidence: "job/cron `id`", `id` followed by a
+    # cron expr, or a trace of that job (on disk, or seen by an earlier run).
+    def proven(line, t):
+        return bool(re.search(r"(?i)\b(?:cron|job)\b[\s:*(]*`%s`" % t, line)
+                    or re.search(r"`%s`\s*[-–—(]\s*`[0-9*,/-]+(?: [0-9*,/A-Za-z-]+){4}`" % t, line) or _was_job(t))
+    mass = len({t for _, line, ids in lines for t in dead(line, ids) if proven(line, t)}) > MANY
+    for rel, line, ids in lines:
+        new, what = line, []
+        for t in dead(line, ids):
+            if proven(line, t) and not mass:
+                new = new.replace("`%s`" % t, "`%s`%s" % (t, RETIRED_MARK))
+                what.append("marked `%s` as a retired job" % t)
+            else:
                 _warn_once("jobref", (rel, t), "cron-ref", rel, "mentions job `%s`, which is not in jobs.json (retired/renamed?)" % t)
-            known = [t for t in ids if t in byid]
-            if len(known) != 1 or unknown:
+        for t in ids:
+            if t in byid and "`%s`%s" % (t, RETIRED_MARK) in new:
+                new = new.replace("`%s`%s" % (t, RETIRED_MARK), "`%s`" % t)
+                what.append("`%s` is a job again" % t)
+        known = [t for t in ids if t in byid]
+        for jid in known:
+            job = byid[jid]
+            old = [e for e in earlier.get(jid, []) if job["expr"] and not _cron_equal(e, job["expr"])]
+            if not old:                                   # nothing it quotes can be provably stale
                 continue
-            job = byid[known[0]]
-            exprs = _cron_tokens(line)
-            if len(exprs) == 1 and job["expr"] and not _cron_equal(exprs[0], job["expr"]):
-                _warn_once("jobexpr", (rel, known[0]), "cron-ref", rel, "says `%s` runs `%s`; jobs.json has `%s`" % (known[0], exprs[0], job["expr"]))
-                continue
-            want = _expr_hm(job["expr"])
-            hms = _hm_tokens(re.sub(r"`[^`]*`", "", line))
-            if want and len(hms) == 1 and hms[0] != want:
-                _warn_once("jobexpr", (rel, known[0]), "cron-ref", rel, "says `%s` runs at %02d:%02d; jobs.json fires at %02d:%02d" % (known[0], hms[0][0], hms[0][1], want[0], want[1]))
+            for a, b in reversed(_reference_tags(new, jid)):
+                if _past(new, a) or _hedged(new, a, b) or _LEAD_LABEL.search(new[:a]):
+                    continue
+                tag = _update_tag(new[a:b], job["expr"], old)
+                if tag is not None and tag != new[a:b]:
+                    what.append("`%s` schedule updated: '%s' -> '%s'" % (jid, new[a:b], tag))
+                    new = new[:a] + tag + new[b:]
+        if new != line:
+            add("cron-ref", "auto", rel, "; ".join(what), (rel, _swap_line(line, new)), at=line)
+        # what is left and still disagrees is reported, never guessed at
+        if len(known) != 1 or dead(new, ids):
+            continue
+        jid, job = known[0], byid[known[0]]
+        exprs, want = _cron_tokens(new), _expr_hm(job["expr"])
+        if len(exprs) == 1 and job["expr"] and not _cron_equal(exprs[0], job["expr"]):
+            if not _past(new, new.find(exprs[0])):
+                _warn_once("jobexpr", (rel, jid), "cron-ref", rel, "says `%s` runs `%s`; jobs.json has `%s`" % (jid, exprs[0], job["expr"]))
+            continue
+        for a, b in _claimed_times(new, jid) if want else []:
+            hm = _hm_tokens(new[a:b])
+            if hm and hm[0] != want and not (_past(new, a) or _hedged(new, a, b)):
+                _warn_once("jobtime", (rel, jid), "cron-ref", rel, "says `%s` runs at %02d:%02d; jobs.json fires at %02d:%02d" % ((jid,) + hm[0] + want))
 
 
 def _orphan_label(d):
@@ -791,6 +1502,7 @@ def check_orphaned_output():
 
 def check_skills():
     inv = gt_skills()  # rel_dir -> {name, version}
+    missing = []
     for nf in sorted(glob.glob(os.path.join(SKILLS_NOTES, "*.md"))):
         if ".bak-" in os.path.basename(nf) or os.path.basename(nf) == "Skills MOC.md":
             continue
@@ -800,24 +1512,90 @@ def check_skills():
         except Exception as e:
             _warn_once("note", rel, "skill-version", rel, "could not read `%s` (%s) — version not verified" % (rel, type(e).__name__))
             continue
-        pm = re.search(r"~/\.hermes/skills/([\w./-]+?)`?\s*\(v([\d.]+)\)", text)
-        if not pm:
-            mdir = re.search(r"~/\.hermes/skills/([\w./-]+)", text)
-            if mdir:
-                d = mdir.group(1).rstrip("/`")
-                if d not in inv and not os.path.isdir(os.path.join(INSTALL, d)):
-                    add("skill-path", "review", rel, "references skills/%s which is not installed (renamed/archived?)" % d)
+        body, refs = _mask(text, inline=False), []                  # offsets as in `text`
+        records = _record_lines(rel, text.split("\n"))
+        for m in re.finditer(r"~/\.hermes/skills/([\w./-]*[\w/-])(?:`?\s*\(v([\d.]+)\))?", body):
+            d = m.group(1).rstrip("/")
+            start, end = text.rfind("\n", 0, m.start()) + 1, text.find("\n", m.start())
+            line = text[start:end if end >= 0 else len(text)]
+            parts = d.split("/")
+            exists = d in inv or os.path.exists(os.path.join(INSTALL, d))
+            if not d or re.match(r"/?[<*{$\[]", text[m.end(1):]) or _past_skill(line, m.start() - start, m.end() - start) or (
+                    text.count("\n", 0, m.start()) in records):
+                continue                                            # placeholder, glob or a record of the past
+            if not exists and (re.search(r"\.[A-Za-z0-9]{1,5}$", d) or any("/".join(parts[:k]) in inv for k in range(1, len(parts)))
+                               or any(r != d and r.startswith(d) for r in inv)):
+                continue                                            # a file, or something inside a skill
+            refs.append((m, d, line, exists))
+        ref = next((r for r in refs if r[0].group(2)), refs[0] if refs else None)
+        if not ref:
             continue
-        d = pm.group(1).rstrip("/`")
-        claimed = pm.group(2)
-        if d not in inv and not os.path.isdir(os.path.join(INSTALL, d)):
+        m, d, line, exists = ref
+        claimed = m.group(2)
+        if exists:
+            marked = re.compile(r"(~/\.hermes/skills/%s(?![\w-])/?`?(?:\s*\(v[\d.]+\))?)%s" % (re.escape(d), re.escape(GONE_MARK)))
+            if marked.search(line):                  # only the mark on THIS path, not a neighbour's
+                add("skill-path", "auto", rel, "skills/%s is installed again — removed the \"no longer installed\" mark" % d,
+                    (rel, _swap_line(line, marked.sub(lambda m: m.group(1), line))))
+                continue
+            truth = inv.get(d, {}).get("version", "")
+            if claimed and truth and truth != claimed:
+                new = m.group(0).replace("(v%s)" % claimed, "(v%s)" % truth, 1)
+                add("skill-version", "auto", rel, "%s version note=v%s actual=v%s" % (d, claimed, truth),
+                    (rel, _swap_line(line, line.replace(m.group(0), new, 1))))
+        elif GONE_MARK not in line:
+            missing.append((rel, d, line, claimed))
+    mass = not inv or len(missing) > MANY or _unlistable(INSTALL)
+    for rel, d, line, claimed in missing:
+        if mass:
             add("skill-path", "review", rel, "references skills/%s which is not installed (renamed/archived?)" % d)
             continue
-        truth = inv.get(d, {}).get("version", "")
-        if truth and truth != claimed:
-            anchor = pm.group(0)
-            new = anchor.replace("(v%s)" % claimed, "(v%s)" % truth, 1)
-            add("skill-version", "auto", rel, "%s version note=v%s actual=v%s" % (d, claimed, truth), (rel, anchor, new))
+        base = os.path.basename(d)
+        same = [r for r, s in inv.items() if os.path.basename(r) == base or s["name"] == base]
+        if len(same) == 1:
+            new_d = same[0]
+        elif not same and os.path.isdir(os.path.join(ARCHIVE, base)):
+            new_d = ".archive/" + base
+        else:
+            new_d = None
+        path = r"~/\.hermes/skills/%s(?![\w-])" % re.escape(d)
+        if new_d:
+            new = re.sub(path, lambda m: "~/.hermes/skills/" + new_d, line)
+            truth = inv.get(new_d, {}).get("version")
+            if claimed and truth:
+                new = new.replace("(v%s)" % claimed, "(v%s)" % truth, 1)
+            detail = "skills/%s moved to skills/%s — path updated" % (d, new_d)
+        else:
+            new = re.sub(r"(%s/?`?(?:\s*\(v[\d.]+\))?)" % path, lambda m: m.group(1) + GONE_MARK, line, count=1)
+            detail = "skills/%s is gone — marked as no longer installed" % d
+        add("skill-path", "auto", rel, detail, (rel, _swap_line(line, new)))
+
+
+def check_new_skills():
+    """A skill you built that has no note yet gets one (the MOC check then lists it)."""
+    if not os.path.isdir(SKILLS_NOTES):
+        return
+    blob = "\n".join(all_notes().values())
+    titles = {_norm(t) for t in _TITLES}
+    new = []
+    for d, s in gt_skills().items():
+        fm = _frontmatter(os.path.join(INSTALL, d, "SKILL.md"))
+        base = os.path.basename(d)
+        if not re.search(r"(?i)\bham\b|\banthony\b", str(fm.get("author") or "")) or _norm(base) in titles:
+            continue
+        # any path to it, old category included: a moved skill's note is being repointed, not missing
+        if not re.search(r"~/\.hermes/skills/(?:[\w.-]+/)*%s(?![\w-])" % re.escape(base), blob):
+            new.append((d, base, fm, s["version"]))
+    if len(new) > MANY:
+        add("new-skill", "review", "Skills", "%d skills you built have no note — too many to be new, so none were created" % len(new))
+        return
+    for d, base, fm, version in new:
+        title = " ".join(w.upper() if w in _UPPER else w.capitalize() for w in re.split(r"[-_]", base) if w)
+        rel = os.path.join("Hermes Agent", "Skills", title + ".md")
+        body = "# %s\n\n**Built by Ham (author: ham).** %s Skill: `~/.hermes/skills/%s`%s.\n\n_Added by Vault Audit on %s from the skill's SKILL.md._\n\n## Related\n- [[Skills MOC]]\n" % (
+            title, _plain(fm.get("description")), d, " (v%s)" % version if re.fullmatch(r"[\d.]+", version) else "", _today())
+        add("new-skill", "auto", rel, "new note for your skill %s" % d,
+            (rel, lambda text, body=body: body if text is None else None))
 
 
 def _note_origin(title):
@@ -832,56 +1610,75 @@ def _note_origin(title):
     return None
 
 
+_MOC = "Hermes Agent/Skills/Skills MOC.md"
+_MOC_HEADS = {"ham": "## Built by Ham", "bundled": "## Bundled / Hermes Agent"}
+
+
 def check_moc_grouping():
-    rel = "Hermes Agent/Skills/Skills MOC.md"
+    rel = _MOC
     text = _read_core(rel, "Skills MOC grouping and archive bookkeeping")
     if text is None:
         return
     lines = text.splitlines()
     def hdr(prefix):
         return next((i for i, l in enumerate(lines) if l.startswith(prefix)), None)
-    i_ham = hdr("## Built by Ham")
-    i_bun = hdr("## Bundled / Hermes Agent")
+    i_ham, i_bun = hdr(_MOC_HEADS["ham"]), hdr(_MOC_HEADS["bundled"])
     if i_ham is None or i_bun is None or i_bun < i_ham:
         add("moc", "review", rel, "could not locate the 'Built by Ham' / 'Bundled' sections to verify grouping")
         return
     i_next = next((i for i in range(i_bun + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
-    ham_hdr = lines[i_ham]
-    bun_hdr = lines[i_bun]
-    ham_body = lines[i_ham + 1:i_bun]
-    bun_body = lines[i_bun + 1:i_next]
-    cur_ham = [l for l in ham_body if l.startswith("- [[")]
-    cur_bun = [l for l in bun_body if l.startswith("- [[")]
-    def title_of(b):
-        m = re.search(r"\[\[([^\]\|#]+)", b)
-        return m.group(1).strip() if m else ""
-    new_ham, new_bun, moved = [], [], []
-    for b in cur_ham + cur_bun:
-        t = title_of(b)
-        o = _note_origin(t)
-        cur = "ham" if b in cur_ham else "bundled"
-        dest = o or cur
-        (new_ham if dest == "ham" else new_bun).append(b)
-        if dest != cur:
-            moved.append("%s -> %s" % (t, dest))
-    if not moved:
+    moves = {}
+    for cur, body in (("ham", lines[i_ham + 1:i_bun]), ("bundled", lines[i_bun + 1:i_next])):
+        for b in body:
+            dest = _note_origin(_title_of(b)) if b.startswith("- [[") else None
+            if dest and dest != cur:
+                moves[b] = dest
+    if not moves:
         return
-    # Safety: never auto-rewrite if a section holds anything other than bullets/blank lines —
-    # the rebuild only re-emits the collected bullets, so other content would be lost.
-    unexpected = [l for l in ham_body + bun_body if l.strip() and not l.startswith("- [[")]
-    if unexpected:
-        add("moc", "review", rel, "grouping looks off (%s) but a section has non-bullet content; not auto-regrouping — fix by hand" % "; ".join(moved))
+
+    def regroup(ls):
+        if not all(b in ls for b in moves):
+            return None
+        out, blocks = list(ls), []                     # only these bullets move; all other lines stay put
+        for b, dest in moves.items():
+            n = out.index(b)
+            end = _block_end(out, n)
+            blocks.append((out[n:end], dest))
+            del out[n:end]
+        for block, dest in blocks:
+            out = _insert_bullet(out, _MOC_HEADS[dest], block)
+        return out
+    add("moc", "auto", rel, "regroup by page origin: " + "; ".join("%s -> %s" % (_title_of(b), d) for b, d in moves.items()),
+        (rel, _edit(regroup)))
+
+
+def check_moc_listing():
+    """Every skill note with a known origin is linked from the MOC."""
+    text = _read_core(_MOC, "Skills MOC grouping and archive bookkeeping")
+    if text is None:
         return
-    new_ham.sort(key=title_of)
-    new_bun.sort(key=title_of)
-    block = [ham_hdr] + new_ham + ["", bun_hdr] + new_bun
-    old_block = "\n".join(lines[i_ham:i_next]).rstrip("\n")
-    new_block = "\n".join(block)
-    add("moc", "auto", rel, "regroup by page origin: " + "; ".join(moved), (rel, old_block, new_block))
+    linked = {t.strip().split("/")[-1].lower() for t in re.findall(r"\[\[([^\]\|#\\]+)", text)}
+    lost = []
+    for nf in sorted(glob.glob(os.path.join(SKILLS_NOTES, "*.md"))):
+        title = os.path.basename(nf)[:-3]
+        if ".bak-" in os.path.basename(nf) or title == "Skills MOC" or title.lower() in linked:
+            continue
+        origin = _note_origin(title)
+        if origin and any(l.startswith(_MOC_HEADS[origin]) for l in text.splitlines()):
+            lost.append((title, origin, _read_file(nf)))
+    if len(lost) > MANY:
+        add("moc", "review", _MOC, "%d skill notes are not linked here — too many to add blindly" % len(lost))
+        return
+    for title, origin, note in lost:
+        m = re.search(r"~/\.hermes/skills/([\w./-]*[\w-])", note)
+        desc = _plain(_frontmatter(os.path.join(INSTALL, m.group(1), "SKILL.md")).get("description"), 90) if m else ""
+        bullet = "- [[%s]]%s" % (title, " - " + desc if desc else "")
+        add("moc", "auto", _MOC, "added [[%s]] to the Skills MOC" % title,
+            (_MOC, _edit(lambda ls, h=_MOC_HEADS[origin], b=bullet: None if b in ls else _insert_bullet(ls, h, [b]))))
 
 
 def check_vip():
-    vip = {e for e, _ in gt_vip()}
+    vip = dict(gt_vip())
     if not vip:
         return
     anthony_rel = "People/Anthony (Ham).md"
@@ -893,13 +1690,18 @@ def check_vip():
     if not (anthony or triage):
         return
     roster = anthony + "\n" + triage
-    for e in sorted(vip):
-        if e not in roster:
+    missing = [e for e in sorted(vip) if e not in roster]
+    for e in missing:
+        if anthony and len(missing) <= MANY:
+            add("vip", "auto", anthony_rel, "added VIP sender %s from the skill" % e,
+                (anthony_rel, _append_to_section(VIP_H, "- %s `%s`" % (_plain(vip[e], 40), e))))
+        else:
             add("vip", "review", anthony_rel, "VIP sender %s is in the skill but not in the vault roster" % e)
     fam = re.search(r"## Family[^\n]*\n(.*?)(?:\n## |\Z)", anthony, re.S)
     if fam:
-        for e in re.findall(r"[\w.+-]+@[\w.-]+", fam.group(1)):
+        for e in (x.rstrip(".-") for x in re.findall(r"[\w.+-]+@[\w.-]+", fam.group(1))):
             if e not in vip and e != "centre_admin@myfirstskool.com":
+                # not fixable from here: it means this address is NOT protected by the triage skill
                 add("vip", "review", anthony_rel, "family email %s in vault is not in the skill VIP_EMAILS" % e)
 
 
@@ -912,9 +1714,18 @@ def check_env_keys():
     if envk is None:
         _warn_once("env", ENVF, "env", ".env", "could not read ~/.hermes/.env — env key names and channel ids not verified")
         return
-    for k in sorted(set(re.findall(r"`([A-Z][A-Z0-9_]{4,})`", text))):
-        if k.endswith(("KEY", "TOKEN", "SECRET")) and k not in envk:
+    names = sorted(k for k in set(re.findall(r"`([A-Z][A-Z0-9_]{4,})`", text)) if k.endswith(("KEY", "TOKEN", "SECRET")))
+    gone = [k for k in names if k not in envk and re.search(r"`%s`(?!%s)" % (k, re.escape(NOENV_MARK)), text)]
+    for k in gone:
+        if not envk or len(gone) > MANY:
             add("env", "review", rel, "API Reference names `%s` but it is not a key in .env" % k)
+            continue
+        add("env", "auto", rel, "`%s` is not a key in .env — marked in the note" % k,
+            (rel, lambda t, k=k: re.sub(r"`%s`(?!%s)" % (k, re.escape(NOENV_MARK)), "`%s`%s" % (k, NOENV_MARK), t) if t else None))
+    for k in names:
+        if k in envk and "`%s`%s" % (k, NOENV_MARK) in text:
+            add("env", "auto", rel, "`%s` is in .env again — mark removed" % k,
+                (rel, lambda t, k=k: t.replace("`%s`%s" % (k, NOENV_MARK), "`%s`" % k) if t else None))
 
 
 def check_ids():
@@ -924,34 +1735,60 @@ def check_ids():
     home = gt_env_value("DISCORD_HOME_CHANNEL")
     if not home:
         return
+    if not re.fullmatch(r"\d{17,20}", home):
+        add("ids", "review", ".env", "DISCORD_HOME_CHANNEL is not a channel id — channel ids not verified")
+        return
+    declares = (r"(?i)^\s*(?:[-*]\s*)?\**(?:home(?:\s*/\s*real)?|main|work\s*/\s*main)\s+channel\**\s*:\s*\**`?(\d{17,20})(?!\d)",
+                r"(?i)^\s*(?:[-*]\s*)?\**`?DISCORD_HOME_CHANNEL`?\s*[=:]\s*\**`?(\d{17,20})(?!\d)")
     for rel in ["Hermes Agent/Operations.md", "People/Anthony (Ham).md"]:
         text = _read_core(rel, "channel ids")
-        if text is None:
+        if text is None or home in text:
             continue
-        if home not in text:
+        lines, hits = text.split("\n"), {}
+        records, code = _record_lines(rel, lines), _mask(text, inline=False).split("\n")
+        for n, l in enumerate(lines):
+            m = next(filter(None, (re.search(p, code[n]) for p in declares)), None)
+            if m and n not in records and not (_PAST.search(l) or _HEDGED.search(l) or re.search(r"(?i)playground|\btest", l)):
+                hits[l] = l[:m.start(1)] + home + l[m.end(1):]
+        for l in sorted(hits):
+            add("ids", "auto", rel, "home channel is now %s — updated" % home, (rel, _swap_line(l, hits[l])))
+        if not hits:
             add("ids", "review", rel, "DISCORD_HOME_CHANNEL=%s not found in note (channel changed?)" % home)
 
 
 def check_wikilinks():
-    notes = all_notes()                      # read the vault once (was read twice: here + note_titles)
-    titles = _TITLES
-    seen = set()
+    notes = all_notes()                      # read the vault once
+    if _unlistable(VAULT):
+        add("links", "review", "vault", "part of the vault can't be listed — wikilinks not checked")
+        return
+    by_norm = {}
+    for rel in notes:
+        title = os.path.basename(rel)[:-3]
+        by_norm.setdefault(_near(title), set()).add(title)
+    found = {}
     for rel, text in notes.items():
-        # Links inside code are examples, not links: blank fenced blocks and inline spans first.
-        body = re.sub(r"(?ms)^(```|~~~).*?^\1", "", text)
-        body = re.sub(r"`[^`\n]*`", "", body)
-        # (?<!!) skips Obsidian embeds ![[file.png]] (attachments, not note links);
+        # Links inside code are examples, not links. (?<!!) skips embeds ![[file.png]];
         # Obsidian resolves links case-insensitively and by basename, so compare that.
-        for raw in re.findall(r"(?<!!)\[\[([^\]]+)\]\]", body):
-            tgt = re.split(r"\\?\|", raw)[0].split("#")[0].strip().rstrip("\\").strip()
-            key = re.sub(r"\.md$", "", tgt.split("/")[-1], flags=re.I).lower()
-            if tgt and key not in titles and (rel, tgt) not in seen:
-                seen.add((rel, tgt))
-                add("links", "review", rel, "dangling wikilink [[%s]]" % tgt)
+        for _, _, _, tgt in _prose_links(text):
+            key = unicodedata.normalize("NFC", re.sub(r"\.md$", "", tgt.split("/")[-1], flags=re.I)).lower()
+            if not tgt or key in _TITLES or (rel, tgt) in found:
+                continue
+            base = tgt.split("/")[-1]
+            if "." in base and glob.glob(os.path.join(glob.escape(VAULT), "**", glob.escape(base)), recursive=True):
+                continue                                # a link to an attachment that exists
+            found[(rel, tgt)] = key
+    for (rel, tgt), key in found.items():
+        if len(found) > 2 * MANY:
+            add("links", "review", rel, "dangling wikilink [[%s]]" % tgt)
+            continue
+        near = by_norm.get(_near(key), set()) if _near(key) else set()
+        new = next(iter(near)) if len(near) == 1 else None
+        add("links", "auto", rel, "dangling wikilink [[%s]] — %s" % (tgt, "pointed at [[%s]]" % new if new else "made plain text"),
+            (rel, _relink(tgt, new)))
 
 
 def check_archive():
-    rel = "Hermes Agent/Skills/Skills MOC.md"
+    rel = _MOC
     if not os.path.isdir(ARCHIVE):
         return
     try:
@@ -962,12 +1799,40 @@ def check_archive():
     if not m:
         add("archive", "review", rel, "no '## Archived' section in the MOC — archive bookkeeping not verified")
         return
-    listed = set(re.findall(r"`([\w.-]+)`", m.group(1)))
-    archived = {d for d in os.listdir(ARCHIVE) if not d.startswith(".")}
-    for d in sorted(archived - listed):
-        add("archive", "review", rel, "archived skill '%s' not listed in the MOC Archived section" % d)
-    for d in sorted(listed - archived):
-        add("archive", "review", rel, "MOC Archived section lists '%s' but it is not in skills/.archive/" % d)
+    body = m.group(1)
+    listed = set(re.findall(r"`([\w.-]+)`", body))
+    present, archived = set(), {}                 # every folder name at any depth; name -> path of each skill
+    for d, subdirs, files in os.walk(ARCHIVE):
+        subdirs[:] = [s for s in subdirs if not s.startswith(".")]
+        if d != ARCHIVE:
+            present.add(os.path.basename(d))
+            if "SKILL.md" in files:
+                archived[os.path.basename(d)] = d
+                subdirs[:] = []
+    for top in os.listdir(ARCHIVE):               # a top folder with no SKILL.md anywhere below is one too
+        path = os.path.join(ARCHIVE, top)
+        if not top.startswith(".") and os.path.isdir(path) and not any(p.startswith(path + os.sep) or p == path for p in archived.values()):
+            archived[top] = path
+    for d in sorted(set(archived) - listed):
+        if not re.fullmatch(r"[\w.-]+", d):
+            add("archive", "review", rel, "archived skill '%s' not listed in the MOC Archived section" % d)
+            continue
+        desc = _plain(_frontmatter(os.path.join(archived[d], "SKILL.md")).get("description"), 100).rstrip(".")
+        bullet = "- `%s` - %sarchived (noticed %s)." % (d, desc + "; " if desc else "", _today())
+        add("archive", "auto", rel, "listed archived skill '%s'" % d, (rel, _append_to_section("## Archived", bullet)))
+    gone = sorted(t for t in listed - present if "." not in t and re.search(r"(?m)^- `%s`" % re.escape(t), body))
+    for t in gone:
+        if not archived or len(gone) > MANY or _unlistable(ARCHIVE):
+            add("archive", "review", rel, "MOC Archived section lists '%s' but it is not in skills/.archive/" % t)
+            continue
+
+        def unlist(text, t=t):
+            sec = re.search(r"(?ms)^## Archived[^\n]*\n.*?(?=^## |\Z)", text or "")
+            if not sec or not re.search(r"(?m)^- `%s`" % re.escape(t), sec.group(0)):
+                return None
+            new = re.sub(r"(?m)^- `%s`" % re.escape(t), "- %s (no longer in .archive)" % t, sec.group(0))
+            return text[:sec.start()] + new + text[sec.end():]
+        add("archive", "auto", rel, "'%s' is no longer in skills/.archive/ — noted in the MOC" % t, (rel, unlist))
 
 
 # ---------- learned (data-driven) rules — the feedback loop ----------
@@ -1086,7 +1951,8 @@ def check_learned_rules():
         return
     out, slow = "", None
     try:
-        p = subprocess.run([sys.executable, os.path.abspath(__file__), "--_eval-learned"], stdin=subprocess.DEVNULL,
+        boot = "import runpy,sys; sys.path.append(sys.argv.pop(1)); sys.argv[0]=%r; runpy.run_path(sys.argv[0], run_name='__main__')" % os.path.abspath(__file__)
+        p = subprocess.run([sys.executable, "-c", boot, os.path.dirname(os.path.dirname(yaml.__file__)), "--_eval-learned"], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=RULES_TIMEOUT, env=dict(os.environ, HERMES_HOME=HOME))
         out = p.stdout
         if p.returncode != 0:
@@ -1192,8 +2058,8 @@ def _eval_one_rule(r):
 
 
 CHECKS = [check_models, check_curator, check_crons, check_job_refs, check_orphaned_output, check_skills,
-          check_moc_grouping, check_vip, check_env_keys, check_ids, check_wikilinks, check_archive,
-          check_learned_rules]
+          check_new_skills, check_moc_grouping, check_moc_listing, check_vip, check_env_keys, check_ids,
+          check_wikilinks, check_archive, check_learned_rules]
 
 
 # ---------- run / report / post ----------
@@ -1220,6 +2086,51 @@ def do_fix():
         else:
             f["sev"] = "review"
             f["detail"] += " [auto-fix skipped: %s]" % err
+
+
+MAX_ROUNDS = 3
+DONE = []        # fixes applied this run (kept across re-checks, and shown even if a later step crashes)
+
+
+def _reset():
+    del FINDINGS[:], _JOBS[:]
+    _WARNED.clear()
+    _NOTES.clear()
+    _TITLES.clear()
+
+
+def fix_until_stable():
+    """--fix: apply, look again, apply whatever the first round unlocked (a new note then needs a MOC
+    line), and never report a fix as done twice: one that did not hold is left for review."""
+    del DONE[:]
+    tried = {}
+    for rnd in range(MAX_ROUNDS + 1):
+        _reset()
+        run_checks()
+        keys = {}
+        for f in FINDINGS:
+            key = (f["check"], f["target"], f["detail"], f.get("at"))
+            if f["sev"] == "auto" and key in tried:
+                f["sev"], f["detail"] = "review", "%s [%s]" % (f["detail"], tried[key])
+            elif f["sev"] == "auto":
+                keys[id(f)] = key
+        if rnd == MAX_ROUNDS or not keys:
+            break
+        do_fix()
+        for f in FINDINGS:
+            key = keys.get(id(f))
+            if not key:
+                continue
+            if f["applied"]:
+                DONE.append(f)
+                tried[key] = "auto-fix did not hold"
+            else:
+                tried[key] = f["detail"][len(key[2]):].strip(" []")
+    _merge_done()
+
+
+def _merge_done():
+    FINDINGS[:] = DONE + [f for f in FINDINGS if not f["applied"]]
 
 
 def _fid(f):
@@ -1268,10 +2179,14 @@ def annotate_recurrence_and_log():
         seen = 1 + len({str(run.get("date", ""))[:10] for run in hist
                         if str(run.get("date", ""))[:10] in days and fid in run.get("ids", [])})
         if seen >= RECUR_THRESHOLD:
-            f["detail"] += "  \U0001F4CC recurring (%d of the last %d audit days) — fix it in the vault, or codify the check (drift-patterns.md)" % (seen, len(days) + 1)
+            f["detail"] += "  \U0001F4CC seen on %d of the last %d audit days" % (seen, len(days) + 1)
     hist.append({"date": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), "ids": ids_now})
     try:
-        _atomic_write(STATE_FILE, json.dumps({"runs": hist[-30:]}, indent=2))
+        schedules = _seen_schedules()
+        for c in gt_crons() or []:
+            had = [e for e in schedules.get(c["id"], []) if e != c["expr"]]
+            schedules[c["id"]] = (had + [c["expr"]] if c["expr"] else had)[-6:]
+        _atomic_write(STATE_FILE, json.dumps({"runs": hist[-30:], "schedules": schedules}, indent=2))
     except Exception:
         pass
 
@@ -1521,17 +2436,20 @@ def main(argv=None):
             sys.stderr.write("--post needs a Discord channel/thread id (17-20 digits), got %r\n" % args.post)
             return 2
 
+    del DONE[:]
     try:
-        run_checks()
         if args.fix:
-            do_fix()
+            fix_until_stable()
             _prune_backups()
+        else:
+            run_checks()
         annotate_recurrence_and_log()
         report, has_findings = build_report(args.fix)
     except Exception:
         # Last-resort guard: whatever was already applied must still be visible in the saved output.
         print("[vault-audit] internal error — run did not complete:\n" + traceback.format_exc(), flush=True)
         try:
+            _merge_done()
             print(build_report(args.fix)[0], flush=True)
         except Exception:
             pass

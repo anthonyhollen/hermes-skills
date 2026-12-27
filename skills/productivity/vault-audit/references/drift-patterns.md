@@ -42,20 +42,22 @@ python3 ~/.hermes/scripts/vault_audit.py --learn-rule '{"id":"ops-provider","kin
 | Stale model name | Operations said `deepseek-v4-pro` after switch to `-flash` | `config.yaml model.default/fallback`, `profiles/*/config.yaml` | coded:check_models |
 | Curator state | note claimed enabled/disabled out of step with config | `config.yaml curator.enabled` | coded:check_curator |
 | Cron schedule expr | Routines table expr ≠ jobs.json | `cron/jobs.json schedule.expr` | coded:check_crons |
-| Schedule gloss vs expr | "08-21" gloss while expr ran every hour (the triage bug) | jobs.json expr (heuristic) | coded:check_crons (review) |
+| Schedule gloss vs expr | "08-21" gloss while expr ran every hour (the triage bug) | jobs.json expr (heuristic) | coded:check_crons (auto, 1.4.0) |
 | Skill version | per-skill note version behind SKILL.md | `SKILL.md` frontmatter `version` | coded:check_skills |
 | MOC grouping vs origin | a skill listed under the wrong Built-by-Ham/Bundled group | each skill note's origin marker | coded:check_moc_grouping |
-| VIP roster | family VIP in skill missing from vault roster (or vice versa) | email-gmail-triage `VIP_EMAILS` | coded:check_vip (review) |
+| VIP roster | family VIP in skill missing from vault roster (or vice versa) | email-gmail-triage `VIP_EMAILS` | coded:check_vip (auto for skill → vault, 1.4.0) |
 | Dangling wikilink | `[[X]]` with no matching note | the vault's note set | coded:check_wikilinks |
-| Missing skill path | a documented skill's install dir gone (renamed/archived) | `skills/**` on disk | coded:check_skills (review) |
-| Env-key drift | API Reference names a key not in `.env` | `.env` key names | coded:check_env_keys (review) |
-| Archive bookkeeping | `.archive/` skill not noted in MOC Archived (or listed but not archived) | `skills/.archive/` listing | coded:check_archive (review) |
+| Missing skill path | a documented skill's install dir gone (renamed/archived) | `skills/**` on disk | coded:check_skills (auto, 1.4.0) |
+| Env-key drift | API Reference names a key not in `.env` | `.env` key names | coded:check_env_keys (auto, 1.4.0) |
+| Archive bookkeeping | `.archive/` skill not noted in MOC Archived (or listed but not archived) | `skills/.archive/` listing | coded:check_archive (auto, 1.4.0) |
 | Paused marker | Routines Name cell missing/keeping `**[PAUSED]**` vs the job's state | jobs.json `enabled`/`paused_at` | coded:check_crons (auto, 1.2.0) |
 | Orphaned cron output | `cron/output/<id>/` left behind by a deleted/one-shot job | jobs.json ids | coded:check_orphaned_output (auto → quarantine, 1.2.1/1.3.0) |
-| Auto-fix leaves the human copy stale | the expr fix rewrote `28 7` → `25 7` but left "07:28" beside it (live row `b617d89da15b`, found 2026-10-02) | jobs.json expr | coded:check_crons (time fixed with the expr, else review) |
-| Script column drift | Routines says `baby_calendar_check.py`, job runs `calendar_check.py` | jobs.json `script` | coded:check_crons (review) |
-| Header count drift | "22 active + 2 paused" vs 23 + 2 | jobs.json | coded:check_crons (review) |
-| Retired job id in a note | Email Gmail Triage.md still names `edcb5a47beea` | jobs.json ids | coded:check_job_refs (review) |
-| Stale schedule in a skill note | SG Commute.md `` `28 7 * * 2,3,4` `` / Morning Brief.md "07:28" next to the job id | jobs.json expr | coded:check_job_refs (review) |
+| Auto-fix leaves the human copy stale | the expr fix rewrote `28 7` → `25 7` but left "07:28" beside it (live row `b617d89da15b`, found 2026-10-02) | jobs.json expr | coded:check_crons (time fixed with the expr, else the cell is rewritten) |
+| Script column drift | Routines says `baby_calendar_check.py`, job runs `calendar_check.py` | jobs.json `script` | coded:check_crons (auto, 1.4.0) |
+| Header count drift | "22 active + 2 paused" vs 23 + 2 | jobs.json | coded:check_crons (auto, 1.4.0) |
+| Retired job id in a note | Email Gmail Triage.md still names `edcb5a47beea` | jobs.json ids | coded:check_job_refs (auto, 1.4.0) |
+| Stale schedule in a skill note | SG Commute.md `` `28 7 * * 2,3,4` `` / Morning Brief.md "07:28" next to the job id | jobs.json expr | coded:check_job_refs (auto when provable, 1.4.0) |
+| Missing Routines rows | jobs added later never listed, for weeks | jobs.json | coded:check_crons (auto, 1.4.0) |
+| Undocumented own skill | a new skill had no vault note | `SKILL.md` `author:` | coded:check_new_skills (auto, 1.4.0) |
 
 _Append new classes below as they are discovered._
