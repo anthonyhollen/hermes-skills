@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.10.0 — 2026-12-27
+
+Monday nudge (user request: nudge on Mondays, in a thread in #general like their own "task tracker" threads). The tracker only posted when asked, and 13 of 32 chores were overdue.
+
+- New `--nudge <channel_id>`: posts "N chores due this week" (pinging the user), opens a thread on that message and delivers only the overdue / never-done / due-by-Sunday rows into it, renumbered 1..n and recorded for that thread, so "done 2,5" works there. `--nudge … --json` previews.
+- Cron wrapper `scripts/task_nudge.py`: silent while a trip is in progress (`commute_pause.py`), runs the tracker under `/usr/bin/python3`, prints failures so they reach the delivery channel.
+- Tables are rendered before anything is posted, and a failed card removes the thread and ping (a timed-out card is kept, since it may have arrived).
+- In a nudge thread `done all <category>` covers only the listed chores. After a nudge, row numbers / `all` without `--target` are refused rather than guessed.
+- The thread is opened by script, so Hermes hasn't "joined" it: the first reply needs an @mention (the thread says so). Hermes' own cron thread feature has the same limit and can't tell the script the thread id in time to record rows.
+- `test_task_tracker.py`: nudge, row-number and cron-wrapper checks added. Fixed a stale test: since 1.9.0 the partial-delivery case faked only the old sender and made a real Discord call.
+
 ## 1.9.0 — 2026-10-29
 
 The tracker now arrives as **one Discord post** (user decision after reviewing a #playground sample). It used to be 1 + N posts: a text-only title, then one header+image message per category.

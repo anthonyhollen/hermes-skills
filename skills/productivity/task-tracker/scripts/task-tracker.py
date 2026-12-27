@@ -16,6 +16,9 @@ does NOT pass it via os.environ to no_agent scripts). Run as cron or manually:
   python3 .../task-tracker.py --target discord:<channel_or_thread_id>
   python3 .../task-tracker.py --text-only   # text summary, no images
   python3 .../task-tracker.py --json        # sections JSON to stdout, no delivery
+  python3 .../task-tracker.py --nudge <channel_id>  # Monday cron (scripts/task_nudge.py):
+      # post in the channel, open a thread on that message and show there only
+      # what is overdue or due by Sunday (--nudge ... --json previews it)
 
 Write subcommands (the ONLY supported way to modify task-tracker.json — the
 agent must never hand-edit the file):
@@ -60,6 +63,7 @@ RENDERER         = Path.home() / ".hermes" / "skills" / "productivity" / "discor
 ENV_FILE         = Path.home() / ".hermes" / ".env"
 DEFAULT_TARGET   = "discord:1510503169405485236"  # ham's task tracker thread
 DISCORD_API      = "https://discord.com/api/v10/channels/{cid}/messages"
+DISCORD_BASE     = "https://discord.com/api/v10/"
 SEND_TIMEOUT     = 20      # seconds per curl request (curl --max-time)
 RATE_DELAY       = 0.5     # seconds between sends — Discord allows 5 msgs / 5s / channel
 RENDER_TIMEOUT   = 60
@@ -197,6 +201,30 @@ def build_sections(data, today):
                 "ids": ids,
             })
     return sections
+
+def due_sections(data, sections, today, within):
+    """The rows of `sections` that are overdue, never done, unreadable, or due
+    within `within` days, renumbered 1..n. Used by the Monday nudge."""
+    intervals = category_intervals(data)
+    by_id = {t.get("id"): t for t in task_list(data)}
+    out, running = [], 0
+    for sec in sections:
+        rows, ids = [], []
+        for row, tid in zip(sec["rows"], sec["ids"]):
+            status = row[5]
+            if status == "On track":  # dated and valid, so the arithmetic is safe
+                t = by_id[tid]
+                interval = intervals.get(str(t.get("category") or "uncategorized"), DEFAULT_INTERVAL)
+                due_in = (date.fromisoformat(t["last_done"]) + timedelta(days=interval) - today).days
+                if due_in > within:
+                    continue
+                status = "Due today" if due_in <= 0 else f"Due in {due_in}d"
+            running += 1
+            rows.append([str(running)] + row[1:5] + [status])
+            ids.append(tid)
+        if rows:
+            out.append(dict(sec, rows=rows, ids=ids))
+    return out
 
 def summary_text(sections, today):
     """Build a text summary of overdue items (used by --text-only)."""
@@ -369,6 +397,86 @@ def discord_post_cards(token, cid, content, cards):
             raise FatalSend(f"Discord HTTP {code} for channel {cid}")
         return "rejected"
     return "rejected"
+
+def env_value(name):
+    try:
+        for line in ENV_FILE.read_text().splitlines():
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+def discord_api(token, method, path, body=None):
+    """One JSON request to the Discord API; the parsed reply ({} when empty).
+    Raises RuntimeError on any failure. No retry: a lost reply to a POST may
+    still have created the message."""
+    cmd = ["curl", "-sS", "--max-time", str(SEND_TIMEOUT), "-w", "\n%{http_code}",
+           "-X", method, DISCORD_BASE + path, "-H", f"Authorization: Bot {token}"]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json", "--data-raw", json.dumps(body)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=SEND_TIMEOUT + 5)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise RuntimeError(f"Discord {method} {path}: {e.__class__.__name__}")
+    reply, _, code = r.stdout.rpartition("\n")
+    if r.returncode != 0 or not code.strip().startswith("2"):
+        raise RuntimeError(f"Discord {method} {path}: curl rc={r.returncode} HTTP {code.strip()}")
+    try:
+        parsed = json.loads(reply) if reply.strip() else {}
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict) or (method == "POST" and not str(parsed.get("id", "")).isdigit()):
+        raise RuntimeError(f"Discord {method} {path}: unexpected reply")
+    return parsed
+
+def nudge(token, channel, sections, today):
+    """Start a thread in `channel` the way the user does by hand, and show the
+    due chores in it. Hermes answers a thread it didn't open only when
+    @mentioned, so the card says to mention it on the first reply. Raises
+    RuntimeError or FatalSend, leaving no half-made post where it can."""
+    total = sum(len(s["rows"]) for s in sections)
+    late = sum(1 for s in sections for r in s["rows"] if "overdue" in r[5])
+    user = env_value("DISCORD_ALLOWED_USERS").split(",")[0].strip()
+    bot = env_value("DISCORD_APP_ID")
+    head = f"🧹 **{total} {'chore' if total == 1 else 'chores'} due this week**"
+    if late:
+        head += f" ({late} overdue)"
+    if user.isdigit():
+        head = f"<@{user}> {head}"
+    mention = f"<@{bot}>" if bot.isdigit() else "@Hermes"
+    title = (f"## 📋 Due this week (as of {today.strftime('%b %-d, %Y')})\n"
+             f"Reply here with {mention} `done 2,5`. Only your first reply needs the mention.")
+    rendered = render_tables(sections)  # before anything is posted
+    try:
+        if any(s["title"] not in rendered for s in sections):
+            raise RuntimeError("the table images did not render; nothing was posted")
+        starter = discord_api(token, "POST", f"channels/{channel}/messages",
+                              {"content": head, "allowed_mentions": {"parse": [], "users": [user] if user.isdigit() else []}})
+        made = [f"channels/{channel}/messages/{starter['id']}"]
+        try:
+            thread = discord_api(token, "POST", f"{made[0]}/threads",
+                                 {"name": f"task tracker · due this week ({today.strftime('%-d %b')})",
+                                  "auto_archive_duration": 10080})
+            made.insert(0, f"channels/{thread['id']}")
+            status = discord_post_cards(token, thread["id"], title,
+                                        [(section_header(s), rendered[s["title"]]) for s in sections])
+            if status == "rejected":
+                raise RuntimeError("Discord rejected the chore card")
+        except (RuntimeError, FatalSend):
+            # A "chores due" ping with no list helps nobody.
+            for path in made:
+                try:
+                    discord_api(token, "DELETE", path)
+                except RuntimeError as e:
+                    print(f"WARNING: could not remove {path}: {e}", file=sys.stderr)
+            raise
+        save_snapshot(sections, f"discord:{thread['id']}", due_only=True)
+        if status == "unknown":  # it may well have arrived, so keep it
+            raise RuntimeError("the chore card timed out and may or may not have arrived; check the thread")
+        print(f"Nudged: {total} chores in thread {thread['id']}", file=sys.stderr)
+    finally:
+        cleanup(list(rendered.values()))
 
 def cleanup(paths):
     for p in paths:
@@ -623,13 +731,20 @@ def snapshot_target(snap):
 
 def load_snapshot(target):
     """The table last delivered to `target` (a discord:<id> string) — or, when
-    target is None, the most recently delivered table anywhere."""
+    target is None, the most recently delivered table anywhere. If that latest
+    one is a nudge's due-only list it is not guessed at: the caller must say
+    which thread it means."""
     snaps = load_snapshots()
     if target:
         return snaps.get(target)
-    return max(snaps.values(), key=lambda s: str(s.get("shown_at")), default=None)
+    latest = max(snaps.values(), key=lambda s: str(s.get("shown_at")), default=None)
+    if latest and latest.get("due_only"):
+        return {"rows": {}, "need_target": True}
+    return latest
 
-def save_snapshot(sections, target):
+NEED_TARGET = "pass --target discord:<this thread> (the Monday nudge numbers rows differently from the full tracker)"
+
+def save_snapshot(sections, target, due_only=False):
     """Record {row: {id, name}} for the sections actually delivered to `target`
     — what the user now sees there. Rows of sections NOT delivered keep their
     previous mapping (the user still sees the older message for those)."""
@@ -640,6 +755,8 @@ def save_snapshot(sections, target):
             if isinstance(tid, str):
                 rows[row[0]] = {"id": tid, "name": row[1]}
     snaps[target] = {"shown_at": datetime.now().isoformat(timespec="seconds"), "rows": rows}
+    if due_only:  # "done all …" in this thread means only what it lists
+        snaps[target]["due_only"] = True
     tmp = SNAPSHOT_FILE.with_name(SNAPSHOT_FILE.name + ".tmp")
     try:
         tmp.write_text(json.dumps(snaps, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -669,6 +786,8 @@ def resolve(item, tasks, snapshot, notes, fuzzy=True):
     item = item.strip().strip(QUOTES).strip()
     if item.lstrip("#").rstrip(".!?").isdigit():
         item = item.lstrip("#").rstrip(".!?")
+        if snapshot and snapshot.get("need_target"):
+            raise WriteError(f"#{item}: {NEED_TARGET}")
         if snapshot is None:
             raise WriteError(f"#{item}: no table has been shown in this thread yet — show the tracker first, or use the task name")
         row = snapshot["rows"].get(item)
@@ -732,6 +851,12 @@ def cmd_done(args, today):
                     if m.group(1) is None and not args.yes:
                         raise WriteError("bare 'all' marks EVERY task — confirm with the user, then rerun with --yes")
                     found = [t for t in tasks if m.group(1) is None or t.get("category") == m.group(1)]
+                    if snapshot and snapshot.get("need_target"):
+                        raise WriteError(f"'{item}': {NEED_TARGET}")
+                    if snapshot and snapshot.get("due_only"):
+                        shown = {v["id"] for v in snapshot["rows"].values()}
+                        found = [t for t in found if t.get("id") in shown]
+                        notes.append(f"'{item}' = only what this thread's due-this-week list shows")
                     if not found:
                         raise WriteError(f"'{item}': no tasks in that category")
                 else:
@@ -758,7 +883,7 @@ def cmd_done(args, today):
             lines.append(f"✓ {label}: {old or 'never'} → {when} (next due {nxt.strftime('%b %-d')})")
         if not lines:
             raise WriteError("nothing to mark — " + "; ".join(problems))
-        if snapshot and any(i.strip().strip(QUOTES).lstrip("#").rstrip(".!?").isdigit() for i in items):
+        if snapshot and "shown_at" in snapshot and any(i.strip().strip(QUOTES).lstrip("#").rstrip(".!?").isdigit() for i in items):
             notes.append(f"row numbers resolved against the table shown in {snapshot_target(snapshot)} "
                          f"at {snapshot.get('shown_at')}")
         return notes + lines
@@ -804,7 +929,7 @@ def cmd_move(args, today):
             lines.append(f"↔ {label}: {old} → {cat}")
         if not lines:
             raise WriteError("nothing to move — " + "; ".join(problems))
-        if snapshot and any(i.strip().strip(QUOTES).lstrip("#").rstrip(".!?").isdigit() for i in items):
+        if snapshot and "shown_at" in snapshot and any(i.strip().strip(QUOTES).lstrip("#").rstrip(".!?").isdigit() for i in items):
             notes.append(f"row numbers resolved against the table shown in {snapshot_target(snapshot)} "
                          f"at {snapshot.get('shown_at')}")
         return notes + lines
@@ -1007,11 +1132,16 @@ def main():
     parser.add_argument("--target", default=DEFAULT_TARGET, help="Delivery target: discord:<channel_or_thread_id> (default: task tracker thread)")
     parser.add_argument("--json", action="store_true", help="Print sections JSON to stdout, no delivery")
     parser.add_argument("--text-only", action="store_true", help="Send text summary only, no images")
+    parser.add_argument("--nudge", metavar="CHANNEL_ID", help="Start a thread in this channel showing only what is due by Sunday")
     args = parser.parse_args()
 
     today = date.today()
     data = load_data()
     sections = build_sections(data, today)
+    if args.nudge:
+        if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
+            sys.exit(f"ERROR: no task list in {DATA_FILE}")
+        sections = due_sections(data, sections, today, 6 - today.weekday())
 
     if args.json:
         print(json.dumps(sections, indent=2))
@@ -1020,6 +1150,17 @@ def main():
     token = load_token()
     if not token:
         sys.exit(f"ERROR: DISCORD_BOT_TOKEN not found in {ENV_FILE}")
+    if args.nudge:
+        if not args.nudge.isdigit():
+            sys.exit(f"ERROR: --nudge needs a numeric channel id, got {args.nudge!r}")
+        if not sections:
+            print("Nothing due this week; no thread started", file=sys.stderr)
+            return
+        try:
+            nudge(token, args.nudge, sections, today)
+        except (RuntimeError, FatalSend) as e:
+            sys.exit(f"ERROR: {e}")
+        return
     if not args.target.startswith("discord:"):
         sys.exit(f"ERROR: target must be discord:<channel_or_thread_id>, got {args.target!r}")
     cid = channel_id(args.target)
@@ -1036,6 +1177,10 @@ def main():
     except FatalSend as e:
         sys.exit(f"ERROR: {e} — aborted before sending the remaining messages")
 
+def section_header(sec):
+    overdue_count = sum(1 for r in sec["rows"] if "overdue" in r[5])
+    return sec["title"] + (f" — {overdue_count} overdue" if overdue_count else "")
+
 def deliver(token, cid, sections, today, target):
     title = f"## 📋 Task Tracker (as of {today.strftime('%b %-d, %Y')})"
     if not sections:  # nothing to render — say so instead of failing with "no images"
@@ -1049,14 +1194,10 @@ def deliver(token, cid, sections, today, target):
     if not rendered:
         sys.exit("ERROR: no images rendered")
 
-    def header(sec):
-        overdue_count = sum(1 for r in sec["rows"] if "overdue" in r[5])
-        return sec["title"] + (f" — {overdue_count} overdue" if overdue_count else "")
-
     # ONE post: title + one embed card per category (≤10 embeds per message).
     if len(sections) <= 10:
         status = discord_post_cards(token, cid, title,
-                                    [(header(sec), rendered.get(sec["title"])) for sec in sections])
+                                    [(section_header(sec), rendered.get(sec["title"])) for sec in sections])
         if status in ("ok", "unknown"):
             # "unknown" may well have landed: never re-send (duplicates), but record the
             # row numbers the user is most likely looking at.
@@ -1083,7 +1224,7 @@ def deliver(token, cid, sections, today, target):
         # both in a single multipart request so they always arrive paired and ordered.
         for sec in sections:
             img_path = rendered.get(sec["title"])
-            if discord_post(token, cid, f"**{header(sec)}**", img_path):
+            if discord_post(token, cid, f"**{section_header(sec)}**", img_path):
                 sent.append(sec)
                 if img_path:
                     images.append(img_path)  # confirmed sent → safe to delete

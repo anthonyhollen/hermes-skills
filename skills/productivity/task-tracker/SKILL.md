@@ -1,7 +1,7 @@
 ---
 name: task-tracker
 description: "Use when user asks to show, update, add, remove, move, or rename tracked recurring tasks by frequency."
-version: 1.9.0
+version: 1.10.0
 author: Hermes Agent
 license: MIT
 metadata:
@@ -35,6 +35,13 @@ python3 $TT --target <thread>
 ```
 - The script renders image tables and posts them itself (Discord REST multipart) as **one post**: the title, plus one card per category with the category header as the card title and its table inside (since 1.9.0). A `WARNING: single post rejected` means it fell back to one message per category; the tracker still arrived. A `timed out and may or may not have arrived` error means: check the thread before re-running, so nothing is duplicated. Do **NOT** build a Markdown table or use `send_message` / `MEDIA:`. Success prints `Delivered N sections…` to stderr; on exit ≠ 0 or any `ERROR:`/`WARNING:`, tell the user — don't fall back to a hand-made table.
 - Delivering records the row numbers the user now sees in that thread; `done N --target <thread>` resolves against exactly that table.
+
+## Monday nudge (cron, no LLM)
+`~/.hermes/scripts/task_nudge.py`, Mondays 19:00: posts in #general, opens a thread named `task tracker · due this week (…)` and shows only what is overdue or due by Sunday, numbered 1..n. Skipped while the user is away on a trip.
+- In that thread the table is already shown and its rows are recorded for the thread: a reply like "done 2,5" goes straight to **Mark done** with that thread as `<thread>`. Don't run Show first (it would renumber).
+- **Always pass `--target` there**, also for `all …`: in a nudge thread "done all monthly" marks only the monthly chores on its list (name any others). After a nudge, bare row numbers or `all …` without `--target` are refused.
+- Hermes didn't open the thread, so the user's first reply there has to @mention it. A reply without a mention never reaches you.
+- Preview without posting: `python3 $TT --nudge 1 --json`.
 
 ## Mark done
 ```bash
@@ -76,5 +83,6 @@ python3 $TT rename "<exact name or id>" "<new name>"
 | `references/data-and-writes.md` | Schema, backup/undo mechanics, state files, or recovering by hand when the script can't run |
 | `references/discord-delivery.md` | Delivering tables **by hand** (the script already does it) — display format + multipart pattern |
 | `references/canonical-tasks.md` | `task-tracker.json` is lost/corrupt and must be rebuilt |
+| `~/.hermes/scripts/task_nudge.py` | Changing the Monday nudge (channel, away check) |
 | `scripts/test_task_tracker.py` | After any script edit: `python3 scripts/test_task_tracker.py` (runs on a temp copy) |
 | `CHANGELOG.md` | Change history |
