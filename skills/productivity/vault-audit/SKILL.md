@@ -1,7 +1,7 @@
 ---
 name: vault-audit
 category: productivity
-version: 1.4.0
+version: 1.5.0
 description: 'Run the vault audit — check the Obsidian vault for drift against live ground truth (config, cron, installed skills, VIP roster) and fix drift itself; only what it cannot safely decide is reported. Also: clean up MEMORY.md against the vault.'
 author: ham
 triggers:
@@ -37,10 +37,16 @@ The engine is `~/.hermes/scripts/vault_audit.py` (pure Python, **safe by default
 |---|---|
 | `python3 ~/.hermes/scripts/vault_audit.py` | Detect + print report. **No vault edits, no posting** (it does log the run to the recurrence state). |
 | `python3 ~/.hermes/scripts/vault_audit.py --fix` | Also apply the auto-fixable drift (backs up every edited note; orphaned cron output dirs are quarantined, not deleted). |
-| `python3 ~/.hermes/scripts/vault_audit.py --post <channel_id>` | Self-post the report to a Discord channel/thread id (17–20 digits; `<#id>` / `discord:id` accepted), only if there are findings. Test runs go to the **playground** channel. The script posts it — **don't also relay its stdout**. |
+| `python3 ~/.hermes/scripts/vault_audit.py --post <channel_id>` | Self-post a short card (not the full report) to a Discord channel/thread id (17–20 digits; `<#id>` / `discord:id` accepted), only if there are findings. Test runs go to the **playground** channel. The script posts it — **don't also relay its stdout**. |
 
 Exit codes: `0` clean / everything fixed · `1` something left to review (normal, not an error) · `2` bad CLI input ·
 `3` a requested post was not (fully) delivered · `4` internal error (traceback + report printed).
+
+## What Discord gets
+A card, not the report: a verdict (`🟢 … nothing for you` / `🟠 … N things for you`), then each item needing a person
+with what to do (`👉` / `↳`), then one row per changed note (`**Note** · change · change`). The full technical report
+(job ids, old cell text) is what the script prints and what the cron saves to `cron/output/`; relay that one when Ham
+asks for details.
 
 ## What it checks
 Two severities — `references/checks.md` has the full registry and how to add a check.
@@ -78,6 +84,7 @@ There should rarely be any. Do not "tidy" what the audit handles itself; run it 
 - A Routines row or table "not checked" — repair that row (usually a stray `|`); do not hand-edit the values.
 - "says `<id>` runs at …" or "mentions job `<id>`" — the audit could not prove the value is stale. Read the sentence:
   if it states the current schedule, correct that value; if it is history, say so in the sentence ("was …").
+  For a job that was removed, `(retired job)` right after the id clears it.
 - `curator.enabled` differs from the note — do not edit the decision. Ask Ham whether the config change was intended.
 - "family email … is not in the skill VIP_EMAILS" — that sender is not protected from auto-filing. Add it to the triage
   skill's `VIP_EMAILS` if Ham agrees.

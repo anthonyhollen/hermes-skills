@@ -1,5 +1,16 @@
 # Changelog — vault-audit
 
+## 1.5.0 — 2026-12-27 (Discord card: one row per note)
+- **Why:** the posted report was written for a debugger (`productivity/sg-commute version note=v1.14.0 actual=v1.16.0`,
+  job ids, check totals). Ham picked "one row per note" out of three drafts.
+- **Discord now gets** a verdict, the items needing a person with what to do, then one plain-worded row per changed
+  note. A row shows four changes then `+N more`; items needing a person are never cut.
+- **Unchanged:** detection and fixing, what is printed and saved to `cron/output/` (the full report), and when it posts
+  (only when there are findings). If drawing the card fails, the full report is posted instead.
+- A new kind of finding needs a line in `_CARD` (or `card=` on its `add()`); without one its detail is shown as written.
+- **Fixed (since 1.4.0):** the job-count fix replaced the first matching text in Routines, so a dated line with the same
+  count could be rewritten while the current line stayed stale. It now edits the line it checked.
+
 ## 1.4.0 — 2026-12-27 (self-updating: fix drift instead of asking)
 - **Why:** the saved runs showed the same items waiting for a person for up to six weeks (missing Routines rows, the job
   count, archived skills not listed, dead install paths). Ham wants the audit to need no input.

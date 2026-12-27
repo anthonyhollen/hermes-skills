@@ -21,13 +21,13 @@ Two severities:
 Usage:
   vault_audit.py                 # detect, print report to stdout (no edits, no post)
   vault_audit.py --fix           # also apply the `auto` fixes
-  vault_audit.py --post CHANNEL  # self-post report to a Discord channel (only if findings)
+  vault_audit.py --post CHANNEL  # self-post a short card to a Discord channel (only if findings)
   vault_audit.py --post-home     # post to DISCORD_HOME_CHANNEL
   vault_audit.py --quiet         # suppress stdout unless delivery fails
 Exit code: 0 = clean or all drift auto-fixed; 1 = anything unresolved (unfixed drift or review items);
 2 = bad CLI input; 3 = a requested Discord post was not (fully) delivered; 4 = internal error.
 """
-import argparse, datetime, glob, hashlib, json, math, os, re, shutil, subprocess, sys, time, traceback, unicodedata
+import argparse, collections, datetime, glob, hashlib, json, math, os, re, shutil, subprocess, sys, time, traceback, unicodedata
 import urllib.request, urllib.error
 
 import yaml  # PyYAML 6.x, present in the hermes venv
@@ -66,8 +66,8 @@ _WARNED = set()        # (kind, key) pairs already reported this run, so a missi
 _JOBS = []             # one jobs.json snapshot per run, shared by every cron check: [loaded?, jobs|None]
 
 
-def add(check, sev, target, detail, fix=None, action=None, at=None):
-    FINDINGS.append(dict(check=check, sev=sev, target=target, detail=detail, fix=fix, action=action, at=at, applied=False))
+def add(check, sev, target, detail, fix=None, action=None, at=None, card=None):
+    FINDINGS.append(dict(check=check, sev=sev, target=target, detail=detail, fix=fix, action=action, at=at, card=card, applied=False))
 
 
 def _warn_once(kind, key, check, target, detail):
@@ -448,8 +448,25 @@ def _swap_line(old, new):
     return _edit(lambda ls: [new if l == old else l for l in ls] if old in ls else None)
 
 
-def _swap_text(old, new):
-    return lambda text: text.replace(old, new, 1) if text and old in text else None
+def _current_count(rel, text):
+    """(start, end, match) of the note's first CURRENT job count: not in code, a dated section or past tense."""
+    code = _mask(text)                                             # same offsets, code blanked
+    skip, pos = _record_lines(rel, text.splitlines()), 0
+    for n, line in enumerate(text.splitlines(True)):
+        for m in re.finditer(r"\*\*(\d+) active \+ (\d+) paused\*\*", line):
+            a, b = pos + m.start(), pos + m.end()
+            if n not in skip and code[a:b] == m.group(0) and not _PAST.search(line):
+                return a, b, m
+        pos += len(line)
+    return None
+
+
+def _swap_count(rel, token, new):
+    """Replace that current count and no other copy of the same words."""
+    def fn(text):
+        hit = _current_count(rel, text) if text else None
+        return text[:hit[0]] + new + text[hit[1]:] if hit and hit[2].group(0) == token else None
+    return fn
 
 
 def _append_to_section(heading, line, before="## Related"):
@@ -1371,15 +1388,14 @@ def check_crons():
                 continue
             add("cron", "auto", rel, "added missing job `%s` (%s) to the Routines table" % (c["id"], c["name"]),
                 (rel, _add_row(_job_row(c, rows[-1][1], rows[-1][2], text), c["id"], byid)))
-    old_lines = _record_lines(rel, lines)          # a dated "was 7 active + 2 paused" stays
-    mc = next(filter(None, (re.search(r"\*\*(\d+) active \+ (\d+) paused\*\*", l) for n, l in enumerate(lines)
-                            if n not in old_lines and not _PAST.search(l))), None)
+    hit = _current_count(rel, text)                # a dated "was 7 active + 2 paused" stays
+    mc = hit and hit[2]
     if mc and not mass:
         act = sum(1 for c in routine if not c["paused"])
         pau = len(routine) - act
         if (int(mc.group(1)), int(mc.group(2))) != (act, pau):
             add("cron", "auto", rel, "job count %s + %s paused -> %d active + %d paused" % (mc.group(1), mc.group(2), act, pau),
-                (rel, _swap_text(mc.group(0), "**%d active + %d paused**" % (act, pau))))
+                (rel, _swap_count(rel, mc.group(0), "**%d active + %d paused**" % (act, pau))))
 
 
 def check_job_refs():
@@ -1961,7 +1977,8 @@ def check_learned_rules():
         out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         slow = True
     except Exception as e:
-        add("learned", "review", "(rules)", "learned rules could not be evaluated (%s) — some may not have run" % type(e).__name__)
+        add("learned", "review", "(rules)", "learned rules could not be evaluated (%s) — some may not have run" % type(e).__name__,
+            card=("some learned rules didn't run", "Details are in the run file on the Pi."))
     started, done = None, 0
     for line in out.splitlines():     # one JSON line per rule: {"start": id} then {"done": id, "findings": [...]}
         try:
@@ -1975,7 +1992,8 @@ def check_learned_rules():
             done, started = done + 1, None
     if slow:
         add("learned", "review", "(rules)", "learned rule [%s] took > %ds (its regex is too slow) — it and any later rules were skipped; simplify or remove it"
-            % (started or "?", RULES_TIMEOUT))
+            % (started or "?", RULES_TIMEOUT),
+            card=("rule %s is too slow, so it and any later rules were skipped" % (started or "?"), "Simplify or remove it."))
 
 
 def _eval_learned_rules():
@@ -2004,26 +2022,32 @@ def _eval_one_rule(r):
                 sev = "review"        # only value_equals can be fixed in place
             rel = r.get("note")
             if kind not in ("require_in_note", "forbid_in_note", "value_equals") or not isinstance(rel, str) or not rel:
-                add("learned", "review", "(rules)", "rule [%s] skipped: unknown kind %r or missing note" % (rid, kind))
+                add("learned", "review", "(rules)", "rule [%s] skipped: unknown kind %r or missing note" % (rid, kind),
+                    card=("rule %s was skipped: unknown kind or no note" % rid, "Fix it in learned_rules.json."))
                 continue
             try:
                 text = read(rel)
             except Exception:
-                add("learned", "review", rel, "rule [%s]: note not found" % rid)
+                add("learned", "review", rel, "rule [%s]: note not found" % rid,
+                    card=("rule %s can't run: its note is missing" % rid, "Fix it in learned_rules.json."))
                 continue
             why = (" — " + re.sub(r"\s+", " ", str(r["why"]))) if r.get("why") else ""
             if _risky_regex(r.get("pattern", "")) or _risky_regex(r.get("anchor", "")):
-                add("learned", "review", rel, "rule [%s] skipped: its regex has a nested quantifier (could hang the audit) — rewrite it" % rid)
+                add("learned", "review", rel, "rule [%s] skipped: its regex has a nested quantifier (could hang the audit) — rewrite it" % rid,
+                    card=("rule %s was skipped: its regex could hang the audit" % rid, "Rewrite that rule."))
                 continue
             if kind == "require_in_note" and r["must"] not in text:
-                add("learned", sev, rel, "[%s] missing required text %r%s" % (rid, r["must"], why))
+                add("learned", sev, rel, "[%s] missing required text %r%s" % (rid, r["must"], why),
+                    card=("is missing %s" % _card_quote(r["must"], 200), _card_text(r.get("why") or "Rule %s." % rid, 160)))
             elif kind == "forbid_in_note":
                 m = re.search(r["pattern"], text)
                 if m:
-                    add("learned", sev, rel, "[%s] forbidden pattern present: %r%s" % (rid, m.group(0)[:60], why))
+                    add("learned", sev, rel, "[%s] forbidden pattern present: %r%s" % (rid, m.group(0)[:60], why),
+                        card=("contains %s, which rule %s forbids" % (_card_quote(m.group(0)[:60]), rid), _card_text(r.get("why") or "Remove it.", 160)))
             elif kind == "value_equals":
                 if _is_secret_key(r["truth_path"]):
-                    add("learned", "review", rel, "rule [%s] skipped: truth_path %r looks like a credential (never resolved or printed)" % (rid, r["truth_path"]))
+                    add("learned", "review", rel, "rule [%s] skipped: truth_path %r looks like a credential (never resolved or printed)" % (rid, r["truth_path"]),
+                        card=("rule %s was skipped: it points at a credential" % rid, "Remove that rule."))
                     continue
                 truth = _resolve_truth(r["truth_source"], r["truth_path"])
                 ms = list(re.finditer(r["anchor"], text))
@@ -2034,7 +2058,9 @@ def _eval_one_rule(r):
                         continue
                 if truth is None or not m:
                     add("learned", "review", rel, "rule [%s] not verified: %s" % (rid, "truth_path %r not found in %s" % (r["truth_path"], r["truth_source"])
-                                                                             if truth is None else "anchor not found in the note"))
+                                                                             if truth is None else "anchor not found in the note"),
+                        card=("rule %s couldn't be checked: %s" % (rid, "the live value wasn't found" if truth is None else
+                                                              "its line isn't in the note"), "Fix it in learned_rules.json."))
                 elif m.group(1) != truth:
                     inside = m.start(0) <= m.start(1) <= m.end(1) <= m.end(0)
                     new = None
@@ -2049,12 +2075,15 @@ def _eval_one_rule(r):
                         if len(ma) != 1 or ma[0].group(1) != truth:
                             new = None
                     if new is not None:
-                        add("learned", "auto", rel, "[%s] %s = '%s' (actual '%s')%s" % (rid, r["truth_path"], m.group(1), truth, why), (rel, old, new))
+                        add("learned", "auto", rel, "[%s] %s = '%s' (actual '%s')%s" % (rid, r["truth_path"], m.group(1), truth, why), (rel, old, new),
+                            card=("%s %s → %s" % (r["truth_path"], _card_quote(m.group(1)), _card_quote(truth)), ""))
                     else:
                         add("learned", "review", rel, "[%s] %s note='%s' actual='%s'%s%s" % (rid, r["truth_path"], m.group(1), truth, why,
-                            " (anchor matched %d times — not auto-fixed)" % len(ms) if len(ms) > 1 else ""))
+                            " (anchor matched %d times — not auto-fixed)" % len(ms) if len(ms) > 1 else ""),
+                            card=("%s says %s, it is %s" % (r["truth_path"], _card_quote(m.group(1)), _card_quote(truth)), "Edit that note."))
         except Exception as e:
-            add("learned", "review", "(rules)", "rule [%s] raised %s: %s" % (rid, type(e).__name__, e))
+            add("learned", "review", "(rules)", "rule [%s] raised %s: %s" % (rid, type(e).__name__, e),
+                card=("rule %s crashed" % rid, "Fix it in learned_rules.json."))
 
 
 CHECKS = [check_models, check_curator, check_crons, check_job_refs, check_orphaned_output, check_skills,
@@ -2288,6 +2317,328 @@ def build_report(fix_mode):
     return "\n".join(L), bool(applied or fixable or review)
 
 
+# ---------- the Discord card ----------
+# Discord gets a verdict, what needs a person, then one row per note in plain words. The saved run output
+# keeps the full report above, so the card may shorten; it never drops something a person has to act on.
+_CARD_PLACES = {"system": "Run logs", "vault": "Vault", "(audit)": "Audit", "(rules)": "Audit rules"}
+_CARD_PER_ROW = 4           # changes shown on one note's row, and names listed in one merged change
+_CARD_GROUPS = {"added": ("added job", "added %d jobs"), "retired": ("retired job", "retired %d jobs"),
+                "linked": ("added", "added"), "unlinked": ("removed broken link", "removed %d broken links"),
+                "vip": ("added VIP", "added %d VIPs"), "archived": ("listed as archived", "listed as archived"),
+                "logs": ("set aside logs of a removed job", "set aside logs of %d removed jobs")}
+_LEFT_IT = "I didn't change it. If that line is about today's schedule, edit it."
+
+
+def _card_cut(s, limit):
+    s = re.sub(r"\s+", " ", s).strip()
+    return s if len(s) <= limit else s[:limit - 1].rstrip() + "…"
+
+
+def _card_text(s, limit=60):
+    """A name or remark from a note or job, without formatting that could run on when cut short."""
+    return _card_cut(str(s).replace("**", "").replace("[PAUSED]", "").replace("`", ""), limit)
+
+
+def _card_quote(s, limit=80):
+    """A value that must be shown exactly, as a code span (a longer fence if it has backticks of its own)."""
+    s = _card_cut(str(s), limit)
+    fence = "`" * (max(map(len, re.findall(r"`+", s)), default=0) + 1)
+    pad = " " if "`" in s else ""
+    return fence + pad + s + pad + fence
+
+
+def _card_label(jid, label):
+    """A job's name as a finding quotes it, or its id when it has none."""
+    return "`%s`" % jid if label in ("None", "?", "") else _card_text(label)
+
+
+def _card_when(tag):
+    """The days and time a reference tag words, without its expr and punctuation."""
+    return _card_text(re.sub(r"`[^`]*`|\bcron\b|[()]", " ", tag)).strip(" ,;-–—")
+
+
+def _card_cell(cell, expr):
+    now = "" if expr == "None" else " and the job is `%s`" % expr
+    return "The cell reads “%s”%s. Check that cell." % (_card_text(cell), now)
+
+
+def _say(text, hint=""):
+    return None, text, hint
+
+
+def _merge(group, item):
+    return group, item, ""
+
+
+def _card_row(g, job, of):
+    """The changes to one Routines row, which arrive joined in a single finding."""
+    jid, notes = g
+    parts = []
+    m = re.search(r"schedule time (\d\d:\d\d) -> (\d\d:\d\d)", notes)
+    if m:
+        parts.append("%s → %s" % m.groups())
+    elif re.match(r"schedule (?:expr|rewritten)", notes):
+        parts.append("schedule updated")
+    m = re.search(r"(?:^|; )script [\w.-]+ -> ([\w.-]+)", notes)
+    if m:
+        parts.append("script → `%s`" % m.group(1))
+    if "add [PAUSED] marker (paused" in notes:
+        parts.append("paused")
+    if "remove [PAUSED] marker (active" in notes:
+        parts.append("resumed")
+    return _say("%s %s" % (job(jid), ", ".join(parts) or "row updated"))
+
+
+def _card_refs(g, job, of):
+    """The edits to job references on one line of another note."""
+    parts = []
+    for m in re.finditer(r"marked `(\w+)` as a retired job|`(\w+)` is a job again|"
+                         r"`(\w+)` schedule updated: '(.*?)' -> '(.*?)'(?=; |$)", g[0]):
+        if m.group(1):
+            parts.append("marked removed job `%s`" % m.group(1))
+        elif m.group(2):
+            parts.append("%s is a job again" % job(m.group(2)))
+        else:
+            old, new = _card_when(m.group(4)), _card_when(m.group(5))
+            ot, nt = _hm_tokens(old), _hm_tokens(new)
+            if len(ot) == len(nt) == 1 and re.sub(r"\d{1,2}:\d{2}", "", old) == re.sub(r"\d{1,2}:\d{2}", "", new):
+                old, new = "%02d:%02d" % ot[0], "%02d:%02d" % nt[0]          # same days: the times say it
+            moved = old != new and ot and nt
+            parts.append("%s %s" % (job(m.group(3)), "%s → %s" % (old, new) if moved else "schedule updated"))
+    return _say(", ".join(parts) or "job reference updated")
+
+
+def _card_logs(g, job, of):
+    m = re.match(r'"(.*)", last run ', g[1])
+    return _merge("logs", _card_text(m.group(1)) if m else g[0])
+
+
+def _card_for(job_name, of):
+    """" for <job>" unless the row is already named after the job."""
+    return " for %s" % job_name if of(job_name) else ""
+
+
+_ON_OFF = {"true": "on", "false": "off"}
+
+# (check, detail pattern, make) — make(groups, job, of) -> (merge group, phrase, what to do).
+# job(id) is the job's name; of(name) is "name " unless the row is already titled that.
+# A detail that matches nothing is shown as it is, so a new finding is never silently lost.
+_CARD = [
+    ("config", r"config\.yaml is present but unreadable", lambda g, job, of: _say(
+        "can't be read, so the model and curator checks were skipped", "Fix that file.")),
+    ("models", r"(.+?): note says '(.*)', actual '(.*)'$", lambda g, job, of: _say("%s model %s → %s" % g)),
+    ("models", r"could not find the `(\w+)` model line .*\(actual '(.*)'\)$", lambda g, job, of: _say(
+        "no `%s` model line found, so it wasn't checked" % g[0], "The live model is %s." % _card_text(g[1]))),
+    ("models", r"the `pro` line names '(.*)' but also '(.*)' — not changed$", lambda g, job, of: _say(
+        "`pro` line names both %s and %s" % (_card_text(g[0]), _card_text(g[1])), "I can't tell which to keep. Edit that line.")),
+    ("models", r"the `(\w+)` line names several models and none is '(.*)'$", lambda g, job, of: _say(
+        "`%s` line doesn't name the live model %s" % (g[0], _card_text(g[1])), "Edit that line.")),
+    ("curator", r"curator\.enabled is (true|false) in config\.yaml but this note says (true|false)", lambda g, job, of: _say(
+        "says curator is %s, the config has it %s" % (_ON_OFF[g[1]], _ON_OFF[g[0]]),
+        "Was that change on purpose? I never rewrite this one.")),
+    ("curator", r"curator\.enabled is .*, not a boolean", lambda g, job, of: _say(
+        "curator setting isn't true or false, so it wasn't checked", "Fix that setting.")),
+    ("curator", r"no `curator\.enabled: <bool>` token found.*\(actual (\w+)\)$", lambda g, job, of: _say(
+        "doesn't state the curator setting, so it wasn't checked", "Add %s to it, backticks included." % _card_quote("`curator.enabled: %s`" % g[0]))),
+    ("cron", r"`(\w+)` \((.*)\) is no longer in jobs\.json — row moved", lambda g, job, of: _merge("retired", _card_label(g[0], g[1]))),
+    ("cron", r"added missing job `(\w+)` \((.*)\) to the Routines table$", lambda g, job, of: _merge("added", _card_label(g[0], g[1]))),
+    ("cron", r"job count (\d+) \+ (\d+) paused -> (\d+) active \+ (\d+) paused$", lambda g, job, of: _say(
+        ", ".join(["active %s → %s" % (g[0], g[2])] * (g[0] != g[2]) + ["paused %s → %s" % (g[1], g[3])] * (g[1] != g[3]))
+        or "job count tidied")),
+    ("cron", r"cron/jobs\.json is missing", lambda g, job, of: _say(
+        "can't be read, so the job checks were skipped", "Fix that file.")),
+    ("vault", r"could not read `", lambda g, job, of: _say("can't be read, so it wasn't checked", "Check that file.")),
+    ("skill-version", r"could not read `", lambda g, job, of: _say("can't be read, so versions weren't checked", "Check that file.")),
+    ("vip", r"could not read the VIP roster|could not find the `VIP senders:`|the `VIP senders:` line has no", lambda g, job, of: _say(
+        "couldn't read the VIP list, so it wasn't checked", "Check the `VIP senders:` line.")),
+    ("env", r"could not read ", lambda g, job, of: _say(
+        "can't be read, so keys and channel ids weren't checked", "Check that file.")),
+    ("learned", r"learned_rules\.json is unreadable", lambda g, job, of: _say(
+        "the rules file can't be read, so its rules were skipped", "Fix learned_rules.json.")),
+    ("cron", r"could not find the jobs table", lambda g, job, of: _say(
+        "jobs table not found, so the job rows weren't checked", "Restore the ID | Name | Schedule header.")),
+    ("cron", r"(\d+) of (\d+) Routines rows have no job", lambda g, job, of: _say(
+        "%s of %s job rows match no job, so none were retired" % g, "That looks wrong. Check jobs.json.")),
+    ("cron", r"`(.+?)` is in a jobs table that lists no current job", lambda g, job, of: _say(
+        "a jobs table with no current job wasn't checked (`%s`)" % _card_text(g[0]))),
+    ("cron", r"Routines row `(.+?)` has \d+ cells", lambda g, job, of: _say(
+        "the %s row is malformed, so it wasn't checked" % job(g[0]), "Look for a stray | in that row.")),
+    ("cron", r"`(.+?)` schedule cell says (\d\d:\d\d); the job runs (\d\d:\d\d)$", lambda g, job, of: _say(
+        "%s says %s, job runs **%s**" % (job(g[0]), g[1], g[2]), "I left that cell as written. Edit it.")),
+    ("cron", r"`(.+?)` schedule is now `(.*)`; the cell '(.*)' has wording", lambda g, job, of: _say(
+        "%s schedule changed" % job(g[0]), _card_cell(g[2], g[1]))),
+    ("cron", r"`(.+?)` schedule cell '(.*)' can't be reconciled with jobs\.json `(.*)`$", lambda g, job, of: _say(
+        "%s schedule doesn't match the job" % job(g[0]), _card_cell(g[1], g[2]))),
+    ("cron", r"`(.+?)` Script column says `(.*)` but the job runs `(.*)`$", lambda g, job, of: _say(
+        "%s script says %s, job runs %s" % (job(g[0]), _card_text(g[1]), g[2]), "Edit that cell.")),
+    ("cron", r"`(.+?)` is active in jobs\.json but its row still says paused$", lambda g, job, of: _say(
+        "%s row says paused, but the job is active" % job(g[0]), "Edit that row.")),
+    ("cron", r"job `(.+?)` \((.*)\) is missing from Routines table or listed", lambda g, job, of: _say(
+        "%s isn't listed in a form I can use" % _card_label(g[0], g[1]), "Check the jobs table.")),
+    ("cron", r"job `(.+?)` \((.*)\) is missing from Routines table and its id", lambda g, job, of: _say(
+        "%s can't be added to the jobs table" % _card_label(g[0], g[1]), "Add it by hand.")),
+    ("cron", r"`(\w+)` ((?:schedule|script|add \[PAUSED\]|remove \[PAUSED\]) .*)$", _card_row),
+    ("cron-ref", r"mentions job `(\w+)`, which is not in jobs\.json", lambda g, job, of: _say(
+        "mentions job `%s`, which no longer exists" % g[0], "If it was removed, add `(retired job)` right after the id.")),
+    ("cron-ref", r"says `(\w+)` runs at (\d\d:\d\d); jobs\.json fires at (\d\d:\d\d)$", lambda g, job, of: _say(
+        "says %s%s, job runs **%s**" % (g[1], _card_for(job(g[0]), of), g[2]), _LEFT_IT)),
+    ("cron-ref", r"says `(\w+)` runs `(.*)`; jobs\.json has `(.*)`$", lambda g, job, of: _say(
+        "says `%s`%s, job runs `%s`" % (g[1], _card_for(job(g[0]), of), g[2]), _LEFT_IT)),
+    ("cron-ref", r"((?:marked `|`\w+` (?:is a job again|schedule updated)).*)$", _card_refs),
+    ("cron-output-orphan", r"orphaned cron output dir `(.+?)` \((.*)\) — job no longer", _card_logs),
+    ("cron-output-orphan", r"jobs\.json lists no jobs", lambda g, job, of: _say(
+        "jobs.json lists no jobs, so no logs were cleaned", "Check the scheduler.")),
+    ("cron-output-orphan", r"jobs\.json has job ids in an unexpected format", lambda g, job, of: _say(
+        "job ids look wrong, so no logs were cleaned", "Check jobs.json.")),
+    ("cron-output-orphan", r"(\d+) of (\d+) cron output dirs have no job", lambda g, job, of: _say(
+        "%s of %s log folders match no job, so none were cleaned" % g, "That looks wrong. Check jobs.json.")),
+    ("skill-version", r"(\S+) version note=v(\S+) actual=v(\S+)$", lambda g, job, of: _say(
+        "%sv%s → v%s" % (of(os.path.basename(g[0])), g[1], g[2]))),
+    ("skill-path", r"skills/(\S+) is installed again", lambda g, job, of: _say(
+        "%sis installed again" % of(os.path.basename(g[0])))),
+    ("skill-path", r"skills/(\S+) moved to skills/(\S+) — path updated$", lambda g, job, of: _say(
+        "%s%s" % (of(os.path.basename(g[0])), "is now archived" if g[1].startswith(".archive/") else "path updated"))),
+    ("skill-path", r"skills/(\S+) is gone — marked", lambda g, job, of: _say(
+        "%smarked as removed" % of(os.path.basename(g[0])))),
+    ("skill-path", r"references skills/(\S+) which is not installed", lambda g, job, of: _say(
+        "points to skill %s, which isn't installed" % os.path.basename(g[0]), "Check that line.")),
+    ("new-skill", r"new note for your skill ", lambda g, job, of: _say("new note")),
+    ("new-skill", r"(\d+) skills you built have no note", lambda g, job, of: _say(
+        "%s skills have no note; too many at once, so none were created" % g, "Check the skills folder.")),
+    ("moc", r"added \[\[(.+)\]\] to the Skills MOC$", lambda g, job, of: _merge("linked", _card_text(g[0]))),
+    ("moc", r"regroup by page origin: (.*)$", lambda g, job, of: _say(
+        "regrouped %s" % _card_text(", ".join(x.split(" -> ")[0] for x in g[0].split("; ")), 120))),
+    ("moc", r"could not locate the 'Built by Ham'", lambda g, job, of: _say(
+        "section headings not found, so grouping wasn't checked", "Restore the two headings.")),
+    ("moc", r"(\d+) skill notes are not linked here", lambda g, job, of: _say(
+        "%s skill notes aren't linked; too many to add at once" % g, "Check that page.")),
+    ("vip", r"added VIP sender (\S+) from the skill$", lambda g, job, of: _merge("vip", g[0])),
+    ("vip", r"VIP sender (\S+) is in the skill but not", lambda g, job, of: _say(
+        "VIP %s is missing from the list" % g[0], "Add it by hand.")),
+    ("vip", r"family email (\S+) in vault is not in the skill", lambda g, job, of: _say(
+        "family email %s isn't protected from auto-filing" % g[0], "Ask Hermes to add it to the email triage VIPs.")),
+    ("env", r"`(\w+)` is not a key in \.env — marked", lambda g, job, of: _say("marked `%s` as gone from .env" % g[0])),
+    ("env", r"`(\w+)` is in \.env again", lambda g, job, of: _say("`%s` is back in .env" % g[0])),
+    ("env", r"API Reference names `(\w+)` but", lambda g, job, of: _say(
+        "names `%s`, which isn't in .env" % g[0], "Check that line.")),
+    ("ids", r"home channel is now \d+ — updated", lambda g, job, of: _say("home channel updated")),
+    ("ids", r"DISCORD_HOME_CHANNEL is not a channel id", lambda g, job, of: _say(
+        "home channel setting isn't a channel id, so ids weren't checked", "Fix it in .env.")),
+    ("ids", r"DISCORD_HOME_CHANNEL=(\d+) not found in note", lambda g, job, of: _say(
+        "doesn't list the home channel `%s`" % g[0], "Add it, or check which channel the note names.")),
+    ("links", r"dangling wikilink \[\[(.*)\]\] — pointed at \[\[(.*)\]\]$", lambda g, job, of: _say(
+        "link %s → %s" % (_card_text(g[0]), _card_text(g[1])))),
+    ("links", r"dangling wikilink \[\[(.*)\]\] — made plain text$", lambda g, job, of: _merge("unlinked", _card_text(g[0]))),
+    ("links", r"dangling wikilink \[\[(.*)\]\]$", lambda g, job, of: _say(
+        "broken link to %s" % _card_text(g[0]), "Fix or remove it.")),
+    ("links", r"part of the vault can't be listed", lambda g, job, of: _say(
+        "part of it can't be read, so links weren't checked", "Check the folder permissions.")),
+    ("archive", r"listed archived skill '(.+)'$", lambda g, job, of: _merge("archived", g[0])),
+    ("archive", r"'(.+)' is no longer in skills/\.archive/", lambda g, job, of: _say("%s is no longer archived" % g[0])),
+    ("archive", r"no '## Archived' section", lambda g, job, of: _say(
+        "no Archived section, so that list wasn't checked", "Add the heading back.")),
+    ("archive", r"archived skill '(.+)' not listed", lambda g, job, of: _say(
+        "archived skill %s isn't listed" % g[0], "Add it by hand.")),
+    ("archive", r"MOC Archived section lists '(.+)' but", lambda g, job, of: _say(
+        "lists %s as archived, but it isn't in the archive" % g[0], "Check that line.")),
+    ("state", r"recurrence state was unreadable", lambda g, job, of: _say("its run history was unreadable, so it started fresh")),
+    ("prune", r"could not list", lambda g, job, of: _say("old set-aside logs weren't cleared out")),
+]
+
+
+def _card_strip(detail):
+    """(detail without the run's suffixes, recurrence note, did an auto-fix fail)."""
+    seen = ""
+    m = re.search(r"\s+\U0001F4CC seen on (\d+) of the last (\d+) audit days$", detail)
+    if m:
+        seen, detail = "📌 Flagged on %s of the last %s audit days." % m.groups(), detail[:m.start()]
+    bare = re.sub(r"\s\[auto-fix .*\]$", "", detail, flags=re.S)
+    failed = bare != detail
+    return re.sub(r" — moved to scripts/\.vault_audit_orphans/[^/]+/$", "", bare), seen, failed
+
+
+def _card_item(check, detail, job, of, card=None):
+    if card:
+        return _say(*card)
+    if check.startswith("check_"):
+        return _say("the %s check crashed and didn't run" % check[6:].replace("_", " "), "Details are in the run file on the Pi.")
+    for name, pattern, make in _CARD:
+        m = name == check and re.match(pattern, detail, re.S)
+        if m:
+            return make(m.groups(), job, of)
+    return _say(_card_text(detail, 200))
+
+
+def _card_place(target):
+    """The note's name; a SKILL.md is named after its skill."""
+    parts = target.split("/")
+    name = parts[-2] if parts[-1] == "SKILL.md" and len(parts) > 1 else parts[-1]
+    return _CARD_PLACES.get(target) or _card_text(re.sub(r"\.md$", "", name))
+
+
+def _card_merged(group, items):
+    one, many = _CARD_GROUPS[group]
+    times = collections.Counter(items)          # keeps first-seen order; a repeated name is shown "×2"
+    names = list(times)[:_CARD_PER_ROW]
+    more = len(items) - sum(times[n] for n in names)
+    shown = ", ".join(n if times[n] == 1 else "%s ×%d" % (n, times[n]) for n in names) + (" +%d more" % more if more else "")
+    lead = one if len(items) == 1 else many.replace("%d", str(len(items)))
+    return "%s: %s" % (lead, shown)
+
+
+def build_digest():
+    """The Discord card for the current findings."""
+    names = {c["id"]: c["name"] for c in gt_crons() or [] if c["name"]}
+    job = lambda jid: _card_text(names[jid]) if jid in names else "`%s`" % _card_text(jid)
+    todo, fixed, waiting, count = [], {}, {}, 0
+    for f in FINDINGS:
+        target = f["target"]
+        place = _card_place(target)
+        of = lambda name, place=place: "" if _norm(name) == _norm(place) else name + " "
+        detail, seen, failed = _card_strip(f["detail"])
+        group, text, hint = _card_item(f["check"], detail, job, of, f.get("card"))
+        if not f["applied"] and f["sev"] != "auto":
+            text = _card_merged(group, [text]) if group else text
+            if failed:
+                text, hint = "couldn't apply: %s" % text, "The automatic fix didn't work."
+            count += 1
+            todo.append("👉 **%s** · %s" % (place, text))
+            if hint or seen:
+                todo.append("↳ %s" % " ".join(x for x in (hint, seen) if x))
+            continue
+        row = (fixed if f["applied"] else waiting).setdefault(target, [place, {}])[1]
+        if group:
+            row.setdefault(group, []).append(text)
+        else:                            # a tuple key can't collide with a group name. A repeat among Routines rows
+            row[(text,)] = row.get((text,), 0) + 1 if f["check"] == "cron" else 1     # is another job of that name
+
+    def rows(found, prefix=""):
+        for place, chunks in sorted(found.values(), key=lambda v: v[0] == "Routines"):      # skill notes first
+            parts = [_card_merged(k, v) if isinstance(k, str) else k[0] + " ×%d" % v * (v > 1) for k, v in chunks.items()]
+            more = len(parts) - _CARD_PER_ROW
+            yield "%s**%s** · %s" % (prefix, place, " · ".join(parts[:_CARD_PER_ROW] + ["+%d more" % more] * (more > 0)))
+
+    left = sum(1 for f in FINDINGS if f["sev"] == "auto" and not f["applied"])
+    if count:
+        head = "## 🟠 Vault · %d thing%s for you" % (count, "" if count == 1 else "s")
+    elif left:
+        head = "## 🟠 Vault · %d not fixed yet" % left
+    else:
+        head = "## 🟢 Vault up to date · nothing for you"
+    body = todo + list(rows(fixed)) + list(rows(waiting, "🔧 not fixed yet · "))
+    return "\n".join([head] + (body or ["✓ %d checks passed" % len(CHECKS)]))
+
+
+def _card(report):
+    """The card, or the full report if drawing it fails: a formatting bug must not cost the post."""
+    try:
+        card = build_digest()
+    except Exception as e:
+        sys.stderr.write("[vault-audit] card failed (%s) — posting the full report\n" % type(e).__name__)
+        card = report
+    return card.encode("utf-8", "backslashreplace").decode("utf-8")   # a non-UTF-8 name can't crash the post
+
+
 DISCORD_LIMIT = 1900          # UTF-16 units per message (Discord's hard cap is 2000)
 DELIVERY_BUDGET = 240.0       # seconds for the whole post, well inside the 600 s cron watchdog
 
@@ -2409,7 +2760,7 @@ def _channel_arg(s):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Audit the Hermes Obsidian vault for drift.")
     ap.add_argument("--fix", action="store_true", help="apply auto-fixable drift in place (with backups)")
-    ap.add_argument("--post", metavar="CHANNEL", help="self-post the report to this Discord channel id (only if findings)")
+    ap.add_argument("--post", metavar="CHANNEL", help="self-post a short card to this Discord channel id (only if findings)")
     ap.add_argument("--post-home", action="store_true", help="self-post to DISCORD_HOME_CHANNEL")
     ap.add_argument("--quiet", action="store_true", help="suppress stdout unless delivery fails")
     ap.add_argument("--learn-rule", metavar="JSON", help="append a learned drift rule (JSON) and exit")
@@ -2465,7 +2816,7 @@ def main(argv=None):
                 print(report, flush=True)
             return 3
     post_failed = False
-    if channel and has_findings and not post_discord(channel, report):
+    if channel and has_findings and not post_discord(channel, _card(report)):
         post_failed = True
         sys.stderr.write("[vault-audit] Discord delivery FAILED — the report above was not (fully) delivered\n")
         if args.quiet:   # deliver:local fallback: ensure the saved job-output isn't empty

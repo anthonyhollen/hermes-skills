@@ -2030,6 +2030,238 @@ def schedule_cells_keep_unrelated_times_and_hand_text():
     assert "| Mon-Fri 06:00 (`0 6 * * 1-5`), skips SG public holidays |" in routines_of(h), routines_of(h)
 
 
+# ---------- the Discord card (1.5.0) ----------
+def posted(h, argv=("--fix", "--post-home")):
+    """(the text that went to Discord, stdout) for a run whose posts all succeed."""
+    rc, out, err, m = run(h, list(argv), post=lambda n: True)
+    assert "card failed" not in err, err
+    return "\n".join(c.rstrip("\n") for c in m.post_calls), out
+
+
+MONITORS = [job("dddddddddd04", "Monitor (hourly)", "0 * * * *", "um.py"),
+            job("eeeeeeeeee05", "Monitor (23:30)", "30 23 * * *", "um.py")]
+
+
+@case
+def card_has_one_row_per_note_and_stdout_keeps_the_full_report():
+    h = make_home(jobs=JOBS + MONITORS)
+    skill(h, "cat/tool", version="1.3.0")
+    card, out = posted(h)
+    assert card == ("## 🟢 Vault up to date · nothing for you\n"
+                    "**Tool** · v1.2.0 → v1.3.0\n"
+                    "**Routines** · added 2 jobs: Monitor (hourly), Monitor (23:30) · active 2 → 4"), card
+    assert "Auto-fixed (4)" in out and "`dddddddddd04`" in out and "version note=v1.2.0 actual=v1.3.0" in out, out
+
+
+@case
+def card_puts_what_needs_a_person_first():
+    body = HEAD + "- `aaaaaaaaaa01` posts at 07:25 and `0 9 * * 0` was never its expr.\n"
+    h = make_home(jobs=moved("40 7 * * 2,3,4"), extra_notes={TOOL: HEAD + "Job `aaaaaaaaaa01` runs at 07:25 each time.\n"})
+    skill(h, "cat/tool", version="1.3.0")
+    card, out = posted(h)
+    lines = card.split("\n")
+    assert lines[:3] == ["## 🟠 Vault · 1 thing for you",
+                         "👉 **Tool** · says 07:25 for Morning Thing, job runs **07:40**",
+                         "↳ I didn't change it. If that line is about today's schedule, edit it."], card
+    assert "**Routines** · Morning Thing 07:25 → 07:40" in lines and "**Tool** · v1.2.0 → v1.3.0" in lines, card
+
+
+@case
+def card_says_when_a_decision_changed_and_how_long_it_has_been_open():
+    h = review_home()
+    days = ["2026-01-01", "2026-01-02"]
+    card, out = posted(h)
+    assert card.startswith("## 🟠 Vault · 2 things for you\n"), card
+    assert "👉 **Decisions** · says curator is off, the config has it on\n↳ Was that change on purpose?" in card, card
+    state = os.path.join(h, "scripts", ".vault_audit_state.json")
+    data = json.load(open(state))
+    data["runs"] = [dict(data["runs"][-1], date=d + " 10:30") for d in days]
+    open(state, "w").write(json.dumps(data))
+    card, out = posted(h)
+    assert "📌 Flagged on 3 of the last 3 audit days." in card, card
+
+
+@case
+def card_shortens_long_rows_but_never_drops_an_item():
+    extra = [job("%012x" % (0xabc000000000 + i), "Job %d" % i, "0 %d * * *" % i, "j.py") for i in range(1, 8)]
+    links = "".join("[[Nowhere %d]]\n" % i for i in range(40))
+    h = make_home(jobs=JOBS + extra, extra_notes={"Ops.md": links})
+    card, out = posted(h)
+    assert "added 7 jobs: Job 1, Job 2, Job 3, Job 4 +3 more" in card, card
+    m = run(make_home(extra_notes={"Ops.md": links}), [])[3]
+    m.FINDINGS[:] = [dict(check="links", sev="review", target="Ops.md", detail="dangling wikilink [[N%d]]" % i,
+                          fix=None, action=None, at=None, applied=False) for i in range(40)]
+    big = m.build_digest()
+    assert big.startswith("## 🟠 Vault · 40 things for you") and big.count("👉") == 40, big
+
+
+@case
+def card_marks_a_fix_that_did_not_apply():
+    m = run(make_home(), [])[3]
+    m.FINDINGS[:] = [dict(check="skill-version", sev="review", target="Hermes Agent/Skills/Tool.md",
+                          detail="cat/tool version note=v1.0.0 actual=v1.2.0 [auto-fix skipped: anchor gone]",
+                          fix=None, action=None, at=None, applied=False)]
+    assert m.build_digest() == ("## 🟠 Vault · 1 thing for you\n👉 **Tool** · couldn't apply: v1.0.0 → v1.2.0\n"
+                                "↳ The automatic fix didn't work."), m.build_digest()
+
+
+@case
+def card_shows_an_unknown_finding_and_a_crashed_check_in_words():
+    m = run(make_home(), [])[3]
+    f = dict(fix=None, action=None, at=None, applied=False, sev="review")
+    m.FINDINGS[:] = [dict(f, check="brand-new", target="Ops.md", detail="something nobody has worded yet"),
+                     dict(f, check="check_crons", target="(audit)", detail="check_crons raised KeyError: 'x' — that check did not run")]
+    card = m.build_digest()
+    assert "👉 **Ops** · something nobody has worded yet" in card, card
+    assert "👉 **Audit** · the crons check crashed and didn't run" in card, card
+
+
+@case
+def card_that_cannot_be_drawn_falls_back_to_the_full_report():
+    m = run(make_home(), [])[3]
+    m.build_digest = lambda: {}["boom"]
+    with redirect_stderr(io.StringIO()):
+        assert m._card("THE FULL REPORT") == "THE FULL REPORT"
+
+
+def card_of(h):
+    """The card for a --fix run, built from the same findings the run posted."""
+    return run(h, ["--fix"])[3].build_digest()
+
+
+def rules_home(*rules, **notes):
+    h = make_home(extra_notes={"Ops.md": notes.get("body", "x\n")})
+    open(os.path.join(h, "scripts", "learned_rules.json"), "w").write(json.dumps({"rules": list(rules)}))
+    return h
+
+
+@case
+def card_shows_rule_values_whole_and_exactly():
+    value = {"id": "v", "kind": "value_equals", "note": "Ops.md", "anchor": "name: (\\w+)", "truth_source": "config",
+             "truth_path": "bot.name"}
+    h = rules_home(value, body="name: Hermes\n")
+    open(os.path.join(h, "config.yaml"), "a").write("bot:\n  name: \"Ham's bot — v2\"\n")
+    assert "bot.name says `Hermes`, it is `Ham's bot — v2`" in card_of(h), card_of(h)
+    for must in ("## Backups — encrypted only", "**Owner:** Ham", "[PAUSED]"):
+        h = rules_home({"id": "r", "kind": "require_in_note", "note": "Ops.md", "must": must, "why": "recorded decision"})
+        card = card_of(h)
+        assert "👉 **Ops** · is missing `%s`\n↳ recorded decision" % must in card, card
+
+
+@case
+def card_names_the_rule_that_could_not_run():
+    rules = [{"id": i, "kind": "value_equals", "note": "Ops.md", "anchor": "n: (\\w+)", "truth_source": "config",
+              "truth_path": "no.such"} for i in ("first", "second")]
+    card = card_of(rules_home(*rules, body="n: 1\n"))
+    assert "rule first couldn't be checked: the live value wasn't found" in card, card
+    assert "rule second couldn't be checked" in card, card
+
+
+@case
+def card_advice_for_a_removed_job_actually_clears_it():
+    line = "Watcher `a1b2c3d4e5f6` posts the summary.\n"
+    h = make_home(extra_notes={"Ops.md": line})
+    card = card_of(h)
+    assert "add `(retired job)` right after the id" in card, card
+    open(vpath(h, "Ops.md"), "w").write(line.replace("f6`", "f6` (retired job)"))
+    assert "a1b2c3d4e5f6" not in card_of(h), card_of(h)
+
+
+@case
+def count_fix_changes_the_current_line_not_a_dated_one():
+    old = "## History\n- 2026-06-01 note\nScheduled jobs - **2 active + 1 paused**.\n\n## Now\n"
+    r = ROUTINES.replace("# Routines\n\n", "# Routines\n\n" + old)
+    h = make_home(jobs=JOBS + MONITORS[:1], routines=r)
+    out, _ = fix_twice(h)
+    got = routines_of(h)
+    assert got.count("**2 active + 1 paused**") == 1 and got.count("**3 active + 1 paused**") == 1, got
+    assert got.index("**2 active") < got.index("## Now") < got.index("**3 active"), got
+
+
+@case
+def card_counts_jobs_that_share_a_name():
+    twins = [job("%012x" % (0xfee000000000 + i), "Reminder", "0 %d * * *" % i, "r.py") for i in (1, 2, 3)]
+    card = card_of(make_home(jobs=JOBS + twins))
+    assert "added 3 jobs: Reminder ×3 · active 2 → 5" in card, card
+
+
+@case
+def card_uses_the_id_for_a_job_with_no_name():
+    nameless = dict(job("abcdefabc123", "x", "0 9 * * *", "n.py"), name=None)
+    card = card_of(make_home(jobs=JOBS + [nameless]))
+    assert "added job: `abcdefabc123`" in card and "None" not in card, card
+
+
+@case
+def card_shows_a_change_of_day():
+    h = make_home(jobs=moved("0 8 * * 3"), extra_notes={"Ops.md": "- `aaaaaaaaaa01` - `25 7 * * 2,3,4` (Tue/Wed/Thu 07:25)\n"})
+    seen(h, aaaaaaaaaa01=["25 7 * * 2,3,4"])
+    card = card_of(h)
+    assert "**Ops** · Morning Thing Tue/Wed/Thu 07:25 → Wed 08:00" in card, card
+    h = make_home(jobs=moved("40 7 * * 2,3,4"), extra_notes={"Ops.md": "- `aaaaaaaaaa01` - `25 7 * * 2,3,4` (Tue/Wed/Thu 07:25)\n"})
+    seen(h, aaaaaaaaaa01=["25 7 * * 2,3,4"])
+    card = card_of(h)
+    assert "**Ops** · Morning Thing 07:25 → 07:40" in card, card
+
+
+@case
+def card_keeps_the_value_needed_to_act():
+    h = make_home(extra_notes={"Hermes Agent/Operations.md": OPS.replace("Home channel 1000000000000000001.\n", ""),
+                               "Hermes Agent/Decisions.md": "# Decisions\nnothing here\n"})
+    card = card_of(h)
+    assert "home channel `1000000000000000001`" in card, card
+    assert "Add `` `curator.enabled: false` `` to it" in card, card
+
+
+@case
+def card_with_an_undecodable_name_still_posts():
+    m = run(make_home(), [])[3]
+    m.FINDINGS[:] = [dict(check="archive", sev="review", target=MOC, detail="archived skill 'bad\udcff' not listed in the MOC Archived section",
+                          fix=None, action=None, at=None, applied=False)]
+    m._card("x").encode("utf-8")
+
+
+@case
+def count_fix_never_edits_a_count_shown_as_code_and_copes_with_odd_separators():
+    example = "```\n**2 active + 1 paused**\n```\nWrite it as `**2 active + 1 paused**`.\n\n"
+    for head in (example, "2026-12-01 sync.\u2028"):
+        r = ROUTINES.replace("# Routines\n\n", "# Routines\n\n" + head)
+        h = make_home(jobs=JOBS + MONITORS[:1], routines=r)
+        fix_twice(h)
+        got = open(vpath(h, "Hermes Agent/Routines.md"), encoding="utf-8").read()
+        assert got.count("**3 active + 1 paused**") == 1 and got.startswith("# Routines\n\n" + head), got
+
+
+@case
+def card_value_with_backticks_can_be_copied_back():
+    must = "Skill: `cat/tool`"
+    h = rules_home({"id": "r", "kind": "require_in_note", "note": "Ops.md", "must": must})
+    assert "is missing `` Skill: `cat/tool` ``" in card_of(h), card_of(h)
+    h = make_home(extra_notes={"Hermes Agent/Decisions.md": "# Decisions\nnothing here\n"})
+    assert "Add `` `curator.enabled: false` `` to it, backticks included." in card_of(h), card_of(h)
+    open(vpath(h, "Hermes Agent/Decisions.md"), "a").write("- `curator.enabled: false`\n")
+    assert "curator" not in card_of(h), card_of(h)
+
+
+@case
+def card_shows_a_change_of_monthly_day():
+    h = make_home(jobs=moved("0 10 28 * *"), extra_notes={"Ops.md": "- `aaaaaaaaaa01`, **27th 09:30 SGT** (`30 9 27 * *`)\n"})
+    seen(h, aaaaaaaaaa01=["30 9 27 * *"])
+    card = card_of(h)
+    assert "27th 09:30 SGT → 28th 10:00 SGT" in card, card
+
+
+@case
+def card_counts_two_jobs_of_one_name_paused_together():
+    pair = [job("%012x" % (0xfab000000000 + i), "Monitor", "0 %d * * *" % i, "m.py") for i in (1, 2)]
+    h = make_home(jobs=JOBS + pair)
+    run(h, ["--fix"])
+    stopped = [dict(j, enabled=False, paused_at="2026-12-27T10:00:00+08:00") for j in pair]
+    open(os.path.join(h, "cron", "jobs.json"), "w").write(json.dumps({"jobs": JOBS + stopped}))
+    card = card_of(h)
+    assert "Monitor paused ×2" in card, card
+
+
 if __name__ == "__main__":
     failed = [r for r in RESULTS if not r[1]]
     for name, ok, msg in RESULTS:

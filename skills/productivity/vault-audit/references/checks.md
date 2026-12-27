@@ -81,6 +81,11 @@ tagged `📌 seen on N of the last M audit days` — same-day manual runs count 
 kept). (1.3.0 changed the id for findings that contain ids — those restart their count once.)
 
 ## Delivery (`--post` / the weekly cron)
+What is posted is `build_digest()`'s card, not the printed report. It words each finding through `_CARD`
+(check name + detail pattern → phrase and what to do; learned rules pass `card=` to `add()` instead) and groups applied fixes into one row per note. **Changing the
+wording of a finding's detail means updating its `_CARD` pattern**; an unmatched detail is shown as written. If the card
+raises, the full report is posted and stderr says so.
+
 Text-only urllib JSON POST (User-Agent set; `allowed_mentions: {parse: []}`, `flags: 4`), token from `~/.hermes/.env`.
 Messages are split at 1880 UTF-16 units (+ a `(part i/n)` marker). Each message carries a deterministic `nonce` with
 `enforce_nonce`, so retries (429 honouring a sane `retry_after`, 5xx, network/timeouts) can't duplicate it; the whole
