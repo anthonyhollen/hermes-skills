@@ -1,7 +1,7 @@
 ---
 name: sg-commute
 description: Singapore parking / car park finder (live HDB, LTA and URA lots + EV chargers near a postal code or address, posted to Discord) plus commute routes, weather/rain/PM2.5 and the morning/evening commute reports.
-version: 1.14.0
+version: 1.15.0
 author: Nous Research
 license: MIT
 metadata:
@@ -36,6 +36,7 @@ Both deliver to #alerts (`deliver: discord:1499972245437550602`). The evening sc
 - **To change what a report says, edit the script** — the job's `prompt` is not read for `no_agent` jobs. To change a schedule/target use `hermes cron edit <id> …`; never hand-edit `~/.hermes/cron/jobs.json` (the gateway rewrites it).
 - **Test off-schedule without posting:** `morning_commute.py innovis|amk` (a destination argument = print only) and `evening_weather.py`. **Never run `morning_commute.py` with no argument by hand on Tue–Thu: that is cron mode and posts to #alerts.** Outside Tue–Thu it is silent, which is not a failure. To post a test copy, add `--post-to <channel_id>` (e.g. the playground).
 - **Destination by day = `SCHEDULE` in `morning_commute.py`** (weekday → `"innovis"`/`"amk"`); the addresses, rain stations and route rules live in `DEST_PROFILES`. Wed moved AMK → Innovis on 2026-10-14; to put AMK back on a day, set that day to `"amk"` in `SCHEDULE` (a day outside Tue–Thu also needs `hermes cron edit b617d89da15b --schedule …`). Before re-sending a "missing" report, check `~/.hermes/cron/output/<job_id>/` for a fresh run (double-delivery).
+- The morning report is a short layout the user approved line by line (v1.15.0) — don't add lines or words without asking them.
 - Formats and per-section logic: `references/commute-report.md` (morning) and `references/evening-weather-workflow.md` (evening).
 
 ## Still-live rules (details in the references)

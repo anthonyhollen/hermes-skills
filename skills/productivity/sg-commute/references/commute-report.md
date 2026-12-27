@@ -17,102 +17,53 @@ Day-of-week comes from the Pi clock (`datetime.now().weekday()`, TZ Asia/Singapo
 
 ## Report Format
 
-The exact current output (all variants of each line) is in `developer-guide.md` → *Morning Report Format*. In short:
+Short layout approved by the user on 2026-12-27 (v1.15.0). They skim this report, so **don't add lines or words without asking them**. `render()` in the script builds it.
 
 ```
-## ☀️ Morning Commute Update
-
-**1. Today's Weather** - Forecast: *<forecast>*, Temp: *<low>–<high>°C*, Humidity: *<low>–<high>%*, Wind: *<dir> <low>–<high> km/h*
-• 6am–Midday: <text> <emoji>      ← one line per 24hr period, labelled from each period's OWN timePeriod
-• Midday–6pm: <text> <emoji>         (the periods slide with the clock — never hardcode labels)
-• 6pm–6am (tonight): <text> <emoji>
-
-**2. Next 2 Hours Weather** *(Pasir Ris — Home)*
-• Valid period: <HHMM start> – <HHMM end> SGT
-• Pasir Ris: <forecast> <emoji>
-
-**3. Rain Check near <X>** - *S71 - Kent Ridge Rd (1.1km away): 0.0mm in last 5 min - no rain ☁️*
-• No flood alerts currently in effect
-
-**4. Air Quality** - East region: *<value> µg/m³ (<level> <emoji>)*, Regional avg: *<avg> µg/m³ (<level> <emoji>)*
-• WHO PM2.5 scale: 🟢 0–9 Good / 🟡 10–19 Moderate / 🟠 20–49 Unhealthy (Sensitive) / 🔴 50–99 Unhealthy / 🟣 100+ Very Unhealthy
-
-**5. Commute to <DEST>** *(<address>)*
-• Distance: <X.X> km
-• Normal: ~<YY> min
-• Current: ~<ZZ> min (traffic-aware) <traffic emoji>
-
-*(Map polyline: 🟢 light / 🟡 moderate / 🔴 heavy / 🔵 no data)*
-MEDIA:/tmp/route_<dest>.png
+## <🟢|🟡|🔴> <MM> min to <DEST> (<+/-N>min)
+⚠️ <route warning>                                          ← only if ECP fallback / route suspect
+<🌦️|🌧️> **<Light|Moderate|Heavy> rain at <place> · X.Xmm/5min** · no floods   ← only if raining at the gauge
+⚠️ **Flood alert in effect**                                 ← only if alerted; always below rain
+<dot> PM2.5: <band> (<value>)                                ← bold from 20 µg/m³ up
+🏠 Now <icon> › 🏢 PM <icon> › 🏠 Night <icon> · <low>–<high>°C
+<icon> <Island outlook> possible today                       ← only if wet outlook AND not raining
+✅ <place> rain 0.0mm · no floods                             ← only if not raining
 ```
-(The `MEDIA:` line appears only in print-only runs and the self-post fallback; the scheduler strips it and attaches the PNG as a separate message. The map is used only when curl exited 0 and the file has both the PNG signature and the IEND trailer.)
+
+The route map is attached on every run (line coloured by traffic).
+
+Failure wording (a failed source is never folded into an all-clear): `## ⚠️ <DEST> drive time unavailable`, `## 🔵 <MM> min to <DEST> (no traffic data)`, `⚠️ PM2.5 unavailable`, `⚠️ No rain reading at <place>`, `⚠️ Flood status unavailable`, `❔` for a missing forecast icon. Short reasons sit in `-#` subtext lines at the bottom. `· no floods` is printed only when the flood check succeeded and is clear.
+
+(`MEDIA:/tmp/route_<dest>.png` appears only in print-only runs and the self-post fallback; the scheduler strips it and attaches the PNG as a separate message. The map is used only when curl exited 0 and the file has both the PNG signature and the IEND trailer.)
 
 ## Section Details
 
-### Section 1 — Today's Weather (24hr forecast)
+All data.gov.sg responses are wrapped in `data`; fetch with `curl` (urllib gets a silent 403).
 
-Source: `https://api-open.data.gov.sg/v2/real-time/api/twenty-four-hr-forecast`
+### Weather line (`fetch_forecast`, `fetch_nowcast`)
 
-**⚠️ Response wrapped in `data` key** — `w24["data"]["records"][0]["general"]`
-Fields: `temperature.low/high`, `relativeHumidity.low/high`, `wind.direction`, `wind.speed.low/high`
-Periods: `w24["data"]["records"][0]["periods"]` — each has `timePeriod.start/end/text` and `regions.<region>.text`
-Timestamps carry `+08:00` already (the scripts' `hhmm()` converts any other offset to SGT) — do NOT add 8 h.
+| Part | Source | Area |
+|------|--------|------|
+| Now | `two-hr-forecast` | Pasir Ris (falls back to the first area, named in a `-#` line) |
+| PM | `twenty-four-hr-forecast`, block starting 12:00 | the destination's `region` (Innovis = south) |
+| Night | same, block starting 18:00 | `HOME_REGION` (east) |
+| °C and "possible today" | same, `general` | whole island |
 
-Use East region (`periods[].regions.east.text`) for Pasir Ris forecast.
+- Pick 24-hr blocks by each block's `timePeriod.start` hour, never by index — they slide with the clock. An ended or missing block shows ❔.
+- Stalled readings are set aside, not shown as now: rain or flood feed older than 30 min → "No rain reading" / "Flood status unavailable"; PM2.5 older than 2 h → "PM2.5 unavailable"; each with a `-#` line giving the last time. "PM" is only ever today's 12:00 block.
+- An expired nowcast shows ❔. A 24-hr bulletin more than 12 h old keeps only its blocks that have not ended (no outlook or temperature) and says when NEA last updated. Seen 2026-12-27: both forecast feeds stalled for a day while rain and PM2.5 stayed live.
+- `region` is the nearest of data.gov.sg's five region reference points to the destination (the API publishes no borders): Innovis → south, AMK → north.
+- Icons come from `wx_icon` (haze/fog 🌫️, windy 💨, unknown wording printed as-is) on top of `wx_emoji`.
 
-Emoji: 🌧️ Thundery Showers, ☁️ Cloudy, ⛅ Partly Cloudy, 🌦️ Showers
+### Rain and floods (`fetch_rain_flood`)
 
-### Section 2 — Next 2 Hours (2hr nowcast)
+`rainfall` (v2), station S71 Kent Ridge Rd for Innovis, S109 for AMK. **The value is a 5-MINUTE total** (`readingType` "TB1 Rainfall 5 Minute Total F", 0.2 mm ticks): ×12 gives mm/h, banded <2.5 light / <7.6 moderate / ≥7.6 heavy. If `readingType` stops saying "5 Minute" the raw value and type are shown without bands. Fewer than 60 stations = no reading.
 
-Source: `https://api-open.data.gov.sg/v2/real-time/api/two-hr-forecast`
+`weather/flood-alerts` is island-wide. Only the NEWEST 2-minute snapshot counts as "in effect"; readings only in older snapshots of the ~48-min window → "Flood alert in the last 45 min (may have cleared)"; a failed/odd payload → "Flood status unavailable".
 
-**⚠️ Response wrapped in `data` key** — `w2["data"]["items"][0]`
-Valid period: `w2["data"]["items"][0]["valid_period"]` (snake_case — NOT camelCase)
-Forecasts: `w2["data"]["items"][0]["forecasts"][]` — each has `.area` and `.forecast`
+### Air (`fetch_pm25`)
 
-**Pasir Ris matching** (fuzzy):
-1. Exact: `"Pasir Ris"`
-2. Partial: starts with `"Pasir Ris"` (e.g. `"Pasir Ris Central"`)
-3. Fallback: first available area, note: *"Nearest area: <name>"*
-
-**⚠️ Always use `curl`** — urllib silently returns HTTP 403 on this endpoint.
-
-### Section 3 — Rain Check
-
-Source: `https://api-open.data.gov.sg/v2/real-time/api/rainfall`
-
-**⚠️ Use v2 endpoint ONLY — v1 (`/v1/weather/rainfall`) requires an API token and returns "Missing Authentication Token".** The correct endpoint is `https://api-open.data.gov.sg/v2/real-time/api/rainfall` with no authentication.
-
-Station mapping:
-| Day | Destination | Station | Station Name | Distance |
-|-----|-------------|---------|--------------|----------|
-| Tue / Wed / Thu | Innovis | S71 | Kent Ridge Rd | ~1.1km |
-| *(when scheduled)* | AMK | S109 | Ang Mo Kio Ave 5 | ~1.3km |
-
-Rainfall value interpretation — **the value is a 5-MINUTE total** (`readingType` "TB1 Rainfall 5 Minute Total F"; the gauge ticks in 0.2 mm), so the script converts ×12 to mm/h and prints `X.Xmm in last 5 min (~Y mm/h) - <label>`:
-| Rate (mm/h) | Label | Emoji |
-|-------|-------------|-------|
-| 0 | no rain (no rate shown) | ☁️ |
-| < 2.5 | light rain | 🌦️ |
-| 2.5 – 7.6 | moderate rain | 🌧️ |
-| ≥ 7.6 | heavy rain | 🌧️ |
-
-(Changed 2026-09-29, v1.11.0 — the old table applied hourly-style bands to the raw 5-minute value, so 1.2 mm/5 min ≈ 14 mm/h shipped as "light rain". If `readingType` ever stops saying "5 Minute", the script shows the raw value + readingType without bands.)
-
-**⚠️ Validate station count** — must be ≥60 (89 live on 2026-09-29). If <60, the section says no live data.
-
-**Flood line:** only the NEWEST 2-minute snapshot of `weather/flood-alerts` counts as "in effect" (its `readings` = the active alerts); readings only in older snapshots of the ~48-min window → "reported in the last ~45 min … may have cleared"; a failed fetch/429 → "Flood alert status unavailable" (never a false all-clear). Before v1.11.0 the line counted snapshots, so one alert read as "25 active station readings" and a cleared one as current.
-
-### Section 4 — Air Quality (PM2.5)
-
-Source: `https://api-open.data.gov.sg/v2/real-time/api/pm25`
-
-**⚠️ Response wrapped in `data` key** — `pm["data"]["items"][0]`
-East reading: `pm["data"]["items"][0]["readings"]["pm25_one_hourly"]["east"]` (snake_case key)
-Regional average: average of N/S/E/W/Central values
-Timestamps: already SGT (+08:00) — no conversion needed
-
-Scale (the user's chosen bands, printed in full in the legend since v1.11.0; every band has its own emoji since v1.12.1): 🟢 0–9 Good, 🟡 10–19 Moderate, 🟠 20–49 Unhealthy (Sensitive), 🔴 50–99 Unhealthy, 🟣 100+ Very Unhealthy. Only numeric regions are averaged (a null region used to blank the section).
+`pm25`, `pm25_one_hourly`, East (home) only. The user's bands: 🟢 0–9 Good, 🟡 10–19 Moderate, 🟠 20–49 Unhealthy for Sensitive, 🔴 50–99 Unhealthy, 🟣 100+ Very Unhealthy. No legend in the report.
 
 ### Section 5 — Commute
 

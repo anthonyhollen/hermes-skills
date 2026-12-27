@@ -4,6 +4,14 @@ Full dated history of bugs, fixes, and design changes for the sg-commute skill. 
 
 ---
 
+#### 2026-12-27 — Morning report cut to a short layout (v1.14.0 → v1.15.0)
+
+**User request:** "too many words and I skim over it". Iterated on #playground drafts and approved: drive time and delay as the heading; rain (with mm) then flood alert directly under it; PM2.5 as a coloured dot plus band and value; one "Now › PM › Night · °C" icon line with PM for the office region (south) and Now/Night for home (east); the showers-possible line only when dry. Dropped: humidity, wind, address, distance, station id, regional PM2.5 average and both legends. On 24 Dec the old report showed East "Cloudy" for the afternoon while South was forecast thundery showers, hence the office-region PM icon.
+
+`morning_commute.py`: `section1`–`section4` became `fetch_*` functions returning data, `section5` became `route_summary` (same route selection and map), and `render()` composes the message. Also new: a stalled forecast feed is no longer shown as today's (expired nowcast → ❔; 24-hr bulletin over 12 h old → no outlook/temperature, "NEA last updated …"). Found on the day: both NEA forecast feeds had not updated since the previous afternoon. Two independent reviews then added: rain/flood readings over 30 min old and PM2.5 over 2 h old count as unavailable (the old report had no age check, so a stalled feed could read "no floods"); a non-text forecast value no longer takes down the whole report; NaN/negative PM2.5 rejected; "PM" never shows tomorrow's afternoon.
+
+---
+
 #### 2026-10-29 — Parking report in ONE Discord message (v1.13.0 → v1.14.0)
 
 **User request** (after reviewing a #playground sample): send the parking report as a single post. `nearest_carpark.py --send` now posts the title as text plus one embed per section (🅿️ PARKING / ⚡ EV CHARGING / 📍 LOCATION): header = embed title, body = description (`section_body_text()`, same sanitizer), PNG = `attachment://imgN.png`. It goes through the same `_discord_send_pair` (now takes `embeds` + `files`), so the nonce/enforce_nonce duplicate safety and the 50 s send deadline still apply. Only an HTTP 400 rejection falls back to the old per-section messages. 401/403/404/429, timeouts and 5xx keep the existing exit contract (`DELIVERY FAILED …`). Success prints `[SILENT]` + `Sent 1/1 …`. Validated offline (success / 400 fallback → `Sent 4/4` / 429 / network failure), then live to #playground.

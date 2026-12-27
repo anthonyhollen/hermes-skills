@@ -76,7 +76,7 @@ Use **Google Directions API** (preferred) — supports waypoints, returns `legs[
 1. STOP waypoints (e.g. `ECP+near+Marina+Bay+Singapore|1+Ayer+Rajah+Ave+Singapore`) truncate the polyline at the first stop — Innovis is never reached.
 2. Text `via:` waypoints (e.g. `East+Coast+Parkway+Singapore`) geocode near Marine Parade surface streets, causing a ~1.6km detour through Marine Parade Road.
 
-A **single** coordinate `via:` near the ECP↔MCE interchange also fails — Google snaps it to the parallel East Coast Park Service Rd and routes off ECP (exit 13 → Marina East Dr → U-turn → MCE). Use **two** coordinate `via:` points that *bracket* the interchange — `INNOVIS_VIA = "via:1.30860,103.93347|via:1.27616,103.86845"` (one on the ECP mainline east of the junction, one on the MCE mainline west of it) — for a clean TPE→PIE→ECP→exit 14B→MCE→AYE route (~35 km). The coords are **derived from a real route's step geometry** (`verify_ecp_route.py`), so they land on the mainline, not the service road. `section5` runs a `route_has_detour()` guard that auto-falls back to the no-waypoint route (and flags it) if the forced route ever weaves. See `references/changelog.md` 2026-07-02.
+A **single** coordinate `via:` near the ECP↔MCE interchange also fails — Google snaps it to the parallel East Coast Park Service Rd and routes off ECP (exit 13 → Marina East Dr → U-turn → MCE). Use **two** coordinate `via:` points that *bracket* the interchange — `INNOVIS_VIA = "via:1.30860,103.93347|via:1.27616,103.86845"` (one on the ECP mainline east of the junction, one on the MCE mainline west of it) — for a clean TPE→PIE→ECP→exit 14B→MCE→AYE route (~35 km). The coords are **derived from a real route's step geometry** (`verify_ecp_route.py`), so they land on the mainline, not the service road. `route_summary` runs a `route_has_detour()` guard that auto-falls back to the no-waypoint route (and flags it) if the forced route ever weaves. See `references/changelog.md` 2026-07-02.
 
 **Validate distance after every computation:**
 
@@ -157,7 +157,7 @@ periods = response["data"]["records"][0]["periods"]
 # Each period: period["regions"]["east"]["text"], period["timePeriod"]["start/end"]
 ```
 
-Period index mapping (at the 07:25 cron time): `0` = 06:00–12:00, `1` = 12:00–18:00, `2` = 18:00–06:00 next day. The periods are anchored to the 06:00/12:00/18:00 boundaries and slide with the clock (`period[0]` is the *current* block), so index→wall-clock is NOT fixed across run times. **Do not hardcode period labels** — `morning_commute.py` `section1()` derives each line's label from that period's own `timePeriod.text` (`_period_label`), which is why it is correct at 07:25 (`6am–Midday / Midday–6pm / 6pm–6am (tonight)`) *and* in the evening. Exactly 3 periods exist (no `periods[3]`); the report shows those 3 real periods rather than proxying a 4th "tomorrow" line. (A prior hardcoded label list shifted all three by one every morning — see `references/weather-api-response-shapes.md` correction 2026-07-12.)
+Period index mapping (at the 07:25 cron time): `0` = 06:00–12:00, `1` = 12:00–18:00, `2` = 18:00–06:00 next day. The periods are anchored to the 06:00/12:00/18:00 boundaries and slide with the clock (`period[0]` is the *current* block; late-night bulletins have 4 blocks starting at midnight), so index→wall-clock is NOT fixed. **Never pick by index** — `morning_commute.py` `period_forecast()` picks by each block's `timePeriod.start` hour (12 = PM, 18 = Night).
 
 ### 2hr Forecast
 
@@ -197,11 +197,11 @@ east_pm25 = readings["east"]
 avg_pm25  = round(sum(readings.values()) / len(readings))
 ```
 
-**PM2.5 scale** (the user's chosen bands, implemented in `morning_commute.py` `pm_level`; the report's legend lists all five since v1.11.0, each with its own emoji since v1.12.1 — the cron prompt is not read):
+**PM2.5 scale** (the user's chosen bands, implemented in `morning_commute.py` `pm_level`; no legend in the report since v1.15.0 — the cron prompt is not read):
 ```
 0–9 µg/m³:   Good 🟢
 10–19 µg/m³: Moderate 🟡
-20–49 µg/m³: Unhealthy (Sensitive) 🟠
+20–49 µg/m³: Unhealthy for Sensitive 🟠
 50–99 µg/m³: Unhealthy 🔴
 100+ µg/m³:  Very Unhealthy 🟣
 ```
@@ -321,35 +321,18 @@ The old single-digit split (`pi // 100000`) probed scattered sectors (03/13/23 f
 
 **Triggering the job runs it on the next tick — and the morning script is SILENT off-schedule.** A manual trigger (`trigger_job`) sets `next_run_at=now`; the scheduler runs the script on its next tick and updates `last_run_at` + writes an output doc. `morning_commute.py` only reports Tue/Wed/Thu — triggered on any other day with no destination override it returns silently (`Status: silent (empty output)`). To see a report off-schedule, force a destination: `morning_commute.py innovis|amk` or `DEST=innovis`.
 
-## Morning Report Format (as printed by `morning_commute.py`, v1.11.0)
+## Morning Report Format (as printed by `morning_commute.py`, v1.15.0)
+
+The short, user-approved layout. Full line-by-line rules: `commute-report.md` → *Report Format*. A normal day:
 
 ```
-## ☀️ Morning Commute Update
-
-**1. Today's Weather** - Forecast: *<forecast>*, Temp: *<low>–<high>°C*, Humidity: *<low>–<high>%*, Wind: *<dir> <low>–<high> km/h*
-• 6am–Midday: <text> <emoji>          ← one line per 24hr period, labelled from each period's own
-• Midday–6pm: <text> <emoji>             timePeriod (07:25 order shown)
-• 6pm–6am (tonight): <text> <emoji>
-
-**2. Next 2 Hours Weather** *(Pasir Ris — Home)*
-• Valid period: <HHMM> – <HHMM> SGT
-• Pasir Ris: <forecast> <emoji>[ *(nearest area: X)*][ *(stale bulletin — latest available)*]
-
-**3. Rain Check near <station name>** - *S71 - Kent Ridge Rd (1.1km away): 1.2mm in last 5 min (~14 mm/h) - heavy rain 🌧️*
-• No flood alerts currently in effect      | ⚠️ Flood alert in effect (N active readings) | ⚠️ Flood alert reported in the last ~45 min (…may have cleared) | Flood alert status unavailable
-
-**4. Air Quality** - East region: *<v> µg/m³ (<level> <emoji>)*, Regional avg: *<avg> µg/m³ (<level> <emoji>)*
-• WHO PM2.5 scale: 🟢 0–9 Good / 🟡 10–19 Moderate / 🟠 20–49 Unhealthy (Sensitive) / 🔴 50–99 Unhealthy / 🟣 100+ Very Unhealthy
-
-**5. Commute to <DEST>** *(<address>)*
-• Distance: <X.X> km[ *(ECP route unavailable — showing fastest route)*][ *(route may be inaccurate — verify manually)*]
-• Normal: ~<YY> min
-• Current: ~<ZZ> min (traffic-aware) <🟢|🟡|🔴>      (or "*(traffic data unavailable)*")
-
-*(Map polyline: 🟢 light / 🟡 moderate / 🔴 heavy / 🔵 no data)*
-MEDIA:/tmp/route_<innovis|amk>.png                   (print-only/fallback; cron mode attaches it to the same message)
+## 🟢 36 min to Innovis (+2min)
+🟡 PM2.5: Moderate (13)
+🏠 Now ☁️ › 🏢 PM 🌧️ › 🏠 Night ⛅ · 24–34°C
+🌧️ Thundery showers possible today
+✅ Kent Ridge rain 0.0mm · no floods
 ```
-A section that fails renders `**N. …** - *unavailable (<short reason>)*` — the reason goes through `_safe_err` (exception text can contain the key-bearing request URL). Directions retries only a transient status (`OVER_QUERY_LIMIT`/`UNKNOWN_ERROR`/no response); a definitive error shows as e.g. `route unavailable (no route available — Directions REQUEST_DENIED)`. Rain bands apply only when `readingType` says "5 Minute"; the flood line says "status unavailable" on a failed/empty/odd-shaped payload.
+A source that fails degrades only its own line; reasons go through `_safe_err` (exception text can contain the key-bearing request URL) into `-#` subtext lines. Directions retries only a transient status (`OVER_QUERY_LIMIT`/`UNKNOWN_ERROR`/no response); a definitive error shows as e.g. `-# Route: no route available — Directions REQUEST_DENIED`.
 
 ## Evening Report Format (as printed by `evening_weather.py`, v1.11.0)
 

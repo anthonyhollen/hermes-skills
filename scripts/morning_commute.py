@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Morning Commute Report (job b617) — no_agent replacement.
 
-Computes the SG morning commute report (weather, rain, air quality, traffic-
-aware route + static map).
+Computes the SG morning commute report (traffic-aware drive time + static map,
+rain/flood, air quality, weather). The short layout in render() is user-approved:
+drive time as the heading, anything needing attention directly under it.
 
 Modes:
   (no args)            cron mode: posts report + map to #alerts itself as ONE Discord
@@ -15,8 +16,8 @@ Modes:
   [dest] --post-to ID  post to channel ID (e.g. the playground) instead of #alerts.
 
 Ported from skills/productivity/sg-commute/references/commute-report.md.
-Each section is wrapped in try/except so one failing upstream API degrades
-that section only, not the whole report.
+Each source is fetched inside its own try/except, so one failing upstream API
+degrades its own line only, not the whole report.
 
 Destination is derived from the weekday via SCHEDULE (Tue/Wed/Thu→Innovis since
 2026-10-14; Wed was AMK). The AMK profile stays in DEST_PROFILES so it can be put
@@ -32,14 +33,24 @@ INNOVIS = "2 Fusionopolis Way, Singapore 138634"
 AMK = "12 Ang Mo Kio Street 64, Singapore 569088"
 SGT = timezone(timedelta(hours=8))
 ALERTS_CHANNEL = "1499972245437550602"   # #alerts; same as the cron job's deliver target
+# A reading older than this is a stalled feed, not "now" (live lag is normally
+# minutes for rain/flood; PM2.5 is stamped by the hour).
+RAIN_MAX_AGE = FLOOD_MAX_AGE = timedelta(minutes=30)
+PM_MAX_AGE = timedelta(hours=2)
 
-# Destination profiles: slug → (label, address, slug, rain station, station name, dist).
-# Keep AMK here even while no day uses it — its route (direct, ≥8 km floor) and
-# rain station (S109) are the on-file format for restoring it to any day.
+# Destination profiles. Keep AMK here even while no day uses it — its route (direct,
+# ≥8 km floor) and rain station (S109) are on file for restoring it to any day.
+# `region` is the data.gov.sg 24-hr forecast region the destination is in (the "PM"
+# icon). The API gives one reference point per region, not borders, so this is the
+# nearest point: Innovis → south (3.5 km; central 7.4), AMK → north (4.2 km;
+# central 4.7 — close, so check it if AMK is scheduled again).
 DEST_PROFILES = {
-    "innovis": ("Innovis", INNOVIS, "innovis", "S71", "Kent Ridge Rd", "1.1km"),
-    "amk": ("AMK", AMK, "amk", "S109", "Ang Mo Kio Ave 5", "1.3km"),
+    "innovis": {"label": "Innovis", "address": INNOVIS, "station": "S71",
+                "rain_place": "Kent Ridge", "region": "south"},
+    "amk": {"label": "AMK", "address": AMK, "station": "S109",
+            "rain_place": "Ang Mo Kio", "region": "north"},
 }
+HOME_REGION = "east"   # Pasir Ris: the "Night" icon and the PM2.5 reading
 
 # day-of-week (Mon=0) → profile slug. To move AMK back to a day, set that day to
 # "amk" here (e.g. 2: "amk" restores the old Wednesday). A day outside Tue–Thu
@@ -139,8 +150,11 @@ def _fc_text(v):
     """A forecast field is a {"code","text"} dict in some data.gov.sg v2 shapes and
     a plain string in others — return the text either way. (The 24hr endpoint's
     general.forecast already migrated string→dict; the 2hr endpoint hasn't yet, so
-    normalise everywhere to survive it when it does. Mirrors evening_weather.fc_text.)"""
-    return (v.get("text") if isinstance(v, dict) else v) or ""
+    normalise everywhere to survive it when it does. Mirrors evening_weather.fc_text.)
+    Anything else becomes "": render() works on the text outside the per-source
+    try/excepts, so a number or nested dict there would lose the whole report."""
+    v = v.get("text") if isinstance(v, dict) else v
+    return v if isinstance(v, str) else ""
 
 
 def _safe_err(e):
@@ -154,6 +168,28 @@ def _safe_err(e):
     msg = re.sub(r"https?://\S+", "<url>", str(e))
     msg = re.sub(r"(?i)(key=|x-api-key:\s*)[^&\s'\"]+", r"\1<redacted>", msg)
     return msg[:160] or type(e).__name__
+
+
+def is_wet(text):
+    t = (text or "").lower()
+    return any(w in t for w in ("thunder", "lightning", "storm", "shower", "rain", "drizzle"))
+
+
+def wx_icon(text):
+    """Icon for the Now › PM › Night line, which has no forecast text beside it:
+    haze/fog and wind get their own icons, and wording wx_emoji doesn't know is
+    printed as-is instead of passing as ⛅. None/blank → ❔."""
+    if not text:
+        return "❔"
+    t = text.lower()
+    if not is_wet(t):
+        if "haz" in t or "mist" in t or "fog" in t:
+            return "🌫️"
+        if "windy" in t:
+            return "💨"
+        if not any(w in t for w in ("cloudy", "overcast", "fair", "sunny")):
+            return text
+    return wx_emoji(text)
 
 
 def rain_emoji_label(mm_per_h):
@@ -176,7 +212,7 @@ def pm_level(v):
     if v <= 19:
         return "Moderate", "\U0001F7E1"  # 🟡
     if v <= 49:
-        return "Unhealthy (Sensitive)", "\U0001F7E0"  # 🟠
+        return "Unhealthy for Sensitive", "\U0001F7E0"  # 🟠
     if v <= 99:
         return "Unhealthy", "\U0001F534"              # 🔴
     return "Very Unhealthy", "\U0001F7E3"             # 🟣
@@ -191,152 +227,124 @@ def _parse_ts(iso):
     return dt.replace(tzinfo=SGT) if dt.tzinfo is None else dt.astimezone(SGT)
 
 
-def hhmm(iso):
-    # Convert to SGT before formatting: the API sends +08:00 today, but a "Z"/UTC
-    # stamp would otherwise print UTC clock time under an "SGT" label.
-    dt = _parse_ts(iso)
-    return dt.strftime("%H%M") if dt else (iso or "?")
+def period_forecast(periods, start_hour, region, now):
+    """Forecast text for `region` in the 24-hr bulletin block that starts at
+    start_hour (12 = PM, 18 = Night) and hasn't ended. The blocks SLIDE with the
+    clock (period[0] is whatever 6-hour block is current), so pick by each block's
+    own timePeriod, never by index. None if there is no such block."""
+    best = None
+    for p in periods:
+        tp = p.get("timePeriod") if isinstance(p, dict) else None
+        if not isinstance(tp, dict):
+            continue
+        start, end = _parse_ts(tp.get("start")), _parse_ts(tp.get("end"))
+        if start is None or start.hour != start_hour or (end is not None and end <= now):
+            continue
+        if start_hour == 12 and start.date() != now.date():
+            continue   # "PM" means this afternoon, not tomorrow's (a late/evening run)
+        try:
+            txt = _fc_text(p["regions"][region])
+        except Exception:
+            continue
+        if txt and (best is None or start < best[0]):
+            best = (start, txt)
+    return best[1] if best else None
 
 
-def _period_label(tp):
-    """Compact label for one 24hr-forecast period, derived from the API's OWN
-    timePeriod so the label always matches the datum. The API's periods SLIDE with
-    the clock — period[0] is the *current* 6-hour block, anchored to the
-    06:00/12:00/18:00 boundaries — so a hardcoded label list is only right in the
-    evening: at the 07:25 cron time the periods are [6am–Midday, Midday–6pm,
-    6pm–6am], and the old fixed ["Midday–6pm","6pm–6am (tonight)","6am–Midday
-    tomorrow"] mislabelled all three every morning (a "(Night)" forecast shipped
-    under the daytime "6am–Midday tomorrow" label). Turns "6 am to Midday 12 Jul"
-    → "6am–Midday" and "6 pm 12 Jul to 6 am 13 Jul" → "6pm–6am (tonight)".
-    Returns None if the timePeriod is unusable → caller skips that line (as before)."""
-    if not isinstance(tp, dict):
-        return None
-    text = tp.get("text")
-    if isinstance(text, dict):            # tolerate a future {code,text} migration —
-        text = text.get("text")           # regions.<region> + general.forecast already did
-    if not isinstance(text, str):         # int/list/None → unusable, skip the line (never crash)
-        return None
-    text = re.sub(r"\s+", " ", text).strip()
-    if not text:
-        return None
-    lab = re.sub(r"\s+\d{1,2}\s+[A-Za-z]{3,}\b", "", text)      # drop " 12 Jul"/"12 July" date stamps
-    lab = re.sub(r"(\d)\s+([ap]m)\b", r"\1\2", lab, flags=re.I)  # "6 pm" → "6pm"
-    lab = lab.replace(" to ", "–").strip()
-    start, end = str(tp.get("start") or ""), str(tp.get("end") or "")
-    if start[:10] and end[:10] and start[:10] != end[:10]:      # spans midnight → overnight
-        lab += " (tonight)"
-    return lab or None
-
-
-def section1():
+def fetch_forecast(dest_region):
+    """24-hr forecast: island-wide outlook + temperature, the destination region's
+    afternoon block (PM) and home's overnight block (Night)."""
     try:
         d = curl_json("https://api-open.data.gov.sg/v2/real-time/api/twenty-four-hr-forecast",
                       want=lambda x: ((x or {}).get("data") or {}).get("records"))
         rec = d["data"]["records"][0]
         g = rec["general"]
-        fc = _fc_text(g.get("forecast"))   # dict-or-string safe (see _fc_text)
-        t, h, w = g["temperature"], g["relativeHumidity"], g["wind"]
-        out = ["**1. Today's Weather** - Forecast: *%s*, Temp: *%s–%s°C*, "
-               "Humidity: *%s–%s%%*, Wind: *%s %s–%s km/h*" % (
-                   fc, t.get("low"), t.get("high"), h.get("low"), h.get("high"),
-                   w.get("direction", ""), w.get("speed", {}).get("low"),
-                   w.get("speed", {}).get("high"))]
-        # Label each period from the API's OWN timePeriod (see _period_label): the
-        # periods slide with the clock, so a fixed label list mislabels every
-        # non-evening run. One line per period, in API order.
-        for p in rec.get("periods", []):
-            lab = _period_label(p.get("timePeriod"))
-            if not lab:
-                continue
-            try:
-                txt = _fc_text(p["regions"]["east"])
-            except Exception:
-                continue
-            out.append("• %s: %s %s" % (lab, txt, wx_emoji(txt)))
-        return "\n".join(out)
+        t = g.get("temperature") or {}
+        lo, hi = t.get("low"), t.get("high")
+        periods = rec.get("periods") or []
+        now = datetime.now(SGT)
+        # A new bulletin comes out every few hours; a very old one means the feed has
+        # stalled (seen 2026-12-27), and its outlook/temperature are not today's.
+        issued = _parse_ts(rec.get("updatedTimestamp"))
+        old = issued is not None and now - issued > timedelta(hours=12)
+        return {"outlook": "" if old else _fc_text(g.get("forecast")),   # dict-or-string safe
+                "temp": None if old or lo is None or hi is None else "%s–%s°C" % (lo, hi),
+                "pm": period_forecast(periods, 12, dest_region, now),
+                "night": period_forecast(periods, 18, HOME_REGION, now),
+                "stale": issued.strftime("%d %b %H:%M") if old else None,
+                "err": None}
     except Exception as e:
-        return "**1. Today's Weather** - *unavailable (%s)*" % _safe_err(e)
+        return {"outlook": "", "temp": None, "pm": None, "night": None,
+                "stale": None, "err": _safe_err(e)}
 
 
-def section2():
+def fetch_nowcast():
+    """2-hr nowcast for home (Pasir Ris) — the "Now" icon. `note` is set only when
+    the icon must not be taken at face value."""
     try:
         d = curl_json("https://api-open.data.gov.sg/v2/real-time/api/two-hr-forecast",
                       want=lambda x: ((x or {}).get("data") or {}).get("items"))
         item = d["data"]["items"][0]
         vp = item.get("valid_period", {})
         fcs = item.get("forecasts", [])
-        # _fc_text keeps this dict-or-string safe: the 2hr endpoint returns a string
-        # today, but the 24hr sibling already migrated to a dict — section1 and
-        # evening_weather normalise, so section2 must too. Use `is None` (area
-        # absent) vs "" (area present but blank) so a blank Pasir Ris shows "n/a"
-        # rather than falling through and mislabelling a neighbour's forecast.
+        # Use `is None` (area absent) vs "" (area present but blank) so a blank
+        # Pasir Ris shows ❔ rather than a neighbour's forecast.
         def _match_fc(pred):
             return next((_fc_text(f.get("forecast")) for f in fcs if pred(f)), None)
         area_fc = _match_fc(lambda f: f.get("area") == "Pasir Ris")
         if area_fc is None:
             area_fc = _match_fc(lambda f: str(f.get("area", "")).startswith("Pasir Ris"))
-        area_note = ""
+        notes = []
         if area_fc is None and fcs:
             # Pasir Ris absent from the bulletin — fall back to the first area but
-            # SAY which one, so the reader never mistakes a neighbour's nowcast for
-            # home. Mirrors evening_weather's *(Nearest area: …)* disclosure.
+            # SAY which one, so a neighbour's nowcast is never mistaken for home.
             area_fc = _fc_text(fcs[0].get("forecast"))
-            area_note = " *(nearest area: %s)*" % (fcs[0].get("area") or "?")
-        area_fc = area_fc or "n/a"   # never %-format a bare None into the message
+            notes.append("nearest area %s" % (fcs[0].get("area") or "?"))
         vend = _parse_ts(vp.get("end"))
         if vend is not None and vend < datetime.now(SGT):
-            # An expired bulletin (one archived 07:25 run printed 0100–0300) must
-            # not read as the next 2 hours.
-            area_note += " *(stale bulletin — latest available)*"
-        return ("**2. Next 2 Hours Weather** *(Pasir Ris — Home)*\n"
-                "• Valid period: %s – %s SGT\n"
-                "• Pasir Ris: %s %s%s" % (
-                    hhmm(vp.get("start", "")), hhmm(vp.get("end", "")),
-                    area_fc, wx_emoji(area_fc), area_note))
+            # An expired bulletin (one archived 07:25 run had 0100–0300) must not
+            # pass as current: with only an icon to show, show none.
+            area_fc = None
+            notes = ["latest forecast expired %s" % vend.strftime("%d %b %H:%M")]
+        return {"text": area_fc or None, "note": ", ".join(notes) or None, "err": None}
     except Exception as e:
-        return "**2. Next 2 Hours Weather** - *unavailable (%s)*" % _safe_err(e)
+        return {"text": None, "note": None, "err": _safe_err(e)}
 
 
-def section3(station, sname, sdist):
-    # Rain check + flood alerts.
-    rain_line = "**3. Rain Check near %s** - *%s - %s: No live rainfall data available*" % (
-        sname, station, sname)
+def fetch_rain_flood(station):
+    """Rain at the destination's gauge + island-wide flood alerts. mm None = no
+    live reading; window None = the usual 5-minute total, else the API's own
+    readingType. flood: clear | active | recent | unknown. notes: why a stalled
+    feed was set aside."""
+    mm, window, notes = None, None, []
     try:
         d = curl_json("https://api-open.data.gov.sg/v2/real-time/api/rainfall",
                       want=lambda x: len(((x or {}).get("data") or {}).get("stations", [])) >= 60)
         stations = d["data"]["stations"]
-        # bands only for a KNOWN 5-minute total ("15 Minute" must not match; a missing
-        # readingType gets the raw value, no invented rate)
+        # intensity words only for a KNOWN 5-minute total ("15 Minute" must not match;
+        # a missing readingType gets the raw value, no invented rate)
         five_min = bool(re.search(r"(?<!\d)5\s*-?\s*minute", str(d["data"].get("readingType") or ""), re.I))
-        if len(stations) >= 60:
+        at = _parse_ts(d["data"]["readings"][0].get("timestamp"))
+        if at is not None and datetime.now(SGT) - at > RAIN_MAX_AGE:
+            notes.append("Rain: gauge last reported %s" % at.strftime("%d %b %H:%M"))
+        if len(stations) >= 60 and at is not None and datetime.now(SGT) - at <= RAIN_MAX_AGE:
             readings = d["data"]["readings"][0]["data"]
             val = next((r["value"] for r in readings if r["stationId"] == station), None)
-            if not (isinstance(val, (int, float)) and not isinstance(val, bool)
-                    and math.isfinite(val) and val >= 0):
-                val = None                 # NaN/negative/non-numeric → "no live data" line
-            if val is not None and five_min:
-                rate = val * 12.0          # 5-minute total → mm/h
-                lab, em = rain_emoji_label(rate)
-                rate_s = (" (~%d mm/h)" % round(rate)) if val > 0 else ""
-                rain_line = ("**3. Rain Check near %s** - *%s - %s (%s away): "
-                             "%.1fmm in last 5 min%s - %s %s*" % (
-                                 sname, station, sname, sdist, val, rate_s, lab, em))
-            elif val is not None:
-                # readingType changed from the 5-minute total: show the raw value and
-                # don't guess a rate (the intensity bands need a known window)
-                rain_line = ("**3. Rain Check near %s** - *%s - %s (%s away): %.1fmm (%s)*" % (
-                    sname, station, sname, sdist, val, d["data"].get("readingType") or "rainfall"))
+            if (isinstance(val, (int, float)) and not isinstance(val, bool)
+                    and math.isfinite(val) and val >= 0):    # NaN/negative → no reading
+                mm = val
+                window = None if five_min else str(d["data"].get("readingType") or "rainfall")
     except Exception:
-        pass
-    flood_line = "• No flood alerts currently in effect"
+        mm, window = None, None
+    flood = "clear"
     try:
         # `records` is a ~48-min history of 2-minute SNAPSHOTS (newest first). Only
         # the newest snapshot says what is in effect NOW, and its `readings` are the
         # active alerts — counting snapshots reported a cleared alert as current and
         # multiplied one alert ×25. want= makes a 429 (data:null) / empty body retry
-        # and, if it persists, report "unavailable" instead of a false all-clear.
+        # and, if it persists, report "unknown" instead of a false all-clear.
         # The normal payload always carries ~25 snapshots: an EMPTY list is treated as
-        # a bad response (retried, then "unavailable"), not as "no alerts".
+        # a bad response (retried, then "unknown"), not as "no alerts".
         fd = curl_json("https://api-open.data.gov.sg/v2/real-time/api/weather/flood-alerts",
                        want=lambda x: bool(((x or {}).get("data") or {}).get("records"))
                        and isinstance(x["data"]["records"], list))
@@ -354,55 +362,113 @@ def section3(station, sname, sdist):
         # the NEWEST snapshot must be well-formed; a malformed OLDER one is just skipped
         # (it must not hide a live alert in the newest)
         if newest is None or not isinstance(_rd(newest), list):
-            flood_line = "• Flood alert status unavailable"
-        else:
-            n = len(_rd(newest))
-            older = max((len(_rd(r)) for r in snaps
-                         if r is not newest and isinstance(_rd(r), list)), default=0)
-            if n:
-                flood_line = "• ⚠️ Flood alert in effect (%d active reading%s)" % (
-                    n, "" if n == 1 else "s")
-            elif older:
-                # Only older snapshots carry readings. Whether a snapshot lists every
-                # alert still active (state) or only newly-issued ones (event) is not
-                # verified against a real alert, so don't claim either way.
-                flood_line = ("• ⚠️ Flood alert reported in the last ~45 min "
-                              "(not in the latest update — may have cleared)")
+            flood = "unknown"
+        elif _rd(newest):
+            flood = "active"
+        elif any(_rd(r) for r in snaps if r is not newest and isinstance(_rd(r), list)):
+            # Only older snapshots carry readings. Whether a snapshot lists every
+            # alert still active (state) or only newly-issued ones (event) is not
+            # verified against a real alert, so don't claim either way.
+            flood = "recent"
+        # A stalled feed says nothing about now. With no usable stamp, still report
+        # an active alert but never an all-clear.
+        at = _parse_ts(newest.get("datetime")) if newest is not None else None
+        if at is not None and datetime.now(SGT) - at > FLOOD_MAX_AGE:
+            flood = "unknown"
+            notes.append("Floods: last update %s" % at.strftime("%d %b %H:%M"))
+        elif at is None and flood != "active":
+            flood = "unknown"
     except Exception:
-        flood_line = "• Flood alert status unavailable"
-    return rain_line + "\n" + flood_line
+        flood = "unknown"
+    return {"mm": mm, "window": window, "flood": flood, "notes": notes}
 
 
-def section4():
+def fetch_pm25():
+    """Home-region (East) 1-hour PM2.5."""
     try:
         d = curl_json("https://api-open.data.gov.sg/v2/real-time/api/pm25",
                       want=lambda x: ((x or {}).get("data") or {}).get("items"))
         items = ((d or {}).get("data") or {}).get("items") or []
         if not items:
             raise ValueError("empty pm25 payload")
-        r = items[0]["readings"]["pm25_one_hourly"]
-        # Only numeric regions count: one null region used to TypeError the average
-        # and blank the whole section even though East was fine.
-        num = {k: r[k] for k in ("north", "south", "east", "west", "central")
-               if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)}
-        if not num:
-            raise ValueError("no numeric pm25 readings")
-        east = num.get("east")
-        if east is not None:
-            el, ee = pm_level(east)
-            east_s = "*%s µg/m³ (%s %s)*" % (east, el, ee)
-        else:
-            east_s = "*n/a*"
-        avg_r = round(sum(num.values()) / len(num))   # classify the SAME integer we display, so
-        al, ae = pm_level(avg_r)                       # the band can't disagree at a boundary
-        return ("**4. Air Quality** - East region: %s, "
-                "Regional avg: *%d µg/m³ (%s %s)*\n"
-                "• WHO PM2.5 scale: \U0001F7E2 0–9 Good / \U0001F7E1 10–19 Moderate / "
-                "\U0001F7E0 20–49 Unhealthy (Sensitive) / \U0001F534 50–99 Unhealthy / "
-                "\U0001F7E3 100+ Very Unhealthy"
-                % (east_s, avg_r, al, ae))
+        at = _parse_ts(items[0].get("timestamp"))
+        if at is None or datetime.now(SGT) - at > PM_MAX_AGE:
+            raise ValueError("last reading %s" % (at.strftime("%d %b %H:%M") if at else "has no time"))
+        v = items[0]["readings"]["pm25_one_hourly"].get(HOME_REGION)
+        if (not isinstance(v, (int, float)) or isinstance(v, bool)
+                or not math.isfinite(v) or v < 0):
+            raise ValueError("no East reading")
+        return {"value": v, "err": None}
     except Exception as e:
-        return "**4. Air Quality** - *unavailable (%s)*" % _safe_err(e)
+        return {"value": None, "err": _safe_err(e)}
+
+
+def render(label, place, route, forecast, nowcast, rain, pm):
+    """Compose the message. Whatever needs attention (route warning, rain, flood)
+    sits directly under the drive time, rain above flood; bad air is bolded. A
+    source that failed says so — it is never folded into an all-clear."""
+    lines, notes = [], []
+    if route["err"]:
+        lines.append("## ⚠️ %s drive time unavailable" % label)
+        notes.append("Route: %s" % route["err"])
+    elif route["delta"] is None:
+        lines.append("## 🔵 %d min to %s (no traffic data)" % (route["minutes"], label))
+    else:
+        lines.append("## %s %d min to %s (%+dmin)" % (
+            route["emoji"], route["minutes"], label, route["delta"]))
+    lines += ["⚠️ " + w for w in route["warnings"]]
+
+    mm, flood = rain["mm"], rain["flood"]
+    raining = mm is not None and mm > 0
+    no_floods = " · no floods" if flood == "clear" else ""
+    if raining:
+        if rain["window"] is None:
+            word, em = rain_emoji_label(mm * 12.0)    # 5-minute total → mm/h
+            lines.append("%s **%s at %s · %.1fmm/5min**%s" % (
+                em, word.capitalize(), place, mm, no_floods))
+        else:
+            lines.append("🌧️ **Rain at %s · %.1fmm** (%s)%s" % (
+                place, mm, rain["window"], no_floods))
+    if flood == "active":
+        lines.append("⚠️ **Flood alert in effect**")
+    elif flood == "recent":
+        lines.append("⚠️ **Flood alert in the last 45 min** (may have cleared)")
+
+    if pm["value"] is None:
+        lines.append("⚠️ PM2.5 unavailable")
+        notes.append("PM2.5: %s" % pm["err"])
+    else:
+        level, dot = pm_level(pm["value"])
+        air = "PM2.5: %s (%s)" % (level, pm["value"])
+        lines.append("%s %s" % (dot, "**%s**" % air if pm["value"] > 19 else air))
+
+    sky = "🏠 Now %s › 🏢 PM %s › 🏠 Night %s" % (
+        wx_icon(nowcast["text"]), wx_icon(forecast["pm"]), wx_icon(forecast["night"]))
+    if forecast["temp"]:
+        sky += " · " + forecast["temp"]
+    lines.append(sky)
+
+    if not raining:
+        if is_wet(forecast["outlook"]):
+            lines.append("%s %s possible today" % (
+                wx_emoji(forecast["outlook"]), forecast["outlook"].capitalize()))
+        if mm is None:
+            lines.append("⚠️ No rain reading at %s%s" % (place, no_floods))
+        else:
+            lines.append("✅ %s rain %.1fmm%s" % (place, mm, no_floods))
+    if flood == "unknown":
+        lines.append("⚠️ Flood status unavailable")
+    notes += rain["notes"]
+
+    if forecast["err"]:
+        notes.append("Forecast: %s" % forecast["err"])
+    elif forecast["stale"]:
+        notes.append("Forecast: NEA last updated %s" % forecast["stale"])
+    elif not forecast["outlook"] or not forecast["temp"]:
+        notes.append("Forecast: outlook or temperature missing")
+    if nowcast["err"] or nowcast["note"]:
+        notes.append("Now: %s" % (nowcast["err"] or nowcast["note"]))
+    return "\n".join(lines + ["-# " + n for n in notes])
 
 
 def traffic_color(normal_secs, traffic_secs):
@@ -438,7 +504,7 @@ def route_has_detour(legs):
     return False
 
 
-def section5(label, address, slug):
+def route_summary(address, slug):
     try:
         is_innovis = address == INNOVIS
         # Innovis: keep the ECP → MCE corridor (the user's preferred drive). Google
@@ -488,7 +554,7 @@ def section5(label, address, slug):
         # Floor 25 km catches a truncated/wrong Innovis route (ECP corridor ~33 km,
         # no-waypoint fallback ~30 km); AMK 8 km.
         min_dist = 25 if is_innovis else 8
-        route_note = ""
+        warnings = []
 
         if is_innovis:
             # Prefer the ECP→MCE corridor, but never ship a weaving route silently.
@@ -513,10 +579,10 @@ def section5(label, address, slug):
                     why.append(_safe_err(e))
                 if fb is not None:
                     dist_km, normal_secs, traffic_secs, polyline, legs = fb
-                    route_note = " *(ECP route unavailable — showing fastest route)*"
+                    warnings.append("ECP route unavailable — showing fastest route")
                 elif forced is not None:
                     dist_km, normal_secs, traffic_secs, polyline, legs = forced
-                    route_note = " *(route may be inaccurate — verify manually)*"
+                    warnings.append("Route may be inaccurate — verify manually")
                 else:
                     raise ValueError("no route available%s" % (   # both fetches failed
                         (" — " + "; ".join(dict.fromkeys(why))) if why else ""))
@@ -528,8 +594,8 @@ def section5(label, address, slug):
         # weaves. Append regardless of any ECP-fallback note already set, so a
         # weaving/short *fallback* is never delivered as though it were fine.
         flag_bad = dist_km < min_dist or (is_innovis and route_has_detour(legs))
-        if flag_bad and "inaccurate" not in route_note:
-            route_note += " *(route may be inaccurate — verify manually)*"
+        if flag_bad and not any("inaccurate" in w for w in warnings):
+            warnings.append("Route may be inaccurate — verify manually")
 
         color, t_emoji = traffic_color(normal_secs, traffic_secs)
 
@@ -557,16 +623,10 @@ def section5(label, address, slug):
         except Exception as e:
             print("morning_commute: static map fetch failed: %s" % _safe_err(e), file=sys.stderr)
 
-        cur_line = ("• Current: ~%d min (traffic-aware) %s" % (
-            round(traffic_secs / 60), t_emoji)) if traffic_secs else \
-            "• Current: ~%d min *(traffic data unavailable)*" % round(normal_secs / 60)
-        body = ("**5. Commute to %s** *(%s)*\n"
-                "• Distance: %.1f km%s\n"
-                "• Normal: ~%d min\n%s\n\n"
-                "*(Map polyline: \U0001F7E2 light / \U0001F7E1 moderate / "
-                "\U0001F534 heavy / \U0001F535 no data)*" % (
-                    label, address, dist_km, route_note,
-                    round(normal_secs / 60), cur_line))
+        minutes = round((traffic_secs or normal_secs) / 60)
+        summary = {"minutes": minutes,
+                   "delta": minutes - round(normal_secs / 60) if traffic_secs else None,
+                   "emoji": t_emoji, "warnings": warnings, "err": None}
         has_png = False
         if map_ok and os.path.exists(png) and os.path.getsize(png) > 0:
             try:
@@ -577,9 +637,10 @@ def section5(label, address, slug):
                            and data_png.rstrip(b"\x00")[-8:] == b"IEND\xaeB`\x82")
             except OSError:
                 has_png = False
-        return body, (png if has_png else None)
+        return summary, (png if has_png else None)
     except Exception as e:
-        return "**5. Commute to %s** - *route unavailable (%s)*" % (label, _safe_err(e)), None
+        return {"minutes": None, "delta": None, "emoji": "", "warnings": [],
+                "err": _safe_err(e)}, None
 
 
 def discord_post(channel, text, png=None):
@@ -641,36 +702,29 @@ def main():
         if not post_to:
             sys.exit("usage: morning_commute.py [innovis|amk] [--post-to CHANNEL_ID]")
     override = (args[0] if args else os.environ.get("DEST", "")).strip().lower()
-    if override in DEST_PROFILES:
-        meta = DEST_PROFILES[override]
-    else:
-        meta = DEST_PROFILES.get(SCHEDULE.get(datetime.now().weekday()))
-    if not meta:
+    slug = override if override in DEST_PROFILES else SCHEDULE.get(datetime.now().weekday())
+    if slug not in DEST_PROFILES:
         # Not a commute day and no override — stay silent (no delivery).
         return
-    label, address, slug, station, sname, sdist = meta
+    p = DEST_PROFILES[slug]
 
     # Cleanup stale artifacts.
     subprocess.run("rm -f /tmp/route_*.json /tmp/route_innovis.png "
                    "/tmp/route_amk.png /tmp/route_map.png /tmp/rainfall.json",
                    shell=True, timeout=10)
 
-    # All five sections are independent network fetches, and curl_json retries
-    # flaky endpoints with 1.5s sleeps — run them concurrently so total
-    # wall-clock is the slowest section, not the sum (a single empty payload
-    # could otherwise stall the whole report on serial retries). Each section
-    # has its own try/except returning a string, so threading is safe.
+    # All sources are independent network fetches, and curl_json retries flaky
+    # endpoints with 1.5s sleeps — run them concurrently so total wall-clock is the
+    # slowest one, not the sum. Each has its own try/except, so threading is safe.
     with ThreadPoolExecutor(max_workers=5) as ex:
-        f1 = ex.submit(section1)
-        f2 = ex.submit(section2)
-        f3 = ex.submit(section3, station, sname, sdist)
-        f4 = ex.submit(section4)
-        f5 = ex.submit(section5, label, address, slug)
-        s1, s2, s3, s4 = f1.result(), f2.result(), f3.result(), f4.result()
-        s5, png = f5.result()
-    text = "\n".join(["## ☀️ Morning Commute Update", "", s1, "",
-                      s2, "", s3, "",
-                      s4, "", s5])
+        f_fc = ex.submit(fetch_forecast, p["region"])
+        f_now = ex.submit(fetch_nowcast)
+        f_rain = ex.submit(fetch_rain_flood, p["station"])
+        f_pm = ex.submit(fetch_pm25)
+        f_route = ex.submit(route_summary, p["address"], slug)
+        route, png = f_route.result()
+        text = render(p["label"], p["rain_place"], route, f_fc.result(),
+                      f_now.result(), f_rain.result(), f_pm.result())
     # Cron mode (no destination override) and --post-to self-post; an override
     # alone stays print-only so off-schedule test runs never reach #alerts.
     if post_to is None and not override:
@@ -696,6 +750,5 @@ if __name__ == "__main__":
         # Last-resort guard: an uncaught exception would exit non-zero and the
         # cron would deliver the traceback as a "script failed" alert. Emit a
         # minimal valid report instead (exit 0). Mirrors evening_weather.py.
-        print("## ☀️ Morning Commute Update\n\n"
-              "_Commute report unavailable right now._")
+        print("## ⚠️ Commute report unavailable right now")
         print("morning_commute fatal: %s" % e, file=sys.stderr)
