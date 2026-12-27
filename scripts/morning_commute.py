@@ -691,6 +691,18 @@ def discord_post(channel, text, png=None):
     return True, "Sent %d/%d to %s%s" % (len(chunks), len(chunks), channel, " (+map)" if png else "")
 
 
+def paused(report, at, now=None):
+    """What a scheduled run prints instead of its report on a public holiday,
+    leave or a trip (commute_pause.py); None to send. Never blocks a report."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import commute_pause
+        return commute_pause.check(report, at, now)
+    except Exception as e:
+        print("pause check failed (%s); sending the report" % _safe_err(e), file=sys.stderr)
+        return None
+
+
 def main():
     args = sys.argv[1:]
     post_to = None
@@ -706,6 +718,11 @@ def main():
         # Not a commute day and no override — stay silent (no delivery).
         return
     p = DEST_PROFILES[slug]
+    if post_to is None and not override:
+        quiet = paused("morning", datetime.now(SGT).replace(hour=7, minute=25))
+        if quiet:
+            print(quiet)
+            return
 
     # Cleanup stale artifacts.
     subprocess.run("rm -f /tmp/route_*.json /tmp/route_innovis.png "

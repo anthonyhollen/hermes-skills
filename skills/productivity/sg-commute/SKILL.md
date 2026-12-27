@@ -1,7 +1,7 @@
 ---
 name: sg-commute
 description: Singapore parking / car park finder (live HDB, LTA and URA lots + EV chargers near a postal code or address, posted to Discord) plus commute routes, weather/rain/PM2.5 and the morning/evening commute reports.
-version: 1.16.0
+version: 1.17.0
 author: Nous Research
 license: MIT
 metadata:
@@ -33,9 +33,11 @@ PYTHONUNBUFFERED=1 python3 /home/amh/.hermes/skills/productivity/sg-commute/scri
 | Evening Weather Forecast | `c967008ca121` | 22:00 Mon/Tue/Wed | `evening_weather.py` |
 
 Both deliver to #alerts (`deliver: discord:1499972245437550602`). The evening script prints and the scheduler posts. The morning script (no args) posts report + map itself as **one** message and prints `[SILENT]`; if that post fails, it prints the report + `MEDIA:` and the scheduler delivers instead (two messages).
+- **Pause on holidays, leave and trips (1.17.0, `scripts/commute_pause.py`):** a scheduled run stays quiet if the commute it is about falls on a "Public holiday" in the "Holidays in Singapore" calendar, during a trip (a `Flight to …` out of Singapore until the flight back lands, up to 3 weeks), or under a primary-calendar leave entry: an all-day event or one of 8 h or more, titled exactly `Leave`, `Annual leave`, `On leave`, `Off in lieu`, `WFH`, `Work from home` (at home) or `Away`, `Trip`, `Vacation`, `Business trip`, `Work trip` (travelling), optionally followed by ` - …`, `: …` or `(…)`. Each pause is announced once, then silent. "morning commute" still sends (any run outside the scheduled day and time, or a second run that day). If the calendar can't be read, the report sends.
+- **User says they're on leave or away →** `google_api.py calendar create --summary "Leave" --start <first day>T00:00:00+08:00 --end <last day>T23:59:00+08:00` (it can't make all-day events; long ones count). **If they're travelling, use `"Away"` or `"Work trip"`** (e.g. `"Away - Tokyo"`): only those also skip the Monday chore nudge. A work trip whose flights aren't in this calendar needs one.
 - **To change what a report says, edit the script** — the job's `prompt` is not read for `no_agent` jobs. To change a schedule/target use `hermes cron edit <id> …`; never hand-edit `~/.hermes/cron/jobs.json` (the gateway rewrites it).
 - **Test off-schedule without posting:** `morning_commute.py innovis|amk` (a destination argument = print only) and `evening_weather.py`. **Never run `morning_commute.py` with no argument by hand on Tue–Thu: that is cron mode and posts to #alerts.** Outside Tue–Thu it is silent, which is not a failure. To post a test copy, add `--post-to <channel_id>` (e.g. the playground).
-- **Destination by day = `SCHEDULE` in `morning_commute.py`** (weekday → `"innovis"`/`"amk"`); the addresses, rain stations and route rules live in `DEST_PROFILES`. Wed moved AMK → Innovis on 2026-10-14; to put AMK back on a day, set that day to `"amk"` in `SCHEDULE` (a day outside Tue–Thu also needs `hermes cron edit b617d89da15b --schedule …`). Before re-sending a "missing" report, check `~/.hermes/cron/output/<job_id>/` for a fresh run (double-delivery).
+- **Destination by day = `SCHEDULE` in `morning_commute.py`** (weekday → `"innovis"`/`"amk"`); the addresses, rain stations and route rules live in `DEST_PROFILES`. Wed moved AMK → Innovis on 2026-10-14; to put AMK back on a day, set that day to `"amk"` in `SCHEDULE` (a day outside Tue–Thu also needs `hermes cron edit b617d89da15b --schedule …`, and the same days and times in `WINDOWS` in `commute_pause.py`, or that day is never paused). Before re-sending a "missing" report, check `~/.hermes/cron/output/<job_id>/` for a fresh run (double-delivery).
 - Both reports are short layouts the user approved line by line (morning v1.15.0, evening v1.16.0) — don't add lines or words without asking them.
 - Formats and per-section logic: `references/commute-report.md` (morning) and `references/evening-weather-workflow.md` (evening).
 
@@ -58,6 +60,7 @@ Both deliver to #alerts (`deliver: discord:1499972245437550602`). The evening sc
 | `references/google-routes.md` | Ad-hoc route work: Directions vs Routes v2, polyline, Static Maps |
 | `references/traffic-duration-troubleshooting.md` | `duration_in_traffic` missing / blue polyline |
 | `references/developer-guide.md` | Maintenance internals (APIs, field paths, algorithms, pitfalls) — the long form of `CLAUDE.md` |
+| `scripts/test_commute_pause.py` | After editing `commute_pause.py` or the pause wiring (offline, calendars faked) |
 | `references/changelog.md` | Full dated history (why things are the way they are) — read before changing route/waypoint/delivery/EV-scan logic |
 | `references/geocoding-troubleshooting.md`, `lta-carpark-availability.md`, `jtc-carpark-info.md`, `ura-carpark-geojson.md`, `api-response-corrections.md` | Source-specific notes |
 | `references/traffic-images-api.md`, `commute-camera-filtering.md` | Traffic cameras along a route. Historical only: the traffic-camera skill was **retired 2026-10-29** (the provider shut down most cameras); don't build on these |

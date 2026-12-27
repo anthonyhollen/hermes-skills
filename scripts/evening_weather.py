@@ -147,6 +147,11 @@ def render(nowcast, day):
 
 def main(now=None):
     now = now or datetime.now(mc.SGT)
+    date = tomorrow_of(now)
+    quiet = mc.paused("evening", datetime(date.year, date.month, date.day, 7, 25, tzinfo=mc.SGT), now)
+    if quiet:
+        print(quiet)
+        return
     print(render(mc.fetch_nowcast(), fetch_tomorrow(now)))
 
 

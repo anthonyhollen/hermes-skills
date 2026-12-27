@@ -4,6 +4,14 @@ Full dated history of bugs, fixes, and design changes for the sg-commute skill. 
 
 ---
 
+#### 2026-12-27 — Reports pause on public holidays, leave and trips (v1.16.0 → v1.17.0)
+
+**Why:** the morning report ran on 24–26 Nov while the user was in Italy; neither report looked at a calendar. User asked for the pause.
+
+New `~/.hermes/scripts/commute_pause.py`, called by `morning_commute.py` (scheduled runs only), `evening_weather.py` (for tomorrow's date) and the task-tracker's Monday nudge (trips only). Sources: the "Holidays in Singapore" calendar (only `Public holiday`; observances are working days) and the primary calendar (flight events Gmail adds, plus leave/away entries: all-day, or 8 h or more since `calendar create` only makes timed events). One notice per pause, shared by the two reports; `~/.hermes/data/commute-pause.json` holds what was announced and skipped. Fails open. Known limit: a trip with no flight events (the Oct 2026 US trip had none) needs a calendar entry.
+
+---
+
 #### 2026-12-27 — Evening report cut to a short layout (v1.15.0 → v1.16.0)
 
 **User request:** give the 10pm report the same treatment; approved from #playground drafts (drive-style heading + one row per time slot). The heading now answers whether tomorrow morning's commute is wet (home or office), followed by Tonight / Morning / Afternoon (office region) / temperature. Dropped: wind, humidity, the island-wide "24h outlook" (shown as Thundery Showers on 18 of 18 sampled evenings) and the nowcast time range.
