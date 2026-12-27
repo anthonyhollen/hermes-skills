@@ -23,7 +23,7 @@ import sys
 
 sys.path.insert(0, str(__file__).rsplit("/", 2)[0])
 try:   # a broken edit must still give the agent ONE line for the user, not a traceback
-    from scripts.parse_ocbc import get_db, log
+    from scripts.parse_ocbc import init_db, log
     from scripts import reviewlib
 except Exception as _exc:  # noqa: BLE001
     if __name__ != "__main__":   # imported (selftest): fail loudly with the traceback
@@ -88,7 +88,8 @@ def render_merchants_only(cur, card=None, shown=None) -> str:
         )
     out.append("")
     out.append("→ `approve #<id> [#<id> ...]`, `approve #<a>-<b>`, or `approve all` "
-               "(= everything in this list) to whitelist. Unapproved merchants keep showing.")
+               "(= everything in this list) to whitelist. For a trip or one-time buy, "
+               "`one-off #<id>` or `one-off all` clears it without approving.")
     return "\n".join(out)
 
 
@@ -110,7 +111,7 @@ def main():
                     help="let an explicit --post id win over the current conversation")
     args = ap.parse_args()
 
-    conn = get_db()
+    conn = init_db()   # a deploy can land before any import has migrated the schema
     cur = conn.cursor()
     try:
         shown: list[dict] = []
@@ -133,6 +134,9 @@ def main():
             body = "\n\n---\n\n".join(blocks)
             if shown:
                 body += "\n\n" + reviewlib.APPROVE_HINT
+            backlog = reviewlib.backlog_note(cur, [s_[0] for s_ in statements], shown)
+            if backlog:
+                body += "\n\n" + backlog
             source = "review"
         from scripts.discord_post import post_messages, resolve_target, session_target
         if args.post is None:

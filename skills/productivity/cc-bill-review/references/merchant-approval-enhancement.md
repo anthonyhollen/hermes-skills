@@ -109,9 +109,9 @@ Option B was recommended to the user (May 2026 session). User has not yet respon
 
 ## Italian Merchant Safeguard (existing)
 
-> **Correction (2026-10-02):** the live DB has these merchants at `approved = -1` (hidden), and
-> `reviewlib.HOLIDAY_NAMES` (exact canonical names) keeps them out of the foreign and approval
-> lists — so they are NOT "visible in the unapproved list" as written below. `approve.py`
-> refuses to change them at all. The paragraph below is the May 2026 design, kept for provenance.
+> **Correction (2026-12-27, v3.7.0):** nothing is hidden by merchant name any more. Schema v4
+> turned the six Italian holiday rows into `approved=0` + `dismissed_through` (one-off): off the
+> approval lists, back if charged again. The paragraph below is the May 2026 design, kept for
+> provenance.
 
 Italian transactions (TPER, CLESS, ATB SERVIZI, START ROMAGNA, LA BOTTEGA DEL TART, TAP & GO) are kept as `approved=0` (not `=-1`) so they remain visible in the unapproved list, preventing accidental `approve all` sweeps from clearing them silently. This safeguard applies regardless of which Option is implemented.

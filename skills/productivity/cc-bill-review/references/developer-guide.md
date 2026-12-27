@@ -17,7 +17,7 @@ scripts/
   approve.py              ENTRYPOINT on approval replies (strict fail-closed grammar)
   discord_post.py         byte-safe Discord delivery (session target, ≤2000-unit chunks,
                           nonce + enforce_nonce, retries, 90 s deadline for interactive posts)
-  reminder.py             reminder windows: due_messages() / mark_fired() / upcoming() /
+  reminder.py             reminder windows + missing-statement note: due_messages() / mark_fired() / upcoming() /
                           reminder_confirmation(); read-only CLI
   payments.py             reads OCBC's bill-payment emails: has this card been paid?
   find_duplicate_merchants.py   read-only same-shop sweep with raw evidence
@@ -89,8 +89,13 @@ skill dir; `DB_PATH` resolves relative to `scripts/`.
 - `transactions.row_num` numbers identical (date, merchant, amount) rows of one statement. Those
   are **real, billed repeat charges** (two coffees; reconciliation proves it) — reviews show every
   one (v3.5.0; the old `row_num = 0` display filter hid double charges).
-- `merchants.approved`: `0` unapproved, `1` approved, `-1` hidden (system rows, the Italian
-  holiday merchants). The UPSERT omits `approved`, so re-imports keep approvals. A re-import also
+- `merchants.approved`: `0` unapproved, `1` approved, `-1` hidden (system rows).
+  `dismissed_through` (v4): marked one-off up to that statement month; it is back in the
+  approval lists once it has a debit in a LATER month. `held` (v4): the user rejected /
+  un-approved it by id, so `approve all` skips it. Migration v4 turned the old hidden Italian
+  holiday merchants into ordinary one-off ones (hiding by name also swallowed NEW foreign
+  charges from anything containing `TAP & GO` / `TPER SPA`).
+  The UPSERT omits all three, so re-imports keep them. A re-import also
   refreshes the counts of merchants that lost rows (those with 0 rows drop out of the backlog).
   **Never `DELETE FROM merchants`** (wipes approvals; see `merchant-approval-enhancement.md`).
 
@@ -98,10 +103,13 @@ skill dir; `DB_PATH` resolves relative to `scripts/`.
 
 - High-value: debit > `REVIEW_AMOUNT_THRESHOLD` (100), not system rows, not ANNUAL FEE (own
   section). Foreign: country ∉ {SG, ''} OR `FOREIGN CURRENCY` in `merchant_raw`; the line shows
-  the FX detail. Annual fee: `%ANNUAL FEE%` debits.
-- Approval lists = unapproved merchants on the statement (LEFT JOIN — a txn whose merchants row
-  is missing still shows, as `#?`), minus system rows, ANNUAL FEE, and `HOLIDAY_NAMES` (exact
-  canonical names — substrings like `%TPER%` also hid SPORTPERFORMANCE / OUTPERFORM).
+  the FX detail. Annual fee: `%ANNUAL FEE%` debits; one cancelled by an equal credit on the
+  same or the next 3 statements says "reversed" instead of "call bank" (credits are matched to
+  the card's fees oldest first, each once).
+- Approval lists = unapproved merchants with a debit on the statement (LEFT JOIN — a txn whose
+  merchants row is missing still shows, as `#?`), minus system rows, ANNUAL FEE and one-offs.
+  The backlog needs a debit too (a refund alone never asks for approval). A review ends with a
+  count of unapproved merchants it doesn't list (`backlog_note`).
 - `esc_md()` escapes `\ * _ ~` backtick (OCBC masks names with `**`) and defangs `](`, `://`,
   `||`, `<@ <# <t: <a: <:`. Pings are blocked server-side too (`allowed_mentions {"parse": []}`).
 - `render_statement_ex()` returns (lines, shown); the multi-card callers print the approve hint
@@ -109,7 +117,7 @@ skill dir; `DB_PATH` resolves relative to `scripts/`.
 
 ## "Last shown" — what `approve all` acts on
 
-`config.last_shown_merchants` = `{source, at, target, merchants:[{uid, new}], blocked?, carry?}`.
+`config.last_shown_merchants` = `{source, at, target, merchants:[{uid, new, ym?}], blocked?, carry?}`.
 Written by `import_and_review.py --post` and `review.py --post`: `blocked="posting in progress"`
 BEFORE the post, the shown list after a full post, `blocked=<reason>` after a failed/partial post
 or a print-only run inside an agent session; a busy DB on any of these writes is exit 3, never a
@@ -117,8 +125,14 @@ crash. Lists are NOT merged: after two separate uploads `approve all` covers the
 only (a merge re-approved merchants the user had just un-approved — gate lap 3; simplified away).
 `approve all` refuses when the record is blocked, malformed, from another thread (or has no
 thread), or older than 14 days (exact); with no record at all it falls back to the latest
-statement per card. The thread check uses the session even without `--post`. All-modes skip hidden rows and only touch rows currently at the opposite state; holiday
-rows never change; ANNUAL FEE is never approvable/hideable. `reject` = keep flagged (0).
+statement per card. The thread check uses the session even without `--post`. All-modes skip
+hidden and `held` rows; `approve all` also skips one-offs, `one-off all` and `unapprove all`
+never undo / invent an approval. `approve all new` is refused on the merchant list (no
+new/seen marks). A count (`approve all 6`) must match the list or what would change.
+ANNUAL FEE is never approvable / hideable / one-off. `reject` = keep flagged (0, held).
+Ids caught only by a range are treated like `all` for approve / one-off (held, hidden, one-off
+and approved rows are spared). `one-off` keeps `held`, and on a review
+list stops at the month shown (`ym` in the last-shown items), so a newer charge stays listed.
 
 ## Delivery (discord_post)
 
@@ -194,6 +208,10 @@ Every doubt ends in a reminder, never in silence (a same-month re-import with a 
 total also clears that card's markers). If OCBC changes the email layout, the
 symptom is "_No OCBC payment email dated after … yet._" on a bill you have paid.
 
+**Missing statement (v3.7.0).** From day 8 (`NUDGE_FROM_DAY`), a card whose newest statement
+is 1–3 months old gets one `kind="statement"` message per calendar month
+(`config.statement_nudged_{card}`), one message for both cards.
+
 `upcoming(now)` mirrors those windows from the next 09:00 run (still ahead until 09:02) — the
 confirmation shown after imports/approvals. `verify_cron_health()` reads `~/.hermes/cron/jobs.json`
 (CLI only if unreadable): unhealthy on paused/disabled, `last_status=error`, `failure_streak>0`,
@@ -234,7 +252,8 @@ pauses/resumes/edits the cron; `hermes cron edit 7b68c1ef7afe …` for config ch
 - After removing code, check nothing still uses it (an index-slice removal once deleted a live
   function along with the dead one).
 - Approval grammar (`approve.py`): ONE leading verb, then ids / ranges (`-`, `–`, `—`, `to`) /
-  `all [new] [card…] [except ids]` / `all backlog [except ids]`; fillers (please, thanks, ok…)
+  `all [new] [card…] [count] [except ids]` / `all backlog [except ids]` (`one-off` / `one off` /
+  `ignore` / `skip` are one verb); fillers (please, thanks, ok…)
   ignored; only the gateway's prefixes are stripped (`[Triggering message id: …]`,
   `[System note: …]`, the user's `[name]` tag — `CC_REVIEW_NAME_TAGS`, default `ham`);
   negations (checked before stripping), questions, amounts, two verbs, `hide all`, `reject all`

@@ -97,6 +97,10 @@ def apply(conn, p: dict) -> list[str]:
     for card, ym in stmts:
         cur.execute("UPDATE transactions SET row_num = -id WHERE card_suffix=? AND year_month=?",
                     (card, ym))
+    # latest charge per name BEFORE the rename: was each row's one-off still in force?
+    charged = {(r[0], r[1]): r[2] for r in cur.execute(
+        "SELECT card_suffix, merchant_normalized, MAX(year_month) FROM transactions "
+        "WHERE amount > 0 GROUP BY 1, 2")}
     for c in p["txns"]:
         cur.execute("UPDATE transactions SET merchant_raw=?, merchant_normalized=? WHERE id=?",
                     (c["new_raw"], c["new_norm"], c["id"]))
@@ -124,19 +128,24 @@ def apply(conn, p: dict) -> list[str]:
             log.append(f"  [{card}] {old!r}: rows split ({left} left) — row kept as is")
             continue
         new = news[0]
-        src = cur.execute("SELECT merchant_uid, approved FROM merchants WHERE card_suffix=? "
-                          "AND merchant_normalized=?", (card, old)).fetchone()
-        dst = cur.execute("SELECT merchant_uid, approved FROM merchants WHERE card_suffix=? "
-                          "AND merchant_normalized=?", (card, new)).fetchone()
+        cols = ("SELECT merchant_uid, approved, dismissed_through, held FROM merchants "
+                "WHERE card_suffix=? AND merchant_normalized=?")
+        src = cur.execute(cols, (card, old)).fetchone()
+        dst = cur.execute(cols, (card, new)).fetchone()
         if src is None:
             continue
         if dst is not None:
             cur.execute("DELETE FROM merchants WHERE card_suffix=? AND merchant_normalized=?",
                         (card, old))
             keep = _merge_approval(src[1], dst[1])
-            if keep != dst[1]:
-                cur.execute("UPDATE merchants SET approved=? WHERE card_suffix=? AND "
-                            "merchant_normalized=?", (keep, card, new))
+            # one-off only if BOTH still were (up to the later month); kept-flagged if either
+            still = all(row[2] and charged.get((card, name), "") <= row[2]
+                        for row, name in ((src, old), (dst, new)))
+            gone = max(src[2], dst[2]) if keep == 0 and still else None
+            held = int(keep == 0 and bool(src[3] or dst[3]))
+            cur.execute("UPDATE merchants SET approved=?, dismissed_through=?, held=? WHERE "
+                        "card_suffix=? AND merchant_normalized=?", (keep, gone, held, card, new))
+            charged[(card, new)] = max(charged.get((card, old), ""), charged.get((card, new), ""))
             if src[0] and dst[0]:
                 folds[src[0]] = dst[0]
             note = "" if src[1] == dst[1] else f" (approvals {src[1]} + {dst[1]} → {keep})"
@@ -144,6 +153,7 @@ def apply(conn, p: dict) -> list[str]:
         else:
             cur.execute("UPDATE merchants SET merchant_normalized=? WHERE card_suffix=? "
                         "AND merchant_normalized=?", (new, card, old))
+            charged[(card, new)] = charged.get((card, old), "")
             log.append(f"  [{card}] #{src[0]} {old!r} renamed to {new!r} (id + approval kept)")
     for card, name in sorted(touched):
         P._refresh_merchant_aggregates(cur, card, [name])

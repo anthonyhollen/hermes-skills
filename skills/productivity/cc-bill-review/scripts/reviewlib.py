@@ -45,20 +45,6 @@ _SYSTEM_LIKE = (
     "%CCY CONVERSION FEE%",
 )
 
-# Italian one-off holiday spend (Nov–Dec 2025) the user pre-rejected: hidden
-# (approved = -1 in the DB), excluded from the foreign + approval lists, and
-# never approvable. Matched on the EXACT canonical names the parser maps them
-# to — substrings ("%TPER%") also matched unrelated merchants such as
-# SPORTPERFORMANCE / OUTPERFORM and silently dropped their foreign flag.
-HOLIDAY_NAMES = (
-    "TPER SPA",
-    "CLESS TICKET",
-    "ATB SERVIZI",
-    "START ROMAGNA",
-    "LA BOTTEGA DEL TART",
-    "TAP & GO",
-)
-
 # ANNUAL FEE is a flag-only item: it is ALWAYS surfaced in its own review
 # section (so the user calls the bank to reverse it) and must NEVER appear in
 # an approval list or be approvable/hideable. Covers "ANNUAL FEE 516.87" and
@@ -69,22 +55,15 @@ _ANNUAL_LIKE = ("%ANNUAL FEE%",)
 _APPROVAL_EXCLUDE = _SYSTEM_LIKE + _ANNUAL_LIKE
 
 APPROVE_HINT = ("→ Reply `approve #<id> [#<id> ...]` (e.g. `approve #18 #53`), "
-                "`approve #<a>-<b>`, `approve all`, or `approve all except #<id>`. "
-                "Anything you don't approve keeps showing next month.")
+                "`approve #<a>-<b>`, `approve all`, or `approve all except #<id>`. For a trip "
+                "or one-time buy, `one-off #<id>` or `one-off all` clears it without "
+                "approving. Anything left unapproved shows in a review again when it charges "
+                "you again.")
 
 
 def _like_not(column: str, patterns) -> str:
     """Build an `AND column NOT LIKE ?` clause fragment for each pattern."""
     return "".join(f" AND {column} NOT LIKE '{p}'" for p in patterns)
-
-
-def _not_holiday(column: str) -> str:
-    names = ", ".join("'" + n.replace("'", "''") + "'" for n in HOLIDAY_NAMES)
-    return f" AND {column} NOT IN ({names})"
-
-
-def is_holiday(name: str) -> bool:
-    return name in HOLIDAY_NAMES
 
 
 def display_ym(ym: str) -> str:
@@ -128,7 +107,6 @@ def foreign(cur, card: str, ym: str) -> list:
              OR (merchant_normalized LIKE '%FOREIGN CURRENCY%')
           )
           {_like_not('merchant_normalized', ('%CCY CONVERSION FEE%',))}
-          {_not_holiday('merchant_normalized')}
         ORDER BY txn_date, id
         """,
         (card, ym),
@@ -160,11 +138,55 @@ def annual_fee(cur, card: str, ym: str) -> list:
     return cur.fetchall()
 
 
+ANNUAL_REVERSAL_MONTHS = 3   # a waiver can land on a later statement than the fee
+
+
+def annual_fee_reversals(cur, card: str, ym: str) -> list:
+    """For each annual-fee debit of this statement (in `annual_fee` order), the date
+    of the waiver / reversal credit that cancels it, or None. All of the card's fees
+    are matched oldest first, so one credit never cancels two of them."""
+    def month(value: str) -> int:
+        y, m = map(int, value.split("-"))
+        return y * 12 + m - 1
+
+    rows = cur.execute(
+        "SELECT year_month, txn_date, amount FROM transactions WHERE card_suffix=? "
+        "AND merchant_normalized LIKE '%ANNUAL FEE%' ORDER BY year_month, txn_date, id",
+        (card,)).fetchall()
+    credits = [(month(y), d, a) for y, d, a in rows if a < 0]
+    out = []
+    for y, _d, amount in rows:
+        if amount <= 0:
+            continue
+        at = month(y)
+        hit = next((c for c in credits if at <= c[0] <= at + ANNUAL_REVERSAL_MONTHS
+                    and abs(c[2] + amount) < 0.005), None)
+        if hit:
+            credits.remove(hit)
+        if y == ym:
+            out.append(hit[1] if hit else None)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Merchant approval lists (de-duplicated — one row per unique merchant)
 # ---------------------------------------------------------------------------
+def latest_debit_ym(cur, card: str, name: str) -> str | None:
+    """The latest statement month in which this merchant charged the card."""
+    return cur.execute(
+        "SELECT MAX(year_month) FROM transactions WHERE card_suffix=? AND "
+        "merchant_normalized=? AND amount > 0", (card, name)).fetchone()[0]
+
+
+def is_dismissed(cur, card: str, name: str, through: str | None) -> bool:
+    """True while a merchant marked one-off (`dismissed_through`) has not charged
+    the card in any later statement."""
+    return bool(through) and (latest_debit_ym(cur, card, name) or "") <= through
+
+
 def unapproved_in_statement(cur, card: str, ym: str, only_new: bool = False) -> list:
-    """Unique unapproved merchants that appear in this statement.
+    """Unique unapproved merchants that appear in this statement (minus those
+    marked one-off up to this statement or a later one).
 
     Returns rows: (merchant_uid, merchant_normalized, n_txns, total, ccy,
     first_seen, is_new) where is_new == 1 iff this statement is the merchant's
@@ -190,8 +212,8 @@ def unapproved_in_statement(cur, card: str, ym: str, only_new: bool = False) -> 
         WHERE t.card_suffix=? AND t.year_month=?
           AND COALESCE(m.approved, 0) = 0
           AND t.amount > 0
+          AND COALESCE(m.dismissed_through, '') < t.year_month
           {_like_not('t.merchant_normalized', _APPROVAL_EXCLUDE)}
-          {_not_holiday('t.merchant_normalized')}
         GROUP BY m.merchant_uid, t.merchant_normalized
         ORDER BY is_new DESC, total DESC
         """,
@@ -204,12 +226,17 @@ def unapproved_in_statement(cur, card: str, ym: str, only_new: bool = False) -> 
 
 def all_unapproved(cur, card: str | None = None) -> list:
     """Every currently-unapproved merchant (across all statements), deduped.
+    It needs a real charge (a refund alone never asks for approval), and one
+    marked one-off returns only when it charges again in a later statement.
 
     This backs the on-demand "show me the full list to approve" command.
     Returns rows: (merchant_uid, card_suffix, merchant_normalized, txn_count,
     total_spent, first_seen, last_seen).
     """
-    where = "WHERE COALESCE(approved,0) = 0 AND COALESCE(txn_count,0) > 0"
+    where = ("WHERE COALESCE(approved,0) = 0 AND EXISTS (SELECT 1 FROM transactions t "
+             "WHERE t.card_suffix = merchants.card_suffix AND t.merchant_normalized = "
+             "merchants.merchant_normalized AND t.amount > 0 AND t.year_month > "
+             "COALESCE(merchants.dismissed_through, ''))")
     params: tuple = ()
     if card:
         where += " AND card_suffix=?"
@@ -221,11 +248,22 @@ def all_unapproved(cur, card: str | None = None) -> list:
         FROM merchants
         {where}
           {_like_not('merchant_normalized', _APPROVAL_EXCLUDE)}
-          {_not_holiday('merchant_normalized')}
         ORDER BY card_suffix, merchant_uid
         """,
         params,
     ).fetchall()
+
+
+def backlog_note(cur, cards, shown: list[dict]) -> str:
+    """One line for a review: unapproved merchants of these cards that it doesn't
+    list (they didn't charge on the statements shown). '' if there are none."""
+    listed = {m["uid"] for m in shown}
+    n = sum(1 for c in sorted(set(cards)) for r in all_unapproved(cur, c)
+            if r["merchant_uid"] not in listed)
+    if not n:
+        return ""
+    return (f"📋 {n} more merchant{'s are' if n > 1 else ' is'} still unapproved from "
+            f"other statements — ask for the merchant list.")
 
 
 def latest_yms(cur, card: str | None = None) -> list[tuple[str, str]]:
@@ -313,7 +351,7 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
                         total_due: float, with_hint: bool = True):
     """Render one card/month review block.
 
-    Returns (lines, shown) where `shown` lists {"uid", "new"} for every merchant
+    Returns (lines, shown) where `shown` lists {"uid", "new", "ym"} for every merchant
     id the block displays — the set `approve all` acts on (see approve.py)."""
     out = [
         f"### 💳 {card} - {display_ym(ym)}",
@@ -335,9 +373,12 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
 
     af = annual_fee(cur, card, ym)
     if af:
-        out.append("**💳 Annual Fee — call bank to reverse:**")
-        for txn_dt, merchant, amt in af:
-            out.append(f"  {txn_dt} | S${amt:,.2f} | {esc_md(merchant)}")
+        back = annual_fee_reversals(cur, card, ym)
+        out.append("**💳 Annual Fee — already reversed, nothing to do:**" if all(back)
+                   else "**💳 Annual Fee — call bank to reverse:**")
+        for (txn_dt, merchant, amt), when in zip(af, back):
+            done = f" — ✅ reversed on {when}" if when else ""
+            out.append(f"  {txn_dt} | S${amt:,.2f} | {esc_md(merchant)}{done}")
         out.append("")
 
     fg = foreign(cur, card, ym)
@@ -352,11 +393,11 @@ def render_statement_ex(cur, card: str, ym: str, stmt_date: str, due_date: str,
     merchants = unapproved_in_statement(cur, card, ym)
     new = [m for m in merchants if m["is_new"] == 1]
     seen = [m for m in merchants if m["is_new"] == 0]
-    shown = [{"uid": m["merchant_uid"], "new": m["is_new"] == 1}
+    shown = [{"uid": m["merchant_uid"], "new": m["is_new"] == 1, "ym": ym}
              for m in merchants if m["merchant_uid"] is not None]
 
     if new:
-        out.append("**🆕 NEW merchants — never seen before (approve or they keep showing):**")
+        out.append("**🆕 NEW merchants — never seen before:**")
         for m in new:
             ccy_suffix = f" | {m['ccy']}" if m["ccy"] and m["ccy"] != "SG" else ""
             out.append(

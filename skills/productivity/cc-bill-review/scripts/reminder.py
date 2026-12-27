@@ -15,6 +15,11 @@ Gmail can't be read the reminder goes out as usual. Cards with the same due date
 share ONE message. Per-card idempotency lives in `config`:
     reminded_3day_{card}    = year_month of last 3-day reminder fired
     reminders_fired_{card}  = year_month of last due-date reminder fired
+    statement_nudged_{card} = calendar month of the last "statement not uploaded" note
+
+From day NUDGE_FROM_DAY of a month, a card whose newest statement is from an
+earlier month gets one note a month asking for the PDF (without it there are no
+checks and no due-date reminder).
 
 DELIVERY is handled by the no-agent cron wrapper `~/.hermes/scripts/
 cc_payment_reminder.py`, which calls `due_messages()` / `mark_fired()` here and
@@ -40,6 +45,8 @@ from scripts.parse_ocbc import get_config, get_db, log, set_config
 REMINDER_DAYS_BEFORE = 3
 FIRE_ON_DUE_DATE = True
 OVERDUE_DAYS = 2   # a missed due-date reminder still goes out up to this many days late
+NUDGE_FROM_DAY = 8      # statements are dated the 1st; ask for a missing one from here
+NUDGE_MAX_MONTHS = 3    # nothing newer than this: the card is probably gone, stop asking
 
 # Discord user id to @-mention on each payment reminder so it pings (env-
 # overridable; empty string = no mention). The cron wrapper allow-lists exactly
@@ -155,6 +162,28 @@ def _message(kind: str, group: list, found: list | None, today: date,
             "markers": markers, "text": "\n".join(lines)}
 
 
+def _statement_nudge(cards: list, today: date) -> list[dict]:
+    """[] or one message naming the cards whose statement for an earlier month is
+    the newest one imported."""
+    if today.day < NUDGE_FROM_DAY:
+        return []
+    now_ym = today.strftime("%Y-%m")
+    late = []
+    for card in cards:
+        year, month = map(int, card["year_month"].split("-"))
+        behind = (today.year - year) * 12 + today.month - month
+        if (1 <= behind <= NUDGE_MAX_MONTHS
+                and get_config(f"statement_nudged_{card['card_suffix']}") != now_ym):
+            late.append(card["card_suffix"])
+    if not late:
+        return []
+    names = " and ".join(CARD_NAMES.get(c, c) for c in late)
+    text = (f"{_MENTION}📄 No {today.strftime('%b %Y')} statement imported yet for {names} — "
+            f"share the PDF so I can check the charges and set the payment reminders.")
+    return [{"card": "+".join(late), "kind": "statement", "year_month": now_ym,
+             "markers": [[f"statement_nudged_{c}", now_ym] for c in late], "text": text}]
+
+
 def due_messages(today: date | None = None, paid_lookup=None) -> list[dict]:
     """Compute the messages to send today, WITHOUT side effects.
 
@@ -187,8 +216,9 @@ def due_messages(today: date | None = None, paid_lookup=None) -> list[dict]:
             continue
         if get_config(_marker(kind, card["card_suffix"])) != card["year_month"]:
             pending.append((kind, card))
+    nudge = _statement_nudge(cards, today)
     if not pending:
-        return []
+        return nudge
 
     found, check_failed = None, False
     if paid_lookup:
@@ -202,7 +232,7 @@ def due_messages(today: date | None = None, paid_lookup=None) -> list[dict]:
     for kind, card in pending:
         groups.setdefault((card["due"], kind), []).append(card)
     return [_message(kind, group, found, today, check_failed)
-            for (_due, kind), group in sorted(groups.items())]
+            for (_due, kind), group in sorted(groups.items())] + nudge
 
 
 CRON_HOUR = 9   # the daily reminder cron fires at 09:00

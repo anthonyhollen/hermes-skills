@@ -33,7 +33,7 @@ SNAPSHOT_DIR = SKILL_DIR / "db_snapshots"
 SNAPSHOT_KEEP = 5
 CRON_JOB_ID = "7b68c1ef7afe"  # default; can be overridden via config['cron_job_id']
 CRON_JOB_NAME = "CC Payment Reminder (both cards)"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # ---------------------------------------------------------------------------
 # Structured logging — INFO+ goes to skill.log (rotated). Failures previously
@@ -284,8 +284,9 @@ def snapshot_db(label: str) -> Path | None:
 
 
 # ---------------------------------------------------------------------------
-# Migrations — additive only. Each version applies idempotently inside a
-# transaction. Existing data is never silently rewritten; raise instead.
+# Migrations — additive (v4 also converts the old hidden holiday rows). Each
+# version applies idempotently inside a transaction. Existing data is never
+# silently rewritten; raise instead.
 # ---------------------------------------------------------------------------
 def _migration_2_add_imports_table(conn) -> None:
     """v2: add `imports` audit log."""
@@ -320,10 +321,35 @@ def _migration_3_add_merchant_uid(conn) -> None:
     # _assign_merchant_uids (run by init_db after migrations) backfills ids.
 
 
+def _migration_4_add_one_off_and_held(conn) -> None:
+    """v4: `dismissed_through` (marked one-off up to that statement month) and
+    `held` (kept flagged by the user, so `approve all` skips it). The Italian
+    holiday merchants the old code hid for good become ordinary merchants marked
+    one-off through the trip's last statement (2026-01), so any later charge from one
+    of those names is listed. (The one rewrite
+    of existing values; the runner snapshots the DB first.)"""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(merchants)")]
+    if "dismissed_through" not in cols:
+        conn.execute("ALTER TABLE merchants ADD COLUMN dismissed_through TEXT")
+    if "held" not in cols:
+        conn.execute("ALTER TABLE merchants ADD COLUMN held INTEGER DEFAULT 0")
+    names = ("TPER SPA", "CLESS TICKET", "ATB SERVIZI", "START ROMAGNA",
+             "LA BOTTEGA DEL TART", "TAP & GO")
+    conn.execute(
+        "UPDATE merchants SET approved = 0, dismissed_through = ("
+        "  SELECT MAX(t.year_month) FROM transactions t"
+        "  WHERE t.card_suffix = merchants.card_suffix"
+        "    AND t.merchant_normalized = merchants.merchant_normalized"
+        "    AND t.year_month <= '2026-01') "
+        f"WHERE approved IN (-1, 0) AND merchant_normalized IN ({','.join('?' * len(names))})",
+        names)
+
+
 _MIGRATIONS = {
     # version → callable taking a conn (no commit; runner commits)
     2: _migration_2_add_imports_table,
     3: _migration_3_add_merchant_uid,
+    4: _migration_4_add_one_off_and_held,
 }
 
 

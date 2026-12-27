@@ -5,6 +5,33 @@ what the agent needs to *act*; the war stories live here.
 
 ---
 
+## v3.7.0 — 2026-12-27 — Trip merchants can be marked one-off; approval slips closed
+
+From a review against the user's complaints (trip merchants kept coming back to be
+approved, or ended up approved; "Approve all of these 6 merchants" was refused).
+
+- New `one-off #id` / `one-off all` (also "one off", "ignore", "skip"): not approved, off
+  the approval lists until it charges again in a later statement; high-value and foreign
+  charges still show. Never write an approval to get rid of a trip merchant.
+- `approve all new` after the merchant list approved the whole backlog → refused.
+- `approve all` re-approved a merchant just rejected → `reject` / `unapprove` by id now holds
+  it (`merchants.held`).
+- Hidden charges: the Italian holiday names were matched by substring at import and left out
+  of the Foreign section for good, so a new `TAP & GO` / `TPER SPA` charge of S$100 or less
+  never appeared. Schema v4 turns those six rows into one-offs; nothing is hidden by name.
+- A waived annual fee no longer says "call bank to reverse".
+- A refund-only merchant no longer waits for approval; `approve all 6` is checked, not refused.
+- "Keeps showing next month" was untrue (only if charged again): wording fixed, and a review
+  counts the unapproved merchants it doesn't list.
+- No statement by the 8th → one "share the PDF" note per card per month.
+- `approve.py` / `review.py` call `init_db()` so a deploy migrates before the first query.
+- Two review passes before release caught: `one-off` wiping an earlier rejection, a `one-off`
+  range un-approving regular shops, `one-off all` on an older list hiding a newer charge, a
+  count refused with "except", a merge of two one-offs bringing the merchant straight back,
+  one waiver cancelling two years' fees, and the migration dismissing post-trip charges.
+
+---
+
 ## v3.6.0 — 2026-12-27 — Paid bills aren't reminded; one message per due date
 
 User: reminders kept firing for bills already paid (all 8 reminder messages of Nov and

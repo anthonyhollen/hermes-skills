@@ -105,6 +105,7 @@ def build_review(responses: list[dict], failures: list) -> tuple[str, list[dict]
                 shown.extend(s)
             if shown:
                 parts.append(reviewlib.APPROVE_HINT)
+            parts.append(reviewlib.backlog_note(cur, [c for c, _ym in seen], shown))
         finally:
             conn.close()
         conf = reminder_confirmation()

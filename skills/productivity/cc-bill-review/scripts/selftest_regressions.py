@@ -138,6 +138,7 @@ def run_all(t) -> None:
     _send_policy(t)
     _reminder_windows(t)
     _payments(t)
+    _one_off(t)
     _cron_health(t)
     _parser_identity(t)
     _import_flow(t)
@@ -500,6 +501,312 @@ def _payments(t):
             P.read_pdf_text = real_read
 
 
+def _one_off(t):
+    """v3.7.0: one-off merchants, approval slips, hidden charges, annual-fee
+    reversal, refund-only rows, the count check and the missing-statement note."""
+    import contextlib as _cl
+    from scripts import approve, reminder, review, reviewlib
+    from scripts.approve import Refused, parse_command
+    here = "111111111111111111"
+    for text, want in (("one-off #3 #4", ("oneoff", "ids", [3, 4])),
+                       ("One off all", ("oneoff", "all", [])),
+                       ("one-off all of these 6 merchants", ("oneoff", "all", [])),
+                       ("ignore #3", ("oneoff", "ids", [3])),
+                       ("skip all", ("oneoff", "all", []))):
+        try:
+            c = parse_command(text)
+            t.assert_eq(f"grammar {text!r}", (c["verb"], c["mode"], c["ids"]), want)
+        except Refused as why:
+            t._fail(f"grammar {text!r} refused: {why}")
+    t.assert_eq("the user's 'Approve all of these 6 merchants' parses with its count",
+                (parse_command("[ham] Approve all of these 6 merchants")["count"],
+                 parse_command("approve all 5999")["count"]), (6, None))
+    for text in ("one-off all backlog", "approve all, ignore #3", "don't ignore #3",
+                 "these are one-offs, approve all", "approve all 6 7"):
+        try:
+            parse_command(text)
+            t._fail(f"grammar must refuse {text!r}")
+        except Refused:
+            t._ok(f"grammar refuses {text!r}")
+
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            _ins_stmt(conn, "5999", "2026-10", "01-10-2026", "24-10-2026", 500)
+            for n, name in enumerate(("TRIP CAFE", "TRIP BUS", "LOCAL SHOP", "KEEP FLAG"), 1):
+                _ins_txn(conn, "5999", "2026-10", f"2026-09-0{n}", name, name, 10.0 + n,
+                         cc="ES" if n < 3 else "SG")
+            _ins_txn(conn, "5999", "2026-10", "2026-09-08", "HOTEL REFUND", "HOTEL REFUND", -14.82)
+            _ins_txn(conn, "5999", "2026-10", "2026-09-09", "ANNUAL FEE", "ANNUAL FEE", 196.2)
+        P._assign_merchant_uids(conn)
+        conn.commit()
+        cur = conn.cursor()
+        uid = {r[0]: r[1] for r in cur.execute(
+            "SELECT merchant_normalized, merchant_uid FROM merchants")}
+
+        def state(name):
+            return tuple(conn.execute(
+                "SELECT approved, dismissed_through, held FROM merchants WHERE "
+                "merchant_normalized=?", (name,)).fetchone())
+
+        def names(rows):
+            return sorted(r["merchant_normalized"] for r in rows)
+
+        def show():
+            reviewlib.record_shown(conn, [
+                {"uid": m["merchant_uid"], "new": True}
+                for m in reviewlib.unapproved_in_statement(cur, "5999", "2026-10")], "review", here)
+
+        def run(text):
+            return approve.apply(conn, parse_command(text), here)
+
+        four = ["KEEP FLAG", "LOCAL SHOP", "TRIP BUS", "TRIP CAFE"]
+        t.assert_eq("a refund-only merchant isn't waiting for approval",
+                    names(reviewlib.all_unapproved(cur)), four)
+        show()
+        run(f"one-off #{uid['TRIP CAFE']} #{uid['TRIP BUS']}")
+        t.assert_eq("one-off: not approved, marked up to its latest charge",
+                    state("TRIP CAFE"), (0, "2026-10", 0))
+        t.assert_eq("one-off: off the statement list and the backlog",
+                    (names(reviewlib.unapproved_in_statement(cur, "5999", "2026-10")),
+                     names(reviewlib.all_unapproved(cur))),
+                    (["KEEP FLAG", "LOCAL SHOP"], ["KEEP FLAG", "LOCAL SHOP"]))
+        t.assert_eq("one-off charges still show as Foreign",
+                    "TRIP CAFE" in {r[1] for r in reviewlib.foreign(cur, "5999", "2026-10")}, True)
+        res = run(f"reject #{uid['KEEP FLAG']}")
+        t.assert_eq("reject on an unapproved merchant holds it", (len(res["changed"]),
+                    state("KEEP FLAG")), (1, (0, None, 1)))
+        try:
+            run("approve all 9")
+            t._fail("a wrong count must refuse")
+        except Refused as why:
+            t._ok("approve all with a wrong count refuses")
+        t.assert_eq("a refused count changes nothing", state("LOCAL SHOP"), (0, None, 0))
+        res = run("approve all 4")
+        t.assert_eq("approve all (count = the list): skips one-offs and the rejected one",
+                    (sorted(u for u, _c, _n in res["changed"]), state("KEEP FLAG")[0],
+                     state("TRIP CAFE")[0]), ([uid["LOCAL SHOP"]], 0, 0))
+        res = run("one-off all")
+        t.assert_eq("one-off all never un-approves or dismisses a held merchant",
+                    (res["changed"], state("LOCAL SHOP"), state("KEEP FLAG")),
+                    ([], (1, None, 0), (0, None, 1)))
+        run("unapprove all")
+        t.assert_eq("unapprove all leaves one-offs alone and holds nothing",
+                    (state("LOCAL SHOP"), state("TRIP CAFE")), ((0, None, 0), (0, "2026-10", 0)))
+        run(f"approve #{uid['KEEP FLAG']}")
+        t.assert_eq("approving by id clears the hold", state("KEEP FLAG"), (1, None, 0))
+        run(f"one-off #{uid['KEEP FLAG']}")
+        t.assert_eq("one-off by id takes back an approval", state("KEEP FLAG"), (0, "2026-10", 0))
+        with conn:
+            _ins_stmt(conn, "5999", "2026-11", "01-11-2026", "24-11-2026", 50)
+            _ins_txn(conn, "5999", "2026-11", "2026-10-05", "TRIP CAFE", "TRIP CAFE", 9.0, cc="ES")
+        t.assert_eq("a one-off that charges again is listed again",
+                    (names(reviewlib.unapproved_in_statement(cur, "5999", "2026-11")),
+                     "TRIP CAFE" in names(reviewlib.all_unapproved(cur)),
+                     "TRIP BUS" in names(reviewlib.all_unapproved(cur))), (["TRIP CAFE"], True, False))
+        note = reviewlib.backlog_note(cur, ["5999"], [{"uid": uid["TRIP CAFE"]}])
+        t.assert_eq("a review counts the unapproved merchants it doesn't list",
+                    note.startswith("📋 1 more merchant is still unapproved"), True)
+
+        # --- annual fee: reversed or not
+        fee = "\n".join(reviewlib.render_statement(cur, "5999", "2026-10", "d", "d", 1))
+        t.assert_eq("annual fee with no credit: call the bank", "call bank to reverse" in fee, True)
+        with conn:
+            _ins_txn(conn, "5999", "2026-11", "2026-10-06", "ANNUAL FEE WAIVER",
+                     "ANNUAL FEE WAIVER", -196.2)
+        fee = "\n".join(reviewlib.render_statement(cur, "5999", "2026-10", "d", "d", 1))
+        t.assert_eq("annual fee reversed later: says so, no call",
+                    ("already reversed" in fee, "reversed on 2026-10-06" in fee,
+                     "call bank" in fee), (True, True, False))
+        with conn:
+            _ins_txn(conn, "5999", "2026-11", "2026-10-07", "ANNUAL FEE", "ANNUAL FEE", 196.2,
+                     rn=1)
+        t.assert_eq("one reversal cancels one fee only, the older one",
+                    (reviewlib.annual_fee_reversals(cur, "5999", "2026-10"),
+                     reviewlib.annual_fee_reversals(cur, "5999", "2026-11")),
+                    (["2026-10-06"], [None]))
+
+        # --- missing statement
+        P.set_config("reminded_3day_5999", "2026-11")
+        P.set_config("reminders_fired_5999", "2026-11")
+
+        def nudges(day):
+            return [i for i in reminder.due_messages(day) if i["kind"] == "statement"]
+
+        t.assert_eq("no note before the 8th, none for the current month",
+                    (nudges(date(2026, 12, 7)), nudges(date(2026, 11, 20))), ([], []))
+        got = nudges(date(2026, 12, 8))
+        t.assert_eq("from the 8th: one note naming the card",
+                    (len(got), got[0]["card"], "No Dec 2026 statement" in got[0]["text"]),
+                    (1, "5999", True))
+        reminder.mark_fired(got)
+        t.assert_eq("once a month, again the next month, not after 3 months",
+                    (nudges(date(2026, 12, 9)), len(nudges(date(2027, 1, 8))),
+                     nudges(date(2027, 3, 8))), ([], 1, []))
+        conn.close()
+
+    # --- gate findings: one-off keeps a hold, spares approvals caught by a range,
+    #     stops at the month shown; a count of what's left is accepted
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            for ym in ("2026-10", "2026-11"):
+                _ins_stmt(conn, "5999", ym, "d", "d", 5)
+            _ins_txn(conn, "5999", "2026-10", "2026-09-01", "REGULAR", "REGULAR", 1.0, approved=1)
+            for n, name in enumerate(("SUSPECT", "WEEKLY", "TRIP"), 2):
+                _ins_txn(conn, "5999", "2026-10", f"2026-09-0{n}", name, name, float(n))
+            _ins_txn(conn, "5999", "2026-11", "2026-10-02", "WEEKLY", "WEEKLY", 9.0)
+        P._assign_merchant_uids(conn)
+        conn.commit()
+        cur = conn.cursor()
+        uid = {r[0]: r[1] for r in cur.execute(
+            "SELECT merchant_normalized, merchant_uid FROM merchants")}
+
+        def state(name):
+            return tuple(conn.execute(
+                "SELECT approved, dismissed_through, held FROM merchants WHERE "
+                "merchant_normalized=?", (name,)).fetchone())
+
+        def run(text):
+            return approve.apply(conn, parse_command(text), here)
+
+        run(f"reject #{uid['SUSPECT']}")
+        run(f"one-off #{uid['SUSPECT']}")
+        t.assert_eq("one-off keeps an earlier rejection", state("SUSPECT"), (0, "2026-10", 1))
+        with conn:
+            conn.execute("UPDATE merchants SET dismissed_through=NULL, held=0 WHERE approved=0")
+        lo, hi = min(uid.values()), max(uid.values())
+        run(f"one-off #{lo}-{hi}")
+        t.assert_eq("a one-off range leaves approved merchants approved",
+                    state("REGULAR"), (1, None, 0))
+        with conn:
+            conn.execute("UPDATE merchants SET dismissed_through=NULL, held=0 WHERE approved=0")
+        reviewlib.record_shown(conn, reviewlib.render_statement_ex(
+            cur, "5999", "2026-10", "d", "d", 5)[1], "review", here)
+        run("one-off all")
+        t.assert_eq("one-off all stops at the month shown: a newer charge stays listed",
+                    (state("WEEKLY")[1], sorted(r["merchant_normalized"]
+                                                for r in reviewlib.all_unapproved(cur))),
+                    ("2026-10", ["WEEKLY"]))
+        with conn:
+            conn.execute("UPDATE merchants SET approved=0, dismissed_through=NULL, held=0")
+        reviewlib.record_shown(conn, [{"uid": u, "new": True} for u in uid.values()],
+                               "review", here)
+        run(f"approve #{uid['REGULAR']}")
+        try:
+            res = run(f"approve all 3 except #{uid['TRIP']}")
+            t.assert_eq("a count of the list is accepted with an except", len(res["changed"]), 2)
+        except Refused as why:
+            t._fail(f"count of 4 ids with except refused: {why}")
+        conn.close()
+
+    # --- re-check findings: ranges spare what was rejected / one-off; the month on
+    #     screen bounds one-off by id too; a later "approve all" leaves it alone
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            for ym in ("2026-10", "2026-11"):
+                _ins_stmt(conn, "5999", ym, "d", "d", 5)
+            for n, name in enumerate(("OTHER", "REJECTED", "TRIP"), 1):
+                _ins_txn(conn, "5999", "2026-10", f"2026-09-0{n}", name, name, float(n))
+            _ins_txn(conn, "5999", "2026-11", "2026-10-02", "TRIP", "TRIP", 9.0)
+        P._assign_merchant_uids(conn)
+        conn.commit()
+        cur = conn.cursor()
+        uid = {r[0]: r[1] for r in cur.execute(
+            "SELECT merchant_normalized, merchant_uid FROM merchants")}
+
+        def state(name):
+            return tuple(conn.execute(
+                "SELECT approved, dismissed_through, held FROM merchants WHERE "
+                "merchant_normalized=?", (name,)).fetchone())
+
+        def run(text):
+            return approve.apply(conn, parse_command(text), here)
+
+        def see(ym):
+            reviewlib.record_shown(conn, reviewlib.render_statement_ex(
+                cur, "5999", ym, "d", "d", 5)[1], "review", here)
+
+        see("2026-10")
+        run(f"one-off #{uid['TRIP']}")
+        t.assert_eq("one-off by id stops at the month on screen", state("TRIP"),
+                    (0, "2026-10", 0))
+        run(f"reject #{uid['REJECTED']}")
+        run(f"approve #{min(uid.values())}-{max(uid.values())}")
+        t.assert_eq("a range leaves rejected and one-off merchants alone",
+                    (state("OTHER")[0], state("REJECTED")[0], state("TRIP")[0]), (1, 0, 0))
+        run("approve all")
+        t.assert_eq("approve all on the same screen leaves the one-off alone",
+                    state("TRIP")[0], 0)
+        see("2026-11")
+        run("approve all")
+        t.assert_eq("listed again by a newer charge: approve all covers it",
+                    state("TRIP"), (1, None, 0))
+        conn.close()
+
+    # --- merge: two one-offs stay one only if both still are
+    with sandbox(seed_db=False):
+        from scripts import migrate_identities as M
+        for old_through, want in (("2026-09", "2026-10"), ("2026-05", None)):
+            conn = P.get_db()
+            with conn:
+                for table in ("transactions", "merchants", "statements"):
+                    conn.execute(f"DELETE FROM {table}")
+                _ins_stmt(conn, "5999", "2026-10", "d", "d", 5)
+                _ins_txn(conn, "5999", "2026-09", "2026-08-02",
+                         "-2030 NANO PTE. LTD. FOREIGN CURRENCY USD 1.00 SINGAPORE",
+                         "NANO PTE. LTD. FOREIGN CURRENCY USD 1.00", 1.3)
+                _ins_txn(conn, "5999", "2026-10", "2026-09-03",
+                         "-2030 NANO PTE. LTD. SINGAPORE", "NANO PTE. LTD. SINGAPORE", 2.0)
+                conn.execute("UPDATE merchants SET dismissed_through=? WHERE merchant_normalized "
+                             "LIKE '%FOREIGN%'", (old_through,))
+                conn.execute("UPDATE merchants SET dismissed_through='2026-10' WHERE "
+                             "merchant_normalized='NANO PTE. LTD. SINGAPORE'")
+                conn.execute("DELETE FROM config WHERE key=?", (M.MARKER,))
+            P._assign_merchant_uids(conn)
+            conn.commit()
+            conn.close()
+            with _cl.redirect_stdout(io.StringIO()):
+                M.main(["m", "--apply"])
+            got = P.get_db().execute("SELECT dismissed_through FROM merchants WHERE "
+                                     "merchant_normalized='NANO PTE. LTD. SINGAPORE'").fetchone()[0]
+            t.assert_eq(f"merge with a one-off through {old_through}", got, want)
+
+    # --- migration: hidden holiday rows become one-offs; a later charge shows
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            conn.execute("ALTER TABLE merchants DROP COLUMN dismissed_through")
+            conn.execute("ALTER TABLE merchants DROP COLUMN held")
+            conn.execute("UPDATE config SET value='3' WHERE key='schema_version'")
+            _ins_stmt(conn, "5999", "2026-01", "01-01-2026", "24-01-2026", 5)
+            _ins_txn(conn, "5999", "2026-01", "2025-12-05", "TPER SPA BOLOGNA", "TPER SPA", 3.6,
+                     cc="IT", approved=-1)
+            _ins_txn(conn, "5999", "2026-01", "2025-12-05", "CASH REBATE", "CASH REBATE", -5.0,
+                     approved=-1)
+            _ins_stmt(conn, "5999", "2026-12", "01-12-2026", "24-12-2026", 40)
+            _ins_txn(conn, "5999", "2026-12", "2026-11-05", "TPER SPA BOLOGNA", "TPER SPA", 40.0,
+                     cc="IT", approved=-1)
+        conn.close()
+        with _cl.redirect_stdout(io.StringIO()):
+            review.sys.argv, argv = ["review.py"], review.sys.argv
+            try:
+                review.main()   # any entry script migrates before it queries
+            finally:
+                review.sys.argv = argv
+        conn = P.get_db()
+        rows = {r[0]: (r[1], r[2]) for r in conn.execute(
+            "SELECT merchant_normalized, approved, dismissed_through FROM merchants")}
+        t.assert_eq("migration v4: holiday row -> one-off, system row stays hidden",
+                    (rows["TPER SPA"], rows["CASH REBATE"]), ((0, "2026-01"), (-1, None)))
+        t.assert_eq("a holiday-named charge after the trip is listed",
+                    [r["merchant_normalized"] for r in
+                     reviewlib.unapproved_in_statement(conn.cursor(), "5999", "2026-12")],
+                    ["TPER SPA"])
+        conn.close()
+
+
 def _cron_health(t):
     with sandbox(seed_db=False) as tmp:
         jobs = tmp / "cron" / "jobs.json"
@@ -620,11 +927,6 @@ def _import_flow(t):
             t.assert_eq("approve all: a merchant the user wasn't shown stays unapproved",
                         conn.execute("SELECT approved FROM merchants WHERE merchant_uid=?",
                                      (other,)).fetchone()[0], 0)
-            hol = conn.execute("SELECT merchant_uid FROM merchants WHERE merchant_normalized="
-                               "'TPER SPA'").fetchone()
-            if hol:
-                res = approve.apply(conn, approve.parse_command(f"approve #{hol[0]}"))
-                t.assert_eq("holiday merchant not approvable", res["changed"], [])
             top = conn.execute("SELECT MAX(merchant_uid) FROM merchants").fetchone()[0]
             with conn:
                 conn.execute("DELETE FROM merchants WHERE merchant_uid=?", (top,))
@@ -682,8 +984,8 @@ def _coverage(t):
         fg = {r[1] for r in reviewlib.foreign(cur, "5999", "2026-10")}
         t.assert_eq("foreign: SG-tagged USD charge flagged via merchant_raw",
                     "NANONOBLE PTE. LTD. SINGAPORE" in fg, True)
-        t.assert_eq("holiday exclusion is exact-name (SPORTPERFORMANCE stays foreign)",
-                    ("SPORTPERFORMANCE LAB MILANO" in fg, "TPER SPA" in fg), (True, False))
+        t.assert_eq("no merchant is hidden from Foreign by its name",
+                    ("SPORTPERFORMANCE LAB MILANO" in fg, "TPER SPA" in fg), (True, True))
         lines = "\n".join(reviewlib.render_statement(cur, "5999", "2026-10", "01-10-2026",
                                                      "24-10-2026", 500))
         t.assert_eq("foreign line shows the FX detail", "SG · USD 10.00" in lines, True)
@@ -706,8 +1008,11 @@ def _coverage(t):
         t.assert_eq("approve all new = only the new ones of a review list", ids, [1])
         reviewlib.record_shown(conn, [{"uid": 1, "new": None}, {"uid": 2, "new": None}],
                                "merchant", "111111111111111111")
-        ids, _ = approve._resolve_all(cur, conn, c, "111111111111111111")
-        t.assert_eq("approve all new after the merchant list = the whole list", ids, [1, 2])
+        try:
+            approve._resolve_all(cur, conn, c, "111111111111111111")
+            t._fail("approve all new after the merchant list must refuse")
+        except Refused:
+            t._ok("approve all new refuses after the merchant list (no new/seen marks)")
         for label, setup, target in (
                 ("blocked (post failed)", lambda: reviewlib.record_shown(
                     conn, [], "review", "111111111111111111", blocked="post failed"),
@@ -756,11 +1061,6 @@ def _coverage(t):
         t.assert_eq("approve all never un-hides a hidden merchant",
                     conn.execute("SELECT approved FROM merchants WHERE merchant_uid=2"
                                  ).fetchone()[0], -1)
-        hol = conn.execute("SELECT merchant_uid FROM merchants WHERE merchant_normalized="
-                           "'TPER SPA'").fetchone()[0]
-        res = approve.apply(conn, parse_command(f"unapprove #{hol}"))
-        t.assert_eq("holiday merchants can't be changed at all", res["changed"], [])
-
         # --- print-only review.py doesn't record; failed post blocks
         reviewlib.record_shown(conn, shown, "review", "111111111111111111")
         import sys as _s, contextlib as _cl
