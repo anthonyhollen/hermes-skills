@@ -23,6 +23,9 @@ Destination is derived from the weekday via SCHEDULE (Tue/Wed/Thu→Innovis sinc
 2026-10-14; Wed was AMK). The AMK profile stays in DEST_PROFILES so it can be put
 back on any day by editing SCHEDULE. Override for testing with argv[1] in
 {innovis, amk} or env DEST.
+
+evening_weather.py imports from this module (curl_json, fetch_nowcast, the text/
+icon helpers, DEST_PROFILES, SCHEDULE) — check it when changing those.
 """
 import json, math, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -123,10 +126,6 @@ def curl_json(url, fail=False, tries=4, want=None):
 
 def wx_emoji(text):
     t = (text or "").lower()
-    # Keep this in sync with evening_weather.emoji_for and the SKILL.md fallback
-    # rule ('"thunder"/"lightning"/"storm"→🌧️, "shower"/"rain"/"drizzle"→🌦️').
-    # The two scripts reimplement this inline, so a branch added here must be
-    # mirrored there (a prior drift shipped a sun glyph for drizzle/lightning).
     if "thunder" in t or "lightning" in t or "storm" in t:
         return "\U0001F327️"   # 🌧️
     if "partly cloudy" in t:
@@ -150,7 +149,7 @@ def _fc_text(v):
     """A forecast field is a {"code","text"} dict in some data.gov.sg v2 shapes and
     a plain string in others — return the text either way. (The 24hr endpoint's
     general.forecast already migrated string→dict; the 2hr endpoint hasn't yet, so
-    normalise everywhere to survive it when it does. Mirrors evening_weather.fc_text.)
+    normalise everywhere to survive it when it does.)
     Anything else becomes "": render() works on the text outside the per-source
     try/excepts, so a number or nested dict there would lose the whole report."""
     v = v.get("text") if isinstance(v, dict) else v
@@ -749,6 +748,6 @@ if __name__ == "__main__":
     except Exception as e:
         # Last-resort guard: an uncaught exception would exit non-zero and the
         # cron would deliver the traceback as a "script failed" alert. Emit a
-        # minimal valid report instead (exit 0). Mirrors evening_weather.py.
+        # minimal valid report instead (exit 0). Same in evening_weather.py.
         print("## ⚠️ Commute report unavailable right now")
         print("morning_commute fatal: %s" % e, file=sys.stderr)

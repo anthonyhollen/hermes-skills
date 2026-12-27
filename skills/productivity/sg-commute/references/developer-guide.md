@@ -334,23 +334,18 @@ The short, user-approved layout. Full line-by-line rules: `commute-report.md` �
 ```
 A source that fails degrades only its own line; reasons go through `_safe_err` (exception text can contain the key-bearing request URL) into `-#` subtext lines. Directions retries only a transient status (`OVER_QUERY_LIMIT`/`UNKNOWN_ERROR`/no response); a definitive error shows as e.g. `-# Route: no route available — Directions REQUEST_DENIED`.
 
-## Evening Report Format (as printed by `evening_weather.py`, v1.11.0)
+## Evening Report Format (as printed by `evening_weather.py`, v1.16.0)
+
+A normal night (full rules: `evening-weather-workflow.md` → *Message Format*):
 
 ```
-## 🌙 Evening Weather Update *(Pasir Ris)*
-
-Tomorrow's forecast for your commute (6–8am):
-• 6am–Midday (East): <period text> <emoji>          ← the 24hr period whose timePeriod.start is the first 06:00 SGT after now
-                                                       ("forecast not available yet" if there is none)
-• 24h outlook: <general forecast> <emoji>, <low> – <high> °C
-• Wind: <dir> <low> – <high> km/h, Humidity: <low> – <high> %
-
-Next 2 hours at home:
-• <start> – <end> SGT: <forecast> <emoji>[ *(Nearest area: X)*][ *(stale bulletin — latest available)*]
+## ⛅ Dry commute tomorrow
+🏠 Tonight: ⛅ Partly cloudy
+🏠 Morning: ⛅ Partly cloudy
+🏢 Afternoon: 🌧️ Thundery showers
+🌡️ 24–34°C
 ```
-Header is always `## 🌙 Evening Weather Update` — never ☀️. (Before v1.11.0 the first bullet printed `general.forecast`, whose validPeriod is 6 PM today → 6 PM tomorrow, as the 6–8am forecast: it said "Thundery Showers" on 28 of 40 archived evenings.)
-
-**Emoji mapping, evening `emoji_for` (priority order):** thunder/lightning/storm → 🌧️; "heavy"+rain/shower → 🌧️; drizzle → 🌦️; "light rain" → 🌦️; rain/shower → 🌦️; cloudy/overcast → ☁️ (partly cloudy → ⛅); partly cloudy / sunny spells → ⛅; fair/sunny → ☀️, or 🌙 if "(Night)"; default → 🌙. `morning_commute.py`'s `wx_emoji()` reimplements it inline (default ⛅) — keep the two in sync.
+It imports its fetch and icon helpers from `morning_commute.py`, so a change there affects both reports.
 
 ## Changing the cron jobs
 

@@ -23,38 +23,25 @@ Evening weather-only cron sent to Discord at 10pm SGT every Mon/Tue/Wed (job `c9
 
 **Double-delivery still possible** if you have BOTH `deliver=discord:` AND an explicit `send_message`/`requests.post` call in the same session. Prevention: never call Discord APIs inside the prompt when using auto-delivery.
 
-## Message Format (v1.11.0)
+## Message Format (v1.16.0)
+
+Short layout the user approved on 2026-12-27. They skim it, so **don't add lines or words without asking them**.
 
 ```
-## 🌙 Evening Weather Update *(Pasir Ris)*
-
-Tomorrow's forecast for your commute (6–8am):
-• 6am–Midday (East): <period text> <emoji>
-• 24h outlook: <general forecast> <emoji>, <low> – <high> °C
-• Wind: <dir> <low> – <high> km/h, Humidity: <low> – <high> %
-
-Next 2 hours at home:
-• <start> – <end> SGT: <forecast> <emoji>
+## <icon> Dry commute tomorrow          | ## <icon> Showers on tomorrow's commute | ## ❔ No forecast for tomorrow's commute
+🏠 Tonight: <icon> <2-hr nowcast>
+🏠 Morning: <icon> <forecast>           (🏢 when the office end is worse)
+🏢 Afternoon: <icon> <forecast>
+🌡️ <low>–<high>°C
+-# Forecast: …                          ← only if something is missing or stale
+-# Tonight: …                           ← only if the nowcast is missing, expired or from another area
 ```
 
-- **The commute line comes from `periods[]`, not `general`.** At 22:00 the 24hr record's `general` block has `validPeriod` 6 PM today → 6 PM tomorrow, so its forecast is dominated by tomorrow afternoon's storms. `commute_period()` picks the period whose `timePeriod.start` is the first 06:00 SGT **after now** (never by list position — the periods slide with the clock) and prints its `regions.east` text (home is in the east). If no such period exists (e.g. a stale early-morning record) or its east text is empty, the line reads `• 6am–Midday (East): forecast not available yet` — the 24h outlook never stands in for it. If only the `general` block fails, the second bullet reads `• 24h outlook unavailable right now.` User-approved format, 2026-09-29.
-- Before v1.11.0 the first bullet printed `general.forecast` under the "(6–8am)" heading: "Thundery Showers" on 28 of 40 archived evenings, while the next morning's 6am–Midday forecast was thundery on 9.
-- A 2-hour bulletin whose `valid_period.end` is already past gets ` *(stale bulletin — latest available)*`; if Pasir Ris is missing, the first area is used with ` *(Nearest area: X)*`.
-
-## Emoji Mapping (as implemented in `emoji_for`, priority order)
-
-```
-"thunder" / "lightning" / "storm"     → 🌧️
-"heavy" + ("rain" | "shower")         → 🌧️   ← checked BEFORE the plain rain branch
-"drizzle"                             → 🌦️
-"light rain"                          → 🌦️
-"rain" / "shower"                     → 🌦️
-"cloudy" / "overcast"                 → ☁️   ("partly cloudy" → ⛅)
-"partly cloudy" / "sunny spells"      → ⛅
-"fair" / "sunny"                      → ☀️, or 🌙 when "(Night)"   (v1.11.0)
-default                               → 🌙
-```
-The header is always 🌙 regardless. (Corrected 2026-09-29: this list used to put "heavy" after "rain" — the code has checked it first since 2026-06-06, which is what makes "Heavy Rain" 🌧️.)
+- **Heading:** wet if the 06:00–12:00 block is wet at home (east) **or** the office (destination region, south for Innovis). "Dry" only when both are known — a missing forecast never reads as dry.
+- **Blocks** are picked by `timePeriod.start` (tomorrow 06:00 and 12:00; after midnight, today's), never by index and never from `general`, which spans 6pm → 6pm and was "Thundery Showers" on most evenings.
+- **Missing data:** Morning/Afternoon/temperature rows are omitted and a `-#` line says why. Tonight shows ❔ while any other forecast row is present.
+- **Stalled feed:** a bulletin over 8 h old gives no temperature and `-# Forecast: NEA last updated …`; an expired nowcast shows ❔.
+- Fetching, icons (`wx_icon`/`wx_emoji`) and destinations are imported from `morning_commute.py` in the same folder.
 
 ## Bug History
 

@@ -4,6 +4,14 @@ Full dated history of bugs, fixes, and design changes for the sg-commute skill. 
 
 ---
 
+#### 2026-12-27 — Evening report cut to a short layout (v1.15.0 → v1.16.0)
+
+**User request:** give the 10pm report the same treatment; approved from #playground drafts (drive-style heading + one row per time slot). The heading now answers whether tomorrow morning's commute is wet (home or office), followed by Tonight / Morning / Afternoon (office region) / temperature. Dropped: wind, humidity, the island-wide "24h outlook" (shown as Thundery Showers on 18 of 18 sampled evenings) and the nowcast time range.
+
+`evening_weather.py` was rewritten and now imports fetching, icons and destinations from `morning_commute.py`. Also new: a stalled 24-hr feed is no longer shown as current (old bulletin → no temperature, "NEA last updated …"); "Dry" is never claimed without a forecast. Checked by replaying 18 real 10pm runs (no footnotes on any).
+
+---
+
 #### 2026-12-27 — Morning report cut to a short layout (v1.14.0 → v1.15.0)
 
 **User request:** "too many words and I skim over it". Iterated on #playground drafts and approved: drive time and delay as the heading; rain (with mm) then flood alert directly under it; PM2.5 as a coloured dot plus band and value; one "Now › PM › Night · °C" icon line with PM for the office region (south) and Now/Night for home (east); the showers-possible line only when dry. Dropped: humidity, wind, address, distance, station id, regional PM2.5 average and both legends. On 24 Dec the old report showed East "Cloudy" for the afternoon while South was forecast thundery showers, hence the office-region PM icon.
