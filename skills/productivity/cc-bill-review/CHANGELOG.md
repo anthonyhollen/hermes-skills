@@ -5,6 +5,14 @@ what the agent needs to *act*; the war stories live here.
 
 ---
 
+## v3.8.1 — 2026-12-27 — Card spacing that shows on iOS
+
+The 3.8.0 blank line used a zero-width space, which still looks cramped on an iPhone (found while
+building the Gmail digest card). Now `\n\u2800` (Braille blank), under every section including the
+card's last.
+
+---
+
 ## v3.8.0 — 2026-12-27 — The review is one Discord card per statement
 
 User: "update the CC bill review output to have the Discord tile format similar to task

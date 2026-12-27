@@ -56,7 +56,7 @@ CARD_NAMES = {"5999": "365 (5999)", "7008": "90°N (7008)"}
 # Discord card colours and limits (characters counted as UTF-16 units, to be safe).
 _NEEDS_YOU, _ALL_CLEAR, _NOTE = 0xFEE75C, 0x57F287, 0x99AAB5
 _FIELD_MAX, _FIELDS_PER_EMBED, _EMBEDS_PER_MESSAGE, _EMBED_TEXT_MAX = 1024, 25, 10, 6000
-_GAP = "\n\u200b"   # a blank line under a section: the cards look cramped on a phone without it
+_GAP = "\n\u2800"   # blank line under every section (Braille blank; \u200b still looks cramped on iOS)
 _FOOTER = "approve #id · approve all · one-off #id (trip / one-time buy) · one-off all"
 
 # What never belongs in a merchant approval list (a/b sections, approve all).
@@ -546,10 +546,9 @@ def card_embeds(d: dict, show_month: bool = False, show_due: bool = False) -> li
     if notes:
         first["description"] = "\n".join(notes) + (_GAP if sections else "")
     out = [first]
-    for n, (heading, lines) in enumerate(sections):
+    for heading, lines in sections:
         values = _field_values(lines)
-        if n < len(sections) - 1:
-            values[-1] += _GAP
+        values[-1] += _GAP
         for i, value in enumerate(values):
             field = {"name": heading if i == 0 else f"{heading} (continued)", "value": value,
                      "inline": False}
