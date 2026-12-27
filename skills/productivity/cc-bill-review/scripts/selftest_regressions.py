@@ -864,9 +864,9 @@ def _tiles(t):
                     ["🆕 New merchants (1)", "🔴 High-value (over S$100)", "💳 Annual fee",
                      "🌍 Foreign (1)"])
         body = text_of(msgs)
-        t.assert_eq("tiles: a blank line under every section",
+        t.assert_eq("tiles: a blank line under every section but the card's last",
                     [f["value"].endswith("\n\u2800") for f in embeds[0]["fields"]],
-                    [True, True, True, True])
+                    [True, True, True, False])
         t.assert_eq("tiles: id to copy, escaped name, fee call, foreign line",
                     ("`#" in body, "SMP\\*\\*HAIR" in body, "call the bank to reverse" in body,
                      "06 Sep · S$4.40 · TRIP CAFE · ES" in body), (True, True, True, True))

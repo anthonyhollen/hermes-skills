@@ -115,7 +115,7 @@ skill dir; `DB_PATH` resolves relative to `scripts/`.
 - `render_statement_ex()` returns (lines, shown); the multi-card callers print the approve hint
   once.
 
-**Tiles (v3.8.0).** Sections end with `_GAP` (`\n\u2800`; a zero-width space looked cramped on iOS).
+**Tiles (v3.8.0).** Every section but a card's last ends with `_GAP` (`\n\u2800`; a zero-width space looked cramped on iOS).
 `card_data()` is the one set of queries; `render_statement_ex()` (text) and
 `card_embeds()` (Discord card) both read it, so change what a review shows there.
 `review_messages()` keeps to Discord's limits (field 1024, 25 fields, 10 embeds and 6000

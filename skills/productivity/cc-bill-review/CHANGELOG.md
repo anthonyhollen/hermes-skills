@@ -5,11 +5,18 @@ what the agent needs to *act*; the war stories live here.
 
 ---
 
+## v3.8.2 — 2026-12-27 — No gap at the bottom of a card
+
+User: "there is extra spacing at the end of each tile that's not needed". The blank line is back to
+sitting between sections only, not under a card's last one.
+
+---
+
 ## v3.8.1 — 2026-12-27 — Card spacing that shows on iOS
 
 The 3.8.0 blank line used a zero-width space, which still looks cramped on an iPhone (found while
 building the Gmail digest card). Now `\n\u2800` (Braille blank), under every section including the
-card's last.
+card's last (undone in 3.8.2).
 
 ---
 
