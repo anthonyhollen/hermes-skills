@@ -4,7 +4,8 @@ No-agent cron runner for the cc-bill-review payment reminder.
 
 The cron job runs this script directly (Mode: no-agent, Deliver: local) and the
 script posts to Discord itself via the bot API. No LLM is in the loop, so the
-reminder fires deterministically.
+reminder fires deterministically. Before sending, OCBC's bill-payment emails are
+checked: a paid card gets a "has been paid" update instead of a reminder.
 
 Schedule: daily at 09:00 (`0 9 * * *`). The skill's reminder.py decides per
 card whether today is a reminder day (3 days before, the due date, or a late /
@@ -71,6 +72,7 @@ def _bare_alert(text: str) -> None:
 try:
     sys.path.insert(0, os.path.dirname(SKILL_SCRIPTS))  # .../cc-bill-review
     from scripts.reminder import due_messages, mark_fired  # noqa: E402
+    from scripts.payments import fetch as paid_lookup  # noqa: E402
     from scripts.discord_post import discord_token, make_nonce, send_discord  # noqa: E402
 except Exception as _exc:  # noqa: BLE001 — a broken skill must not fail silently
     _msg = (f"{MENTION}⚠️ CC payment-reminder cron is BROKEN — the skill failed to "
@@ -85,7 +87,7 @@ except Exception as _exc:  # noqa: BLE001 — a broken skill must not fail silen
 
 def main() -> int:
     dry_run = "--dry-run" in sys.argv
-    items = due_messages()
+    items = due_messages(paid_lookup=paid_lookup)
     if dry_run:
         print(f"[dry-run] bot token readable: {'yes' if discord_token() else 'NO'}")
         if not items:

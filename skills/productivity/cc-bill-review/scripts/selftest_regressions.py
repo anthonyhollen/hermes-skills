@@ -137,6 +137,7 @@ def run_all(t) -> None:
     _splitter_and_target(t)
     _send_policy(t)
     _reminder_windows(t)
+    _payments(t)
     _cron_health(t)
     _parser_identity(t)
     _import_flow(t)
@@ -294,6 +295,209 @@ def _reminder_windows(t):
                     P.get_config("reminded_3day_1111"), None)
         R.main(["reminder.py", "--mark-fired"])
         t.assert_eq("reminder CLI --mark-fired marks", P.get_config("reminded_3day_1111"), "2099-01")
+
+
+# --- v3.6: paid check (OCBC bill-payment emails) and one message per due date ---
+GMAIL_AUTH = ("mx.google.com; dkim=pass header.i=@ocbc.com header.s=DKIM; spf=pass "
+              "smtp.mailfrom=Notifications@ocbc.com; dmarc=pass (p=QUARANTINE dis=NONE) "
+              "header.from=ocbc.com")
+
+# A stand-in for the google-workspace skill's google_api.py: serves mail.json.
+FAKE_GOOGLE_API = """
+import json, os
+class _Req:
+    def __init__(s, v): s.v = v
+    def execute(s): return s.v
+def build_service(api, version):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mail.json")) as f:
+        data = json.load(f)
+    class Messages:
+        def list(s, userId, q, maxResults):
+            return _Req({"messages": [{"id": str(i)} for i in range(len(data))]})
+        def get(s, userId, id, format): return _Req(data[int(id)])
+    class Users:
+        def messages(s): return Messages()
+    class Service:
+        def users(s): return Users()
+    return Service()
+"""
+
+
+def fake_notice(card, amount, day, ref, sender="Notifications@ocbc.com", auth=GMAIL_AUTH,
+                account="Credit Card"):
+    """One OCBC bill-payment notice in the Gmail API's shape (HTML body only)."""
+    import base64
+    body = ("<html><style>td{color:red}</style><p>Dear Valued Customer</p><table>"
+            + "".join(f"<tr><td>{k}</td><td>:{v}</td></tr>" for k, v in (
+                ("Date of Payment ", day), ("Time of Payment ", "10:12 pm SGT"),
+                ("Amount ", f"SGD&nbsp;{amount}"), ("From your account ", "360 Account (-XX8001)"),
+                ("To account ", f"OCBC 90.N {account} (-XX{card})"), ("Reference number ", ref)))
+            + "</table></html>")
+    return {"payload": {"mimeType": "multipart/mixed",
+                        "headers": [{"name": "Authentication-Results", "value": auth},
+                                    {"name": "From", "value": sender}],
+                        "parts": [{"mimeType": "text/html", "body": {
+                            "data": base64.urlsafe_b64encode(body.encode()).decode()}}]}}
+
+
+def fake_gmail(home, notices):
+    d = Path(home) / "skills" / "productivity" / "google-workspace" / "scripts"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "google_api.py").write_text(FAKE_GOOGLE_API)
+    (d / "mail.json").write_text(json.dumps(notices))
+
+
+def _payments(t):
+    from scripts import payments as Y, reminder as R
+
+    text = lambda n: Y.text_of(n["payload"])
+    good = fake_notice("5999", "7,418.69", "05 Nov 2026", "111")
+    t.assert_eq("notice: card, amount with a comma, date, reference",
+                Y.parse_notice(text(good)),
+                {"card": "5999", "amount": 7418.69, "date": "2026-11-05", "ref": "111"})
+    t.assert_eq("notice: a BANK account ending like a card is not a card payment",
+                Y.parse_notice(text(fake_notice("5999", "10.00", "05 Nov 2026", "1",
+                                                account="Savings Account"))), None)
+    t.assert_eq("notice: another card is ignored",
+                Y.parse_notice(text(fake_notice("1234", "10.00", "05 Nov 2026", "1"))), None)
+    t.assert_eq("notice: a bill with no card at all is ignored",
+                Y.parse_notice("Date of Payment :05 Nov 2026 Amount :SGD 9.00 Billing "
+                               "Organisation : SP Services"), None)
+
+    ok = lambda n: Y.genuine(n["payload"]["headers"])
+    t.assert_eq("sender: OCBC passing Gmail's check", ok(good), True)
+    for label, kw in (
+            ("another sender", {"sender": "pay@evil.com"}),
+            ("OCBC's address as a display name", {"sender": "notifications@ocbc.com <a@evil.com>"}),
+            ("look-alike domain", {"sender": "OCBC <notifications@ocbc.com.evil.com>"}),
+            ("DMARC fail", {"auth": GMAIL_AUTH.replace("dmarc=pass", "dmarc=fail")}),
+            ("DMARC for a look-alike domain",
+             {"auth": GMAIL_AUTH.replace("header.from=ocbc.com", "header.from=ocbc.com.evil.com")}),
+            ("a verdict not written by Gmail",
+             {"auth": GMAIL_AUTH.replace("mx.google.com;", "mx.evil.com;")})):
+        t.assert_eq(f"sender refused: {label}",
+                    ok(fake_notice("5999", "1.00", "05 Nov 2026", "1", **kw)), False)
+    forged = fake_notice("5999", "1.00", "05 Nov 2026", "1",
+                         auth=GMAIL_AUTH.replace("dmarc=pass", "dmarc=fail"))
+    forged["payload"]["headers"].append({"name": "Authentication-Results", "value": GMAIL_AUTH})
+    t.assert_eq("sender refused: a forged second verdict below Gmail's", ok(forged), False)
+
+    with sandbox(seed_db=False) as tmp:
+        fake_gmail(tmp, [fake_notice("5999", "500.00", "03 Oct 2026", "a"),
+                         fake_notice("5999", "500.00", "03 Oct 2026", "a"),        # re-sent
+                         fake_notice("7008", "200.00", "03 Oct 2026", "b"),
+                         fake_notice("7008", "99.00", "05 Sep 2026", "c"),         # last bill
+                         fake_notice("5999", "1.00", "03 Oct 2026", "d", sender="x@evil.com")])
+        t.assert_eq("fetch (subprocess): since the statement, spoof and re-send dropped",
+                    [(p["card"], p["amount"]) for p in Y.fetch(date(2026, 10, 1))],
+                    [("5999", 500.0), ("7008", 200.0)])
+        fake_gmail(tmp, [fake_notice("5999", "250.00", "03 Oct 2026", ""),
+                         fake_notice("5999", "250.00", "03 Oct 2026", "")])
+        t.assert_eq("fetch: a re-sent notice without a reference counts once",
+                    len(Y.fetch(date(2026, 10, 1))), 1)
+        (tmp / "skills" / "productivity" / "google-workspace" / "scripts" / "mail.json").unlink()
+        try:
+            Y.fetch(date(2026, 10, 1))
+            t._fail("fetch: a broken lookup must raise")
+        except RuntimeError:
+            t._ok("fetch: a broken lookup raises")
+
+    pay = lambda card, amount, day="2026-10-03": {"card": card, "amount": amount, "date": day,
+                                                  "ref": f"{card}{amount}{day}"}
+    due = date(2026, 10, 24)
+    early, mention = due - timedelta(days=3), "<@"
+    with sandbox(seed_db=False):
+        conn = P.get_db()
+        with conn:
+            _ins_stmt(conn, "5999", "2026-10", "01-10-2026", "24-10-2026", 500)
+            _ins_stmt(conn, "7008", "2026-10", "01-10-2026", "24-10-2026", 200)
+        conn.close()
+        asked = []
+
+        def run(found, day=early):
+            def lookup(since):
+                asked.append(since)
+                if isinstance(found, Exception):
+                    raise found
+                return found
+            return R.due_messages(day, paid_lookup=lookup)
+
+        t.assert_eq("quiet day: Gmail is not read", (run([], due - timedelta(days=9)), asked),
+                    ([], []))
+        got = run([])
+        t.assert_eq("same due date: ONE message, both amounts and a total",
+                    (len(got), got[0]["card"], "365 (5999): **S$500.00**" in got[0]["text"],
+                     "90°N (7008): **S$200.00**" in got[0]["text"],
+                     "Total: **S$700.00**" in got[0]["text"], got[0]["text"].count(mention)),
+                    (1, "5999+7008", True, True, True, 1))
+        t.assert_eq("lookup starts at the statement date", asked, [date(2026, 10, 1)])
+        t.assert_eq("nothing found is said, with the date searched from",
+                    "No OCBC payment email dated after 1 Oct yet" in got[0]["text"], True)
+        got = run([pay("5999", 500.0), pay("7008", 200.0)])[0]
+        t.assert_eq("both paid: an update with no mention",
+                    (got["kind"], got["text"].count("bill has been paid"), mention in got["text"],
+                     len(got["markers"])), ("paid", 2, False, 4))
+        got = run([pay("5999", 300.0), pay("5999", 200.0)])[0]
+        t.assert_eq("two part payments add up to paid; the other card is still reminded",
+                    (got["card"], "365 (5999) bill has been paid: **S$500.00** on 3 Oct"
+                     in got["text"], "• 90°N (7008)" in got["text"], "• 365" in got["text"],
+                     "Total:" in got["text"], mention in got["text"]),
+                    ("7008", True, True, False, False, True))
+        got = run([pay("5999", 485.18)])[0]
+        t.assert_eq("part paid: the balance is reminded",
+                    ("**S$14.82** left (paid **S$485.18** of **S$500.00**)" in got["text"],
+                     "Total: **S$214.82**" in got["text"]), (True, True))
+        for label, day in (("before this statement", "2026-09-30"),
+                           ("on the statement date", "2026-10-01"),
+                           ("dated after the day being checked", "2026-10-22")):
+            got = run([pay("5999", 500.0, day)])[0]
+            t.assert_eq(f"a payment {label} does not count",
+                        "bill has been paid" in got["text"], False)
+        got = run(RuntimeError("offline"))[0]
+        t.assert_eq("lookup fails: the reminder still goes, and says so",
+                    ("Couldn't check Gmail" in got["text"], mention in got["text"],
+                     sorted(k for k, _ in got["markers"])),
+                    (True, True, ["reminded_3day_5999", "reminded_3day_7008"]))
+        R.mark_fired(run([pay("5999", 500.0)]))
+        got = run([pay("5999", 500.0)], due)[0]
+        t.assert_eq("a paid card is not mentioned again on the due date",
+                    (got["card"], "5999" in got["text"], "Payment due today" in got["text"]),
+                    ("7008", False, True))
+        got = run([pay("7008", 200.0, "2026-10-22")], due)[0]
+        t.assert_eq("paid between the two reminders: update instead of the due-date one",
+                    (got["kind"], mention in got["text"]), ("paid", False))
+        R.mark_fired([got])
+        t.assert_eq("nothing left once both are paid", run([], due + timedelta(days=1)), [])
+        conn = P.get_db()
+        with conn:
+            conn.execute("DELETE FROM statements")
+            conn.execute("DELETE FROM config WHERE key LIKE 'remind%'")
+            _ins_stmt(conn, "5999", "2026-10", "01-10-2026", "24-10-2026", 500)
+            _ins_stmt(conn, "7008", "2026-10", "01-10-2026", "23-10-2026", 200)
+        conn.close()
+        t.assert_eq("different due dates: two messages, earliest first",
+                    [(i["card"], i["kind"]) for i in run([], early)],
+                    [("7008", "3day"), ("5999", "3day")])
+
+    with sandbox(seed_db=False):
+        texts = {}
+        real_read = P.read_pdf_text
+        P.read_pdf_text = lambda p: texts[p]
+        try:
+            marks = lambda: (P.get_config("reminded_3day_5999"),
+                             P.get_config("reminders_fired_5999"))
+            for total, amount in (("/a.pdf", 50.0), ("/b.pdf", 950.0)):
+                texts[total] = synth_statement("5999", "01-10-2026", "24-10-2026",
+                                               [("15/09", f"{amount:.2f}", "SHOP", "SG")], amount)
+            P.process_pdf("/a.pdf")
+            for key in ("reminded_3day_5999", "reminders_fired_5999"):
+                P.set_config(key, "2026-10")
+            P.process_pdf("/a.pdf")
+            t.assert_eq("re-import, same total: stays marked", marks(), ("2026-10", "2026-10"))
+            P.process_pdf("/b.pdf")
+            t.assert_eq("re-import, more to pay: reminders come back", marks(), (None, None))
+        finally:
+            P.read_pdf_text = real_read
 
 
 def _cron_health(t):
@@ -734,9 +938,10 @@ def _wrapper(t):
         print(f"  (cron wrapper not found at {w} — skipped)")
         return
     skill = Path(__file__).resolve().parent.parent
-    for case, day, want_rc, want_posts in (("ok", "2026-10-21", 0, 2),
-                                           ("500x1", "2026-10-24", 0, 3),
-                                           ("500x9", "2026-10-24", 1, 7)):
+    for case, day, want_rc, want_posts in (("ok", "2026-10-21", 0, 1),
+                                           ("500x1", "2026-10-24", 0, 2),
+                                           ("500x9", "2026-10-24", 1, 4),
+                                           ("paid", "2026-10-21", 0, 1)):
         tmp = Path(tempfile.mkdtemp(prefix="ccbr_wrap_"))
         try:
             sk = tmp / "skill"
@@ -754,6 +959,8 @@ def _wrapper(t):
             home = tmp / "hh"
             home.mkdir()
             (home / ".env").write_text("DISCORD_BOT_TOKEN=fake.token.value\n")
+            fake_gmail(home, [fake_notice(cd, "100.00", "03 Oct 2026", cd)
+                              for cd in ("5999", "7008")] if case == "paid" else [])
             wp = tmp / "wrapper.py"
             import re as _re
             src, n = _re.subn(r"^SKILL_SCRIPTS = .*$", f"SKILL_SCRIPTS = {str(sk / 'scripts')!r}",
@@ -765,7 +972,7 @@ def _wrapper(t):
             driver = f"""
 import io, json, sys, urllib.request, urllib.error, datetime as _dt, time
 posts = []
-script = {{"ok": [], "500x1": [500], "500x9": [500] * 9}}[{case!r}]
+script = {{"ok": [], "paid": [], "500x1": [500], "500x9": [500] * 9}}[{case!r}]
 class R:
     def __init__(s, d): s.d = d
     def read(s): return s.d
@@ -789,6 +996,8 @@ try:
     exec(compile(open({str(wp)!r}).read(), "wrapper.py", "exec"), {{"__name__": "__main__"}})
 except SystemExit as e:
     print("RESULT", e.code, len(posts))
+    body = posts[0].get("content", "") if posts else ""
+    print("PAID_UPDATE", body.count("bill has been paid") == 2 and "<@" not in body)
     print("ALERT_HAS_TEXT", any("could not be sent" in p.get("content", "") and
                                 "Payment due today" in p.get("content", "") for p in posts))
 """
@@ -802,11 +1011,15 @@ except SystemExit as e:
             c = P.sqlite3.connect(sk / "scripts" / "cc_review.db")
             marks = dict(c.execute("SELECT key, value FROM config WHERE key LIKE 'remind%'"))
             c.close()
-            want_marks = {} if want_rc else {
-                f"{'reminded_3day' if day.endswith('21') else 'reminders_fired'}_{cd}": "2099-10"
-                for cd in ("5999", "7008")}
+            keys = (("reminded_3day", "reminders_fired") if case == "paid" else
+                    ("reminded_3day",) if day.endswith("21") else ("reminders_fired",))
+            want_marks = {} if want_rc else {f"{k}_{cd}": "2099-10"
+                                             for k in keys for cd in ("5999", "7008")}
             t.assert_eq(f"cron wrapper {case}: sent reminders recorded, failed ones not",
                         marks, want_marks)
+            if case == "paid":
+                t.assert_eq("cron wrapper: paid bills get one update and no mention",
+                            "PAID_UPDATE True" in r.stdout, True)
             if case == "500x9":
                 t.assert_eq("cron wrapper failure alert carries the unsent reminder text",
                             "ALERT_HAS_TEXT True" in r.stdout, True)

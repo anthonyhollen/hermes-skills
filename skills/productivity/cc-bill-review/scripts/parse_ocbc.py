@@ -1709,6 +1709,9 @@ def process_pdf(
                 (card_suffix,),
             ).fetchone()[0]
             is_new_cycle = prev_latest is None or year_month > prev_latest
+            old_total = cur.execute(
+                "SELECT total_due FROM statements WHERE card_suffix=? AND year_month=?",
+                (card_suffix, year_month)).fetchone()
             removed = [r[0] for r in cur.execute(
                 "SELECT DISTINCT merchant_normalized FROM transactions "
                 "WHERE card_suffix=? AND year_month=?", (card_suffix, year_month))]
@@ -1742,6 +1745,14 @@ def process_pdf(
                 cur.execute(
                     "INSERT INTO config (key, value) VALUES ('reminders_disabled', '0') "
                     "ON CONFLICT(key) DO UPDATE SET value = '0'"
+                )
+            elif old_total and data["total_due"] > (old_total[0] or 0) + 0.005:
+                # Same month but MORE to pay: a "paid" mark against the old total
+                # no longer holds. Worst case is one repeat reminder.
+                cur.execute(
+                    "DELETE FROM config WHERE key IN (?, ?) AND value = ?",
+                    (f"reminders_fired_{card_suffix}", f"reminded_3day_{card_suffix}",
+                     year_month),
                 )
             _write_statement(cur, data)
             # A merchant that lost its rows in this re-import (e.g. after a

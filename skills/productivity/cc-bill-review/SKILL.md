@@ -1,7 +1,7 @@
 ---
 name: cc-bill-review
 category: productivity
-version: 3.5.2
+version: 3.6.0
 description: Review OCBC credit card statements (cards 5999 / 7008) — import the bill PDFs, flag high-value / foreign / annual-fee / new-merchant charges, handle "approve #…" replies, and send automatic payment-due reminders.
 triggers:
   - "review my credit card bill"
@@ -85,8 +85,12 @@ reactions.
 `~/.hermes/scripts/cc_payment_reminder.py` posts to #alerts (`1499972245437550602`),
 @-mentioning the account holder. Per card and cycle: one reminder 3 days before the due
 date (sent late on due−2/−1 if that run failed or the statement came late) and one on
-the due date (sent as **OVERDUE** up to 2 days later if missed). S$0 statements never
-ping. Failures self-alert and turn the job red; the upload/approval confirmation then
+the due date (sent as **OVERDUE** up to 2 days later if missed). Cards with the same due
+date share one message. Before sending, OCBC's bill-payment emails in Gmail are checked
+(`scripts/payments.py`): a paid card gets a "bill has been paid" update (no mention) and
+nothing more that cycle; a part payment is reminded for the balance; if Gmail can't be
+read the reminder goes out as usual. S$0 statements never ping. Failures self-alert and
+turn the job red; the upload/approval confirmation then
 shows 🚨 (it reads `last_status`/`failure_streak` from `~/.hermes/cron/jobs.json`).
 A new statement turns a manual pause (`config.reminders_disabled = '1'`) back off.
 **Never `hermes cron create`** (a duplicate double-sends) — edit with

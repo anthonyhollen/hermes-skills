@@ -19,6 +19,7 @@ scripts/
                           nonce + enforce_nonce, retries, 90 s deadline for interactive posts)
   reminder.py             reminder windows: due_messages() / mark_fired() / upcoming() /
                           reminder_confirmation(); read-only CLI
+  payments.py             reads OCBC's bill-payment emails: has this card been paid?
   find_duplicate_merchants.py   read-only same-shop sweep with raw evidence
   migrate_identities.py   re-normalize every stored row + fold changed identities, approvals
                           kept (run once per normalizer fix: bump MARKER — v4 = v3.5.0,
@@ -177,6 +178,22 @@ the vault, /tmp), all visible as tool progress in the user's thread, then echo i
 date) and `reminders_fired_{card}` ≠ cycle; `reminders_disabled='1'` silences all. The wrapper
 sends each with a nonce per (card, kind, cycle), marks it fired right after its own send, alerts
 (@-mention + unsent text) on failure and exits 1; a broken skill import or a crash also alerts.
+**One message per (due date, kind)**: each item carries `markers`, the list of config
+keys `mark_fired()` sets.
+
+**Paid check (v3.6.0).** `due_messages(paid_lookup=payments.fetch)` — the wrapper and the
+CLI pass it; tests pass fakes. It runs only when something is about to be sent.
+`payments.py` searches Gmail (google-workspace skill's `google_api`, `/usr/bin/python3`) for
+"We have withdrawn funds from your account to pay a bill", accepts a notice only if it is
+from `notifications@ocbc.com` AND Gmail's own `Authentication-Results` says `dmarc=pass` for
+ocbc.com, and reads Amount / Date of Payment / "To account … Card (…NNNN)". A card counts
+payments dated after its statement date and up to today (the statement day itself is left
+out: it may already be netted into the total). Paid ≥ total → "has been paid" update, both
+markers set; less → reminder for the balance; lookup fails → normal reminder that says so.
+Every doubt ends in a reminder, never in silence (a same-month re-import with a HIGHER
+total also clears that card's markers). If OCBC changes the email layout, the
+symptom is "_No OCBC payment email dated after … yet._" on a bill you have paid.
+
 `upcoming(now)` mirrors those windows from the next 09:00 run (still ahead until 09:02) — the
 confirmation shown after imports/approvals. `verify_cron_health()` reads `~/.hermes/cron/jobs.json`
 (CLI only if unreadable): unhealthy on paused/disabled, `last_status=error`, `failure_streak>0`,

@@ -5,6 +5,21 @@ what the agent needs to *act*; the war stories live here.
 
 ---
 
+## v3.6.0 — 2026-12-27 — Paid bills aren't reminded; one message per due date
+
+User: reminders kept firing for bills already paid (all 8 reminder messages of Nov and
+Dec 2026 went out after payment), and the two cards, which share a due date, pinged
+separately.
+
+- Before a reminder goes out, OCBC's "bill payment" email is looked for (new
+  `scripts/payments.py`). Paid → "card bill has been paid" update, no mention, nothing
+  more that cycle. Part paid → reminder for the balance (Nov: S$14.82, a refund netted
+  off). Gmail unreadable → the reminder goes out and says it couldn't check.
+- Cards with the same due date and reminder kind share one message with a total.
+- `due_messages()` items now carry `markers` instead of `marker_key`.
+
+---
+
 ## v3.5.2 — 2026-11-04 — Every high-value amount is bold
 
 The high-value section announced ">$100" but bolded only the rows over **S$200**
