@@ -469,8 +469,9 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
             close = [c for c in group if c.get("fit") != "adjacent" and c.get("tier") != "major"]
             adjacent = [c for c in group if c.get("fit") == "adjacent" and c.get("tier") != "major"]
             ordered += _spread(close, adjacent) + [c for c in group if c.get("tier") == "major"]
+        scout_on = ld._truthy(cfg.get("scout_enabled"))     # off → finds already stored stay out too
         releases = [c for c in ld.load_candidates("new_release", cfg["new_release_max_age_days"])
-                    if usable(c, release=True)
+                    if usable(c, release=True) and (scout_on or c.get("origin") != "scout")
                     and _parse_release_ms(c.get("release_date", "")) >= (scout_min if c.get("origin") == "scout" else cutoff)
                     and (not c.get("_artist_id") or _primary_artist(c) == c["_artist_id"])]   # not a feature
         releases = _round_robin(_dedupe_tracks(releases), _primary_artist)

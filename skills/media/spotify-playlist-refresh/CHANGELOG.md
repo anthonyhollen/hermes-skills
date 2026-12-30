@@ -1,5 +1,19 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.32.0 — 2026-12-30 (fan playlists off)
+
+Reported: today's fan-playlist songs were terrible. All three the Pi saw played on 30 Dec were skipped.
+Judged like the report card, 10–30 Dec: fan playlists skipped 23/38 (61%; 14/15 over 26–30 Dec),
+DeepSeek 53/94 (56%), releases 8/16 (50%), repeats 18/54 (33%). The user: if the rate is high, remove it.
+
+- **`scout_enabled: false`** — no nightly search, and finds already stored are no longer composed
+  (`composer._llm_candidates`). Finished fan finds still come back as repeats and favourites.
+- **Cost:** fan playlists gave about 5 of about 13 new songs a day (mean of the last 10 playlists);
+  favourites fill the gap. The tuner's supply alarm (under 8 new per playlist) may now fire.
+- **Post:** the thread line reads *❓ N old favourites need your decision*; the heading is *Fan playlists*
+  without "(not DeepSeek)". The alarm and report leave the fan count out when it is 0.
+- Back on: `scout_enabled: true`.
+
 ## 2.31.2 — 2026-12-30
 
 A dry run on a copy of the live database said "out for at least 14 days" for skipped throwbacks that

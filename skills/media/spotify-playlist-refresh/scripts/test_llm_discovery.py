@@ -582,6 +582,21 @@ rels = composer._llm_candidates(set(), set(), None)["releases"]
 check("compose drops releases where the similar artist is only featured", "featonly00000000000001" not in {r["track_id"] for r in rels},
       [r["track_id"] for r in rels])
 
+# v2.32 — scout off: finds already in the store are not composed either
+with db.get_conn() as conn:
+    found = dict(feat, track_id="scoutfind0000000000001", uri="spotify:track:scoutfind0000000000001", name="Found Track",
+                 artist_ids=[aid(889)], artist_names=["Found Act"], origin="scout", taste_gate=True)
+    conn.execute("INSERT INTO llm_pick (batch_id, kind, rank, artist, title, status, track_id, artist_id, track, created_at) "
+                 "VALUES (?, 'new_release', 1000, 'Found Act', 'Found Track', 'resolved', ?, ?, ?, ?)",
+                 (bid, found["track_id"], aid(889), json.dumps(found), int(time.time() * 1000)))
+_load, offered = L.load_config, {}
+for on in (True, False):
+    L.load_config = lambda: dict(_load(), scout_enabled=on)
+    offered[on] = found["track_id"] in {r["track_id"] for r in composer._llm_candidates(set(), set(), None)["releases"]}
+L.load_config = _load
+check("scout on → a stored find is offered; off → it is not", offered == {True: True, False: False}, offered)
+check("shipped config has the scout off", not L._truthy(L.load_config()["scout_enabled"]))
+
 # _spread / _round_robin
 check("_spread keeps order", composer._spread([1, 2, 3], ["a", "b"]) == [1, "a", 2, "b", 3])
 check("_spread empty", composer._spread([1, 2], []) == [1, 2] and composer._spread([], ["a"]) == ["a"])

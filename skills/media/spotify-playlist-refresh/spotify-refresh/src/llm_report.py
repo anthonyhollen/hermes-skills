@@ -287,7 +287,8 @@ def supply_and_tuner_lines(now: int) -> list[str]:
                    + (f" (+{repeats} repeats)" if repeats else "") + " · last night "
                    f"DeepSeek {sup['picks_usable']} usable picks"
                    + (f" ({round(100 * share)}% were artists you know)" if isinstance(share, (int, float)) else "")
-                   + f", {sup['releases']} new releases, {sup['scouted']} from fan playlists.")
+                   + f", {sup['releases']} new releases"
+                   + (f", {sup['scouted']} from fan playlists." if sup["scouted"] else "."))
     out += tuner.report_lines(now)
     return out
 

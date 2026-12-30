@@ -353,8 +353,8 @@ def run_nightly(now_ms: int | None = None, dry: bool = False) -> dict | None:
     if recent and sup["new_in_playlist"] and sup["avg_new"] < float(cfg["supply_alarm"]["new_in_playlist_min"]):
         alarm = (f"Only {sup['avg_new']:g} new songs per playlist lately (target {cur['new']}, repeats not "
                  f"counted): last night "
-                 f"DeepSeek {sup['picks_usable']} usable picks, {sup['releases']} new releases, "
-                 f"{sup['scouted']} scouted.")
+                 f"DeepSeek {sup['picks_usable']} usable picks, {sup['releases']} new releases"
+                 + (f", {sup['scouted']} scouted." if sup["scouted"] else "."))
     totals = {g: list(_sum(recs, g)) for g in ("new", "throwback", "fav", "encore")}
     out = {"at": now, "mode": cfg["mode"], "decision": dec, "current": cur, "alarm": alarm,
            "listening_days": len(recs), "totals": totals, "supply": sup}

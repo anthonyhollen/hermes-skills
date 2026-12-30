@@ -9,11 +9,11 @@ Channel `post.channel_id` (where the banner always went):
 
 ```
 ✨ 14 new songs today · 2 just released          first listens only; repeats are listed, not counted
-🧵 3 old favourites need your OK                 only when the thread asks something (threads don't ping)
+❓ 3 old favourites need your decision           only when the thread asks something (threads don't ping)
 <the banner's warning lines>
 [card] New today (number = position)             title links the playlist
        🔁 Again · ➕ More from artists you finished · 📅 Just released ·
-       ✨ Never heard (DeepSeek) · 🎲 Fan playlists (not DeepSeek) · 🧭 From your top artists
+       ✨ Never heard (DeepSeek) · 🎲 Fan playlists · 🧭 From your top artists
 [card] ↩️ Back after a break                     throwbacks idle ≥ 7 days, or approved; first 3
 ```
 

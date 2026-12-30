@@ -178,7 +178,7 @@ _GROUPS = (("again", "🔁 Again (you finished these)"),
            ("more", "➕ More from artists you finished"),
            ("released", "📅 Just released"),
            ("never", "✨ Never heard (DeepSeek)"),
-           ("fan", "🎲 Fan playlists (not DeepSeek)"),
+           ("fan", "🎲 Fan playlists"),
            ("graph", "🧭 From your top artists"))
 
 
@@ -556,7 +556,7 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
     lines = [headline(counts)]
     if bring:
         n = len(bring)
-        lines.append(f"🧵 {_plural(n, 'old favourite')} need{'s' if n == 1 else ''} your OK")
+        lines.append(f"❓ {_plural(n, 'old favourite')} need{'s' if n == 1 else ''} your decision")
     elif slow:
         lines.append(f"🧵 {_plural(len(slow), 'skipped favourite')}: too slow for the car?")
     elif replies:

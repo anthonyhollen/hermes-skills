@@ -48,6 +48,8 @@ first).
   - Preview (12-10): 136 names, 10.2k prompt chars.
 - **Fan-playlist scout** (`scout_find_playlists` / `scout_new_songs`, nightly BEFORE the release scan —
   that scan runs until ~30 s are left; 0 tokens)
+  - **OFF since 2.32.0** (`scout_enabled: false`, user, 2026-12-30): skipped 61% over 10–30 Dec, 93% over
+    26–30 Dec. Off also keeps stored finds out of the playlist. The rest of this entry applies when on.
   - **Finding playlists:** 2 guarded `search?type=playlist` calls a night, rotating through
     `scout_queries`. A playlist is kept when its name has a girl-group word and none of the excluded
     words (boy / male / bg / mixed / ballad / chill / OST / jpop …) — **whole-word** matching for ASCII

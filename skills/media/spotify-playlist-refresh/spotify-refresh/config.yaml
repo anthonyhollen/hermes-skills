@@ -172,8 +172,9 @@ llm_discovery:
   liked_artist_days: 90        # liked artists = ≥ liked_min_full_plays full plays in this window: their NEW
   liked_min_full_plays: 3      # releases are new songs (no known-artist cool-off) …
   liked_release_max: 20        # … the top this-many scanned for releases after the positive artists
-  scout_enabled: true          # fan-playlist scout: 2025+ songs by unheard artists from public girl-group fan
-                               # playlists (0 DeepSeek tokens; 2 guarded searches + ~12 playlist reads a night)
+  scout_enabled: false         # OFF 2026-12-30 (user): fan-playlist songs were skipped 61% (93% over 26-30 Dec).
+                               # false = no nightly search AND stored finds are not composed. The scout reads
+                               # 2025+ songs by unheard artists from public girl-group fan playlists.
   scout_min_release: "2025-01-01"   # past DeepSeek's knowledge
   scout_searches_per_night: 2
   scout_playlists_per_night: 3

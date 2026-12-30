@@ -180,7 +180,7 @@ print("1. main post")
 post = daily_post.build(RESULT, ["⚠️ a warning"], record=True)
 lines = post["content"].split("\n")
 check("headline counts first listens, not the repeat", lines[0] == "✨ 5 new songs today · 1 just released", lines[0])
-check("says the thread wants an OK", lines[1] == "🧵 3 old favourites need your OK", lines[1])
+check("says the thread needs a decision", lines[1] == "❓ 3 old favourites need your decision", lines[1])
 check("warnings follow, after a blank line", post["content"].endswith(daily_post.SEP + "⚠️ a warning"))
 new = card(post, "New today")
 heads = [ln for ln in new["description"].split("\n") if ln.startswith("**")]
