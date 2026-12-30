@@ -3,14 +3,12 @@
 Step 3: Format the brief and send to Discord.
 Usage: python send_brief.py [--dry-run]
 
-Sends the brief as multiple Discord messages, all assembled by build_messages() so
---dry-run renders byte-for-byte what would be posted:
-  1. Header
-  2. Must-read articles (one message per article)
-  3. Maybe-relevant articles (one message per article — so a 👍/👎 reaction names
-     exactly one article; see feedback.py)
-  4. Footer
-  5. A feed-health notice, only when a feed is down or has stopped yielding articles
+Sends one Discord message per story, each with one embed card, all assembled by
+build_messages() so --dry-run renders exactly what would be posted:
+  1. One card per story, grouped by section (the section title and the day's header sit on
+     the first card; the "skipped" line is the last card's footer). One message per story,
+     so a 👍/👎 reaction names exactly one story; see feedback.py
+  2. A feed-health notice, only when a feed is down or has stopped yielding articles
      (best-effort — its failure must never block the seen-ledger write)
 
 After all messages are sent successfully, records the shown articles AND the twins the
@@ -31,10 +29,9 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from article_id import (MIN_CONTENT_CHARS, article_hashes, legacy_hash,  # noqa: E402
-                        content_similarity, deep_tokens, same_story, story_tokens,
-                        title_overlap, _slots)
-from excerpt import excerpt  # noqa: E402
+from article_id import (article_hashes, legacy_hash, deep_tokens,  # noqa: E402
+                        same_story, story_tokens, _slots)
+from cards import SECTIONS  # noqa: E402
 try:        # briefs/<date>.json manifest for reaction ratings; optional (see record step)
     import feedback  # noqa: E402
 except Exception as _e:                         # noqa: BLE001
@@ -85,6 +82,7 @@ ZERO_YIELD_AFTER_RUNS = 3    # mirror of fetch_rss.py — fetches OK but yields 
 MAX_AGE_DAYS      = 7
 MONTHS            = ["Jan","Feb","Mar","Apr","May","Jun",
                      "Jul","Aug","Sep","Oct","Nov","Dec"]
+WEEKDAYS          = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
 # Section separator: a line holding only U+2800 (Braille blank). Discord treats it
 # as a printable char so it survives trimming and renders as an empty row — unlike
 # a plain blank line (collapsed) or "---" (a heavy horizontal rule). Prefixed with
@@ -93,12 +91,13 @@ SECTION_SEP       = "\n⠀"
 
 # ── Discord send limits / retry (post_message) ─────────────────────────────────
 # Discord rejects message content over 2000 chars (code 50035) and empty content
-# (code 50006). The brief fires ~8-10 POSTs in a burst, so a transient 429 rate
+# (code 50006). The brief fires up to ~17 POSTs in a burst, so a transient 429 rate
 # limit or 5xx is expected occasionally — retry those (honoring Retry-After)
 # rather than aborting the whole brief mid-send (which would also skip seen-
 # tracking and cause duplicate re-sends next run).
 DISCORD_CONTENT_LIMIT = 2000     # hard char limit on a Discord message's content
-MAX_SUMMARY_CHARS     = 1500     # cap a single summary so a message fits the limit
+EMBED_DESC_LIMIT      = 4096     # …and on an embed's description
+LINE_CHARS            = 240      # one card line, before escaping
 POST_RETRIES          = 4        # extra attempts after the first (transient only)
 POST_BACKOFF_SECONDS  = 1.0      # linear backoff when Retry-After is absent
 RETRY_AFTER_CAP       = 10.0     # never wait longer than this on a 429
@@ -150,115 +149,28 @@ def _dlen(text: str) -> int:
 
 # ── Deduplication ─────────────────────────────────────────────────────────────
 
-# Same-story test: article_id.same_story, shared with fetch_rss (clustering + selection)
-# and the hold-back. This used to be a private copy here — title Jaccard > 40% OR content
-# Jaccard > 12% over the raw first 300 chars — and it was both the backstop AND the only
-# content-aware dedup, so it silently removed articles from an already-capped 3 + 5
-# (4 of 12 briefs short after 1.9.0), and about half its content matches were false
-# (same-outlet boilerplate, undecoded entities). fetch_rss now clusters with the same
-# predicate, so these passes can't drop anything it produced (see main()).
-token_overlap = title_overlap           # kept for REPL/back-compat callers
+def _worth(art: dict) -> tuple:
+    return (art.get("_num_sources", 1), art.get("_fit", 0), art.get("_score", 0))
 
-def dedup_mr_vs_may(mr: list, may: list, threshold: float = 0.40) -> tuple[list, list]:
-    """Backstop: drop maybe-relevant articles that are the same story as a must-read.
-
-    `threshold` is ignored (kept for call compatibility): the test is
-    article_id.same_story. Returns (mr, filtered_may).
-    """
-    may_filtered = []
-    for may_art in may:
-        is_dup = False
-        for mr_art in mr:
-            by_what = same_story(mr_art, may_art)
-            if by_what:
-                print(f"[DEDUP] Dropping maybe-relevant duplicate: '{may_art['title'][:60]}' "
-                      f"(overlaps with must-read '{mr_art['title'][:60]}' "
-                      f"via {by_what})",
-                      file=sys.stderr)
-                is_dup = True
-                break
-        if not is_dup:
-            may_filtered.append(may_art)
-    return mr, may_filtered
-
-def dedup_within_may(may: list, threshold: float = 0.40) -> list:
-    """Backstop: collapse same-story variants within maybe-relevant (article_id.same_story),
-    keeping the highest-scoring one. `threshold` is ignored (call compatibility).
-    Motivating case: TechCrunch / Engadget / The Verge all covering one Siri story.
-    """
-    if not may:
-        return may
-
-    clusters = []   # list of (representative, [members])
-    for art in may:
-        placed = False
-        for i, (rep, members) in enumerate(clusters):
-            if same_story(art, rep):
-                members.append(art)
-                # Keep the highest-scoring article as representative
-                if art["_score"] > rep["_score"]:
-                    clusters[i] = (art, members)
-                placed = True
-                break
-        if not placed:
-            clusters.append((art, [art]))
-
-    deduped = []
-    dropped = []
-    for rep, members in clusters:
-        deduped.append(rep)
-        if len(members) > 1:
-            for m in members:
-                if m is not rep:
-                    dropped.append(m["title"][:60])
-
-    if dropped:
-        print(f"[DEDUP] Within-maybe-relevant: dropped {len(dropped)} variants: {dropped}",
-              file=sys.stderr)
-
-    return deduped
-
-def dedup_within_mr(mr: list, threshold: float = 0.40) -> list:
-    """Backstop: collapse same-story variants within must-read (article_id.same_story),
-    keeping the highest-scoring one. `threshold` is ignored (call compatibility).
-    Motivating case: two outlets reaching must-read by different routes (≥2 sources vs
-    ≥3 keywords) with headlines too different for the title signal.
-    """
-    if len(mr) <= 1:
-        return mr
-
-    clusters = []   # list of (representative, [members])
-    for art in mr:
-        placed = False
-        for i, (rep, members) in enumerate(clusters):
-            if same_story(art, rep):
-                members.append(art)
-                if art["_score"] > rep["_score"]:
-                    clusters[i] = (art, members)
-                placed = True
-                break
-        if not placed:
-            clusters.append((art, [art]))
-
-    deduped = []
-    dropped = []
-    for rep, members in clusters:
-        deduped.append(rep)
-        if len(members) > 1:
-            for m in members:
-                if m is not rep:
-                    dropped.append(m["title"][:60])
-
-    if dropped:
-        print(f"[DEDUP] Within-must-read: dropped {len(dropped)} variants: {dropped}",
-              file=sys.stderr)
-
-    return deduped
+def dedup_stories(stories: list) -> list:
+    """Backstop: drop a card that is the same story (article_id.same_story) as a better one.
+    editor.select already skips these, so a [DEDUP] line means articles_summarized.json came
+    from somewhere else — an older step or a hand edit. The order is kept."""
+    kept = []
+    for art in sorted(stories, key=_worth, reverse=True):
+        twin = next((k for k in kept if same_story(art, k)), None)
+        if twin:
+            print(f"[DEDUP] Dropping duplicate: '{str(art.get('title'))[:60]}' "
+                  f"(same story as '{str(twin.get('title'))[:60]}')", file=sys.stderr)
+        else:
+            kept.append(art)
+    ids = {id(a) for a in kept}
+    return [a for a in stories if id(a) in ids]
 
 # ── Formatting helpers ─────────────────────────────────────────────────────────
 
 def format_date(dt: datetime) -> str:
-    return f"{dt.day:02d}-{MONTHS[dt.month - 1]}-{dt.year}"
+    return f"{WEEKDAYS[dt.weekday()]} {dt.day} {MONTHS[dt.month - 1]}"
 
 def _escape_plain(text: str) -> str:
     """Escape Markdown metacharacters in a short plain-text fragment (e.g. a feed name).
@@ -354,8 +266,9 @@ def _safe_url(url: str) -> str:
         url = url.replace(ch, enc)
     return url[:MAX_URL_CHARS]
 
-def format_headline(title: str, url: str) -> str:
-    """Return bolded inline link: **[title](<url>)**
+def format_headline(title: str, url: str, bracket: bool = True) -> str:
+    """Return bolded inline link: **[title](<url>)** — or (url) without the angle brackets
+    for an embed (bracket=False), where Discord never unfurls a link.
 
     Angle brackets around the URL are REQUIRED for Discord link-preview suppression.
     Without them, Discord auto-scrapes simonwillison.net and similar URLs even when
@@ -377,8 +290,10 @@ def format_headline(title: str, url: str) -> str:
     escaped = re.sub(r"\s+", " ", escaped).strip()
     if len(escaped) > MAX_TITLE_CHARS:
         escaped = escaped[:MAX_TITLE_CHARS].rsplit(" ", 1)[0] + "…"
-    for ch in _TITLE_META:
+    for ch in _TITLE_META + (() if bracket else ("~", "|")):
         escaped = escaped.replace(ch, "\\" + ch)
+    if not bracket:                     # a card headline is model-written: defang it like a fact line
+        escaped = _defang_untrusted(escaped)
     safe_url = _safe_url(url)
     if not safe_url:
         # No usable link. The title still goes out as plain message content, so defang
@@ -388,7 +303,7 @@ def format_headline(title: str, url: str) -> str:
         # attacker's URL straight into the headline. Caught at the terminal gate.
         escaped = escaped.replace("://", ":" + "​" + "//")
         return f"**{escaped}**"
-    return f"**[{escaped}](<{safe_url}>)**"
+    return f"**[{escaped}](<{safe_url}>)**" if bracket else f"**[{escaped}]({safe_url})**"
 
 def _defang_untrusted(text: str) -> str:
     """Neutralize injection in free-text summary (LLM output over untrusted article
@@ -413,118 +328,20 @@ def _defang_untrusted(text: str) -> str:
     text = text.replace("@everyone", "@" + zwsp + "everyone").replace("@here", "@" + zwsp + "here")
     return text
 
-def strip_thinking(text: str) -> str:
-    """Remove reasoning blocks — complete ones, plus a LEADING unterminated one.
-
-    A model truncated by max_tokens mid-thought emits `<think>` with no closing tag;
-    the non-greedy complete-block pattern leaves that untouched, so raw reasoning was
-    delivered verbatim to Discord. The unterminated form is anchored to the start of
-    the text: matching it anywhere ate legitimate prose ("…must strip the `<think>`
-    tag…" lost its tail), and a truncated reasoning block always leads.
-    (summarize.py strips the same two shapes; this is the defensive second line.)"""
-    open_tag  = chr(60) + "think" + chr(62)
-    close_tag = chr(60) + "/think" + chr(62)
-    # IGNORECASE to match summarize.THINK_RE: without it an uppercase <THINK> block
-    # passed straight through, and on the anthropic wire this is the ONLY stripper
-    # (_extract_anthropic never calls strip_reasoning).
-    complete    = re.compile(open_tag + r".*?" + close_tag, re.DOTALL | re.IGNORECASE)
-    unterminated = re.compile(r"^\s*" + open_tag + r"(?!.*" + close_tag + r").*\Z",
-                              re.DOTALL | re.IGNORECASE)
-    return unterminated.sub("", complete.sub("", text)).strip()
-
-def _cap_summary(summary: str, budget: int = MAX_SUMMARY_CHARS) -> str:
-    """Cap a summary so headline + summary fits Discord's 2000-char message limit.
-
-    A reasoning model given a 2000-token budget can occasionally ignore the
-    '3-5 sentence' instruction and emit a very long summary. A FIXED 1500-char cap was
-    not actually sufficient: today's longest real article has a 217-char title and a
-    280-char URL, so its headline alone is 507 chars and a summary at the cap produced
-    a 2010-char message — over the limit, with no split branch on the must-read path.
-    Callers therefore pass a budget computed from the actual headline length; the
-    constant is only the ceiling. Truncates on a word boundary with an ellipsis."""
-    budget = max(80, min(budget, MAX_SUMMARY_CHARS))
-    if _dlen(summary) <= budget:
-        return summary
-    # Trim by Discord units, not code points, so an emoji-dense summary still fits.
-    out = summary
-    while out and _dlen(out) > budget:
-        out = out[: max(1, int(len(out) * budget / max(1, _dlen(out))))]
-    # Prefer a word boundary, but only if one is near the end: rsplit keeps everything
-    # before the LAST space, which for space-sparse text (CJK, a long URL/base64 token)
-    # threw away almost the entire summary — 1,609 chars in, 9 chars out.
-    head = out.rsplit(" ", 1)[0].rstrip()
-    if len(head) >= len(out) * 0.8:
-        out = head
-    return out.rstrip() + "…"
-
-def _is_content_copy(summary: str, content: str) -> bool:
-    """True only when the WHOLE summary is (near-)verbatim article text.
-
-    The old test — "the first 100 chars match the content's" — threw away good summaries
-    that merely open by restating a short lede: the Sep 28 must-read #1 (a 532-char Decoder
-    lede) had a correct 3-sentence summary whose sentences 2-3 were new, and was replaced by
-    "Summary unavailable". Now: normalise both, and call it a copy only if >= 90% of the
-    summary's word sequence matches the content's opening (difflib)."""
-    import difflib
-    norm = lambda t: re.findall(r"\w+", html.unescape(t).lower())
-    s, c = norm(summary), norm(content)
-    if not s or not c:
-        return False
-    head = c[:len(s) + 20]
-    m = difflib.SequenceMatcher(None, s, head, autojunk=False)
-    return sum(b.size for b in m.get_matching_blocks()) >= 0.9 * len(s)
-
-def get_summary(art: dict, budget: int = MAX_SUMMARY_CHARS) -> str:
-    """Extract, clean, decode, and deduplicate summary from article."""
-    raw = art.get("summary") or ""   # `or ""`, not .get(..,""), so an explicit null → ""
-    summary = strip_thinking(raw)
-    summary = html.unescape(summary)   # decode &#8217;, &#8212;, etc.
-
-    # Extractive fallback from summarize.py (#3): the model couldn't summarize, so this
-    # is the article's clean opening sentences. Show it as-is.
-    if art.get("summary_is_extractive") and summary.strip():
-        return _cap_summary(_defang_untrusted(summary.strip()), budget)
-
-    # Deduplicate: if summary repeats the same text block twice, truncate at the repeat
-    # e.g. "Paragraph1.\n\n\nParagraph1.\n\n\nParagraph1." → "Paragraph1."
-    if summary:
-        # Try splitting on 2+ consecutive newlines and look for a repeated block
-        parts = re.split(r'\n{2,}', summary)
-        if len(parts) >= 2 and parts[0].strip() == parts[-1].strip():
-            summary = parts[0].strip()
-
-        # Also handle direct concatenation (no intervening blank line):
-        # Case: "Sentence A. Sentence A. Sentence A." — same phrase repeated verbatim
-        mid = len(summary) // 2
-        first_half = summary[:mid].strip()
-        second_half = summary[mid:].strip()
-        if first_half and second_half and first_half == second_half:
-            summary = first_half
-
-        # MiniMax repeat-pattern bug: same sentence/phrases repeated with trailing
-        # punctuation, e.g. "Drugs crystallize differently in microgravity. Drugs
-        # crystallize differently in microgravity." Collapse the repeated run IN PLACE
-        # (keep one copy) rather than returning just the repeating unit: the real
-        # failure shape is "good summary, then degenerates into repetition", and
-        # returning group(1) threw away the substance and kept only the junk.
-        # `\S` anchors the unit to a non-space char so the separating space before it
-        # stays outside the match and isn't eaten by the replacement.
-        summary = re.sub(
-            r'(\S.{29,}?)(?:\s*(?:\n\n?|\.)\s*)(?:\1\s*(?:\n\n?|\.)\s*){2,}',
-            lambda m: m.group(1).strip() + ". ", summary, flags=re.IGNORECASE).strip()
-
-    # Never "Summary unavailable" while there is text to show (1.14): every article that
-    # showed it was rated 👎, whatever the story. The article's own opening sentences go out
-    # instead, both when there is no summary and when the model just copied the text.
-    content = art.get("content", "") or ""
-    page = art.get("page_text") or ""
-    category = art.get("_category", "maybe_relevant")
-    if not summary:
-        summary = (excerpt(page, category) or excerpt(content, category)
-                   or "Summary unavailable — article may be paywalled.")
-    elif _is_content_copy(summary, page or content):
-        summary = excerpt(page or content, category) or summary
-    return _cap_summary(_defang_untrusted(summary), budget)
+def card_line(text: str) -> str:
+    """One line of model-written card text, safe for Discord. Paired **bold** marks are kept;
+    every other piece of Markdown is escaped, then links, pings and line breaks defanged."""
+    t = html.unescape(str(text or "")).replace("\u2800", " ")
+    t = re.sub(r"\s+", " ", t).strip()[:LINE_CHARS]
+    parts = t.split("**")
+    if len(parts) % 2 == 0:             # an unpaired mark
+        parts = ["".join(parts)]
+    escaped = []
+    for part in parts:
+        for ch in _TITLE_META + ("~", "|"):
+            part = part.replace(ch, "\\" + ch)
+        escaped.append(part)
+    return _defang_untrusted("**".join(escaped))
 
 # ── Discord send ───────────────────────────────────────────────────────────────
 
@@ -646,79 +463,61 @@ def post_message(url: str, headers: dict, payload: dict, fatal: bool = True) -> 
 # looked perfectly healthy in dry run. Since --dry-run is the only way to validate this
 # script without posting, that divergence made the safe check the useless one.
 
-SAFETY_MARGIN = 16      # slack for the ellipsis/rounding when fitting to the limit
+def build_card(art: dict, section_title: str, colour: int) -> dict:
+    """One story's embed: linked headline, its facts, the source."""
+    lines = [format_headline(art.get("headline") or art.get("title", ""), art.get("url", ""),
+                             bracket=False)]
+    lines += [f"• {line}" for line in (card_line(f) for f in art.get("facts") or []) if line]
+    source = _defang_untrusted(_escape_plain(str(art.get("source") or "")))[:80]
+    if source:
+        lines.append(f"-# {source}")
+    embed = {"color": colour, "description": "\n".join(lines)[:EMBED_DESC_LIMIT]}
+    if section_title:
+        embed["title"] = section_title
+    return embed
 
-def _render_block(art: dict, fixed_overhead: int) -> str:
-    """Render one article as its own message body, budgeted by its ACTUAL headline.
+def build_messages(stories: list, skipped_line: str = "", status: str = "ok") -> list:
+    """Return the exact messages the brief will send, as (label, payload, articles).
 
-    The summary cap is derived from the headline length rather than a fixed constant:
-    today's longest real article has a 217-char title and a 280-char URL, so its
-    headline alone is 507 chars and a summary at the flat 1500-char cap produced a
-    2010-char message — over the limit, on the must-read path, which has no split
-    branch. Deriving it keeps a single-article message inside the limit by construction
-    while leaving the full MAX_SUMMARY_CHARS available whenever the headline is normal.
-    """
-    headline = format_headline(art.get("title", ""), art.get("url", ""))
-    budget = (DISCORD_CONTENT_LIMIT - fixed_overhead - SAFETY_MARGIN
-              - _dlen(headline) - len("• ") - len("\n  "))
-    return f"• {headline}\n  {get_summary(art, budget)}"
-
-def build_messages(must_read: list, maybe_rel: list, total_scanned: int,
-                   skipped: int, matched_and_dropped: int) -> list:
-    """Return the exact messages the brief will send, as (label, content, articles).
-
-    `articles` is what that message displays — used to record only the articles that
+    `articles` is what that message displays — used to record only the stories that
     actually reached Discord if a send is cut short (see send_messages).
     """
-    messages = []
     date_str = format_date(datetime.now())
+    notes = [skipped_line] if skipped_line else []
+    if status == "failed":
+        notes.append("⚠ the model check failed: keyword picks only")
+    elif status == "partial":
+        notes.append("⚠ part of the model check failed")
+    footer = " · ".join(notes)[:2000]
 
-    # 1. Header
-    messages.append(("header", f"## \U0001f916 Morning brief  |  {date_str}", []))
+    if not stories:
+        content = f"## ☀️ {date_str} · no stories today" + (f"\n-# {footer}" if footer else "")
+        return [("header (empty)", {"content": content}, [])]
 
-    # 2. Must-read — one message per article
-    if must_read:
-        for idx, art in enumerate(must_read):
-            header   = "### Must-read news\n" if idx == 0 else ""
-            # Add SECTION_SEP after the last must-read so there's a braille-blank
-            # row between the last article and "### Maybe relevant".
-            trailing = SECTION_SEP if idx == len(must_read) - 1 else ""
-            block    = _render_block(art, len(header) + len(trailing))
-            messages.append((f"must-read {idx + 1}/{len(must_read)}",
-                             f"{header}{block}{trailing}", [art]))
-    else:
-        messages.append(("must-read (none)",
-                         f"### Must-read news\n*No must-read stories today.*{SECTION_SEP}",
-                         []))
-
-    # 3. Maybe-relevant — one message per article, like must-read, so a reaction on a
-    #    message rates exactly one article (feedback.py). It used to be chunked 2 per
-    #    message; a 👍 on a chunk couldn't say which of the two it meant.
-    if maybe_rel:
-        for idx, art in enumerate(maybe_rel):
-            # Section header appears exactly once, on the first message only (Pitfall 9).
-            head     = "### Maybe relevant\n" if idx == 0 else ""
-            trailing = SECTION_SEP if idx == len(maybe_rel) - 1 else ""
-            block    = _render_block(art, len(head) + len(trailing))
-            messages.append((f"maybe {idx + 1}/{len(maybe_rel)}",
-                             f"{head}{block}{trailing}", [art]))
-    else:
-        messages.append(("maybe (none)",
-                         f"### Maybe relevant\n*Nothing to show today.*{SECTION_SEP}",
-                         []))
-
-    # 4. Footer
-    messages.append(("footer",
-                     f"__​{total_scanned} articles scanned · "
-                     f"{len(must_read)} must-read · "
-                     f"{len(maybe_rel)} maybe · "
-                     f"{matched_and_dropped} matched & dropped · "
-                     f"{skipped} skipped · rate with 👍 👎__", []))
+    looks = {key: (title, colour) for key, title, colour in SECTIONS}
+    messages, previous = [], None
+    for idx, art in enumerate(stories):
+        section = art.get("_section")
+        title, colour = looks.get(section, looks["industry"])
+        embed = build_card(art, title if section != previous else "", colour)
+        previous = section
+        payload = {"embeds": [embed]}
+        if idx == 0:
+            count = len(stories)
+            payload["content"] = (f"## ☀️ {date_str} · {count} "
+                                  f"{'story' if count == 1 else 'stories'}")
+        if idx == len(stories) - 1 and footer:
+            embed["footer"] = {"text": footer}
+        messages.append((f"story {idx + 1}/{len(stories)}", payload, [art]))
     return messages
 
-def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
-                  matched_and_dropped: int, dropped_at_send: list = None,
-                  held_retellings: list = None, event_repeats: list = None) -> None:
+def _payload_size(payload: dict) -> int:
+    embed = (payload.get("embeds") or [{}])[0]
+    return _dlen(payload.get("content", "")) + _dlen(embed.get("description", ""))
+
+def send_messages(stories: list, skipped_line: str = "", status: str = "ok",
+                  dropped_at_send: list = None, held_retellings: list = None,
+                  event_repeats: list = None) -> None:
     if not DISCORD_BOT_TOKEN:
         print("[ERROR] DISCORD_BOT_TOKEN not found.", file=sys.stderr)
         sys.exit(1)
@@ -732,34 +531,26 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
         "Content-Type":  "application/json",
         "User-Agent":    "DiscordBot (hermes-agent/1.0)",
     }
-    # embeds:[] + flags:4 (SUPPRESS_EMBEDS) is the actual Discord mechanism to stop
-    # link unfurling on our own message. The old unfurl_media/unfurl_links/
-    # disable_web_page_preview keys are Slack/Telegram params Discord ignores (audit
-    # D2). The load-bearing suppressor is still the <url> angle brackets in
-    # format_headline — flags:4 is the supported belt-and-suspenders.
-    # allowed_mentions:{"parse":[]} blocks ALL mention parsing server-side, so a
-    # crafted feed title / LLM summary containing @everyone/@here/<@&role> can never
-    # ping this channel (complements the metachar escaping in format_headline).
-    base_payload = {
-        "embeds": [],
-        "flags": 4,
-        "allowed_mentions": {"parse": []},
-    }
+    # NO flags:4 (SUPPRESS_EMBEDS) here: it would hide the cards themselves. A link inside an
+    # embed never unfurls, and the headers and notices carry no links.
+    # allowed_mentions:{"parse":[]} blocks ALL mention parsing server-side, so a crafted
+    # feed title / model line containing @everyone/@here/<@&role> can never ping this
+    # channel (complements the metachar escaping in format_headline / card_line).
+    base_payload = {"allowed_mentions": {"parse": []}}
 
     # Discord nonce, the SAME across every retry of one message and unique per run:
     # post_message retries a read timeout / 5xx, but a POST Discord already accepted
     # would be created twice. With enforce_nonce, Discord returns the existing message
     # for a repeated nonce instead of posting a duplicate. (≤ 25 chars.)
     run_tag = "mb%d" % (int(time.time()) % 10**9)       # per run, so a manual re-run posts
-    delivered, failed_at, n_sent = [], None, 0
+    delivered, failed_at = [], None
     rated_msgs = []                     # (message id, section, article) for feedback.py
-    for idx, (label, content, carried) in enumerate(
-            build_messages(must_read, maybe_rel, total_scanned, skipped,
-                           matched_and_dropped)):
+    for idx, (label, payload, carried) in enumerate(
+            build_messages(stories, skipped_line, status)):
         # fatal=False so a failure cannot skip the ledger write below; we stop sending
         # and record what did land.
         msg_id = post_message(url, headers,
-                              {**base_payload, "content": content,
+                              {**base_payload, **payload,
                                "nonce": f"{run_tag}{idx:02d}", "enforce_nonce": True},
                               fatal=False)
         if msg_id is None:
@@ -768,10 +559,8 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
                   file=sys.stderr)
             break
         delivered.extend(carried)
-        rated_msgs += [(msg_id, "must_read" if label.startswith("must-read") else "maybe_relevant", a)
-                       for a in carried]
-        n_sent += 1
-        print(f"  ✓ {label} sent ({_dlen(content)} units). ID: {msg_id}")
+        rated_msgs += [(msg_id, a.get("_section", ""), a) for a in carried]
+        print(f"  ✓ {label} sent ({_payload_size(payload)} units). ID: {msg_id}")
 
     # Feed-health notice (only when one or more feeds are persistently down or have
     # stopped yielding usable articles). Best-effort (fatal=False): this trailing,
@@ -787,11 +576,8 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
               else "  ⚠ Feed-health notice failed to send (non-fatal; brief already delivered)")
 
     # Record the articles that were actually delivered. A twin is a duplicate of something
-    # we showed, so it is recorded exactly when EVERY article-carrying message landed — not
-    # when the footer did. Keying off `failed_at` alone discarded all twins on a footer-only
-    # failure, even though every article had been delivered and recorded, so a duplicate of
-    # an already-shown story went out the next day.
-    all_articles_delivered = len(delivered) == len(must_read) + len(maybe_rel)
+    # we showed, so it is recorded exactly when EVERY story message landed.
+    all_articles_delivered = len(delivered) == len(stories)
     twins = list(dropped_at_send or []) if all_articles_delivered else []
     # The other members of each DELIVERED article's fetch-side cluster (fetch_rss
     # deduplicate `_twins`): the same story, never shown. Recording them lets the hold-back
@@ -820,44 +606,41 @@ def send_messages(must_read: list, maybe_rel: list, total_scanned: int, skipped:
     except Exception as e:                      # noqa: BLE001
         print(f"[WARN] ratings manifest not written ({type(e).__name__}: {e}); "
               f"today's brief can't be rated by reaction", file=sys.stderr)
-    # On an empty day nothing carries an article, so "all delivered" is vacuous: only a
-    # lost footer is harmless then — a lost header / "no stories" placeholder is not.
-    empty_day = not must_read and not maybe_rel
+    # Every message carries a story (or, on an empty day, is the whole brief), so any failure
+    # is worth the wrapper's alert. The feed-health notice above is the one exception.
     if failed_at is not None:
-        if all_articles_delivered and n_sent > 0 and (not empty_day or failed_at == "footer"):
-            # Every article landed; only the footer/health line was lost. Report it, but
-            # don't exit non-zero — that would fire a "morning brief failed" alert for a
-            # brief the reader received in full.
-            print(f"[WARN] brief delivered, but {failed_at} did not send.",
-                  file=sys.stderr)
-        else:
-            # Also reached when NOTHING was delivered on an empty day (0 articles, so
-            # "all articles delivered" was vacuously true and a 403 on the header exited 0).
-            print(f"[ERROR] brief incomplete — failed at {failed_at}; the undelivered "
-                  f"articles remain unrecorded and will be re-sent next run.",
-                  file=sys.stderr)
-            sys.exit(1)
+        print(f"[ERROR] brief incomplete — failed at {failed_at}; the undelivered stories "
+              f"remain unrecorded and will be re-sent next run.", file=sys.stderr)
+        sys.exit(1)
 
-def dry_run(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
-            matched_and_dropped: int, dropped_at_send: list = None,
-            held_retellings: list = None, event_repeats: list = None) -> None:
+def dry_run(stories: list, skipped_line: str = "", status: str = "ok",
+            dropped_at_send: list = None, held_retellings: list = None,
+            event_repeats: list = None) -> None:
     """Print the EXACT messages send_messages would post, with their sizes.
 
-    Uses the same build_messages() the live path uses, so a dry run now surfaces the
-    chunk boundaries, the section separators, and any message that would be truncated.
+    Uses the same build_messages() the live path uses.
     """
     print("=== DRY RUN (messages as they would be posted) ===\n")
-    messages = build_messages(must_read, maybe_rel, total_scanned, skipped,
-                              matched_and_dropped)
+    messages = build_messages(stories, skipped_line, status)
     over = 0
-    for i, (label, content, _carried) in enumerate(messages, 1):
+    for i, (label, payload, _carried) in enumerate(messages, 1):
+        content = payload.get("content", "")
         flag = ""
         if _dlen(content) > DISCORD_CONTENT_LIMIT:
             flag = (f"  !! OVER LIMIT by {_dlen(content) - DISCORD_CONTENT_LIMIT}"
                     f" — would be truncated")
             over += 1
-        print(f"--- message {i}/{len(messages)}: {label} ({_dlen(content)} units){flag}")
-        print(content)
+        print(f"--- message {i}/{len(messages)}: {label} "
+              f"({_payload_size(payload)} units){flag}")
+        if content:
+            print(content)
+        for embed in payload.get("embeds") or []:
+            if embed.get("title"):
+                print(f"[card title] {embed['title']}")
+            print(f"[card #{embed.get('color', 0):06X}]")
+            print(embed.get("description", ""))
+            if embed.get("footer"):
+                print(f"[card footer] {embed['footer']['text']}")
         print()
     health_line = dead_feeds_line()
     n_messages = len(messages)
@@ -876,11 +659,11 @@ def dry_run(must_read: list, maybe_rel: list, total_scanned: int, skipped: int,
         print()
     print(f"would post {n_messages} message(s)"
           + (f" — {over} OVER the {DISCORD_CONTENT_LIMIT}-char limit" if over else "")
-          + f"; would record {len(must_read) + len(maybe_rel)} shown + "
+          + f"; would record {len(stories)} shown + "
             f"{len(dropped_at_send or [])} deduped-at-send + "
-            f"{sum(len(_dict_items(a, '_twins')) for a in list(must_read) + list(maybe_rel))}"
+            f"{sum(len(_dict_items(a, '_twins')) for a in stories)}"
             f" cluster-twin + {len(held_retellings or [])} held re-telling + "
-            f"{sum(len(_dict_items(a, '_chained')) for a in list(must_read) + list(maybe_rel))}"
+            f"{sum(len(_dict_items(a, '_chained')) for a in stories)}"
             f" chained + {len(event_repeats or [])} judged-repeat article(s) as seen")
     print(f"channel: {CHANNEL_ID}  token loaded: {bool(DISCORD_BOT_TOKEN)}")
     print("=== END DRY RUN ===")
@@ -1084,30 +867,22 @@ def main():
               f"write; not sending.", file=sys.stderr)
         sys.exit(1)
 
-    must_read, maybe_rel     = data.get("must_read", []), data.get("maybe_relevant", [])
-    total_scanned, skipped   = data.get("total_scanned", 0), data.get("skipped", 0)
-    matched_and_dropped      = data.get("matched_and_dropped", 0)
-
-    # Keep the pre-dedup articles themselves (not just a count): the ones dropped below
-    # are duplicates of what we DO deliver, so they must be written to the seen ledger
-    # or they resurface as "new" on a later run (see save_seen_articles).
-    displayed_before = list(must_read) + list(maybe_rel)
+    stories = data.get("stories") if isinstance(data, dict) else None
+    if not isinstance(stories, list):
+        print(f"[ERROR] {INPUT_FILE} has no story list (written by an older summarize.py?) "
+              f"— not sending.", file=sys.stderr)
+        sys.exit(1)
+    stories = [a for a in stories if isinstance(a, dict)]
+    status = data.get("editor") or "ok"
+    skipped_line = str(data.get("skipped_line") or "")
 
     # Backstop dedup, same predicate as fetch_rss's clustering (article_id.same_story).
-    # Articles that fetch_rss clustered can't pair here (each survivor already failed
-    # same_story against the others), so a [DEDUP] line means articles.json came from
-    # somewhere else — an older fetch_rss or a hand edit.
-    must_read, maybe_rel = dedup_mr_vs_may(must_read, maybe_rel, threshold=0.40)
-
-    must_read = dedup_within_mr(must_read, threshold=0.40)
-
-    maybe_rel = dedup_within_may(maybe_rel, threshold=0.40)
-
-    # Articles dropped at send time are no longer displayed but were still matched —
-    # fold them into "matched & dropped" so the footer math balances (audit B2).
-    kept = {id(a) for a in must_read} | {id(a) for a in maybe_rel}
+    displayed_before = list(stories)
+    stories = dedup_stories(stories)
+    # Dropped ones are duplicates of what we DO deliver, so they must be written to the seen
+    # ledger or they resurface as "new" on a later run (see save_seen_articles).
+    kept = {id(a) for a in stories}
     dropped_at_send = [a for a in displayed_before if id(a) not in kept]
-    matched_and_dropped += len(dropped_at_send)
 
     held_retellings = data.get("held_retellings")
     if not isinstance(held_retellings, list):
@@ -1115,12 +890,8 @@ def main():
     event_repeats = data.get("event_repeats")
     if not isinstance(event_repeats, list):
         event_repeats = []
-    if dry_run_mode:
-        dry_run(must_read, maybe_rel, total_scanned, skipped, matched_and_dropped,
-                dropped_at_send, held_retellings, event_repeats)
-    else:
-        send_messages(must_read, maybe_rel, total_scanned, skipped, matched_and_dropped,
-                      dropped_at_send, held_retellings, event_repeats)
+    send = dry_run if dry_run_mode else send_messages
+    send(stories, skipped_line, status, dropped_at_send, held_retellings, event_repeats)
 
 if __name__ == "__main__":
     main()

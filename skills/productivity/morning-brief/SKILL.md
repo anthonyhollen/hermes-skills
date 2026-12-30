@@ -1,7 +1,7 @@
 ---
 name: morning-brief
 description: "Use for questions or changes about the 7:30am morning news brief — a missing or duplicate story, a feed down, adding feeds/topics, feed_doctor, format or model changes, or the reader's 👍/👎 article ratings (feedback.py)."
-version: 1.14.1
+version: 1.15.0
 author: Nous Research
 license: MIT
 metadata:
@@ -14,9 +14,10 @@ metadata:
 
 A daily news brief posted to <#1499972245437550602> at **7:30am SGT** by cron job
 `4879434e50ed` (`no_agent`, `deliver: local`, never a `discord:` target — the script posts
-itself). Pipeline: fetch ~33 RSS feeds → match interests → apply the reader's ratings →
-cluster same-story articles → pick 3 must-read + 5 maybe → one model call drops repeats and
-picks again → LLM summaries → one Discord message per article (plus header/footer).
+itself). Pipeline: fetch ~33 RSS feeds → shortlist (topic matches, plus every camera, EV and
+PC gaming feed) → apply the reader's ratings → cluster same-story articles → a model judges each
+story's type and fit → one model call drops repeats → pick up to 15, ≤5 per section → a model
+writes each story card → one Discord message per card.
 
 ## Where things are
 - **Entry point:** `~/.hermes/scripts/morning_brief_run.py` (not in this dir) runs the three
@@ -30,7 +31,7 @@ picks again → LLM summaries → one Discord message per article (plus header/f
   `feedback.json` (ratings) and `briefs/<date>.json` (each delivered article's message id).
 - **What each run did:** `~/.hermes/cron/output/4879434e50ed/<date>.md` (full log incl. `[DOWN]`,
   `[DEDUP]`, held-back counts).
-- **Safe to run:** `python3 send_brief.py --dry-run` (exact messages, posts nothing) and
+- **Safe to run:** `python3 send_brief.py --dry-run` (exact cards, posts nothing) and
   `morning_brief_run.py --dry-run` (real fetch + LLM, no post, no ledger/health writes). A bare
   `send_brief.py` **posts and marks articles seen**.
 
@@ -40,26 +41,23 @@ picks again → LLM summaries → one Discord message per article (plus header/f
    that matched one of its twins).
 2. **Held back** — a re-telling of a story shown in the last 7 days (same url, headline >55%
    alike, or lede ≥35% alike) is held while eligible; a weaker match is held one run only.
-3. **Blocked** — a `block_keywords` hit (exact word, no plurals), or a deal/promo title
-   ("$X off", "Deals:", giveaways, price drops, "best … deals", sale round-ups, gift-card
-   offers — never shown).
-4. **Stale / undated** — older than 7 days or no date.
+3. **Blocked** — a `block_keywords` hit in the **headline** (exact word, no plurals), or a
+   deal/promo title ("$X off", "Deals:", giveaways, price drops, "best … deals", sale
+   round-ups, gift-card offers — never shown).
+4. **Stale / undated** — older than 7 days or no date are dropped; only the last 48 h reach
+   the judge.
 5. **Teaser** — under 200 chars of RSS body. TechCrunch, Wired and Fuji Rumors items from
    the last 48 h are read from their article pages first (`Read N of M article pages`).
-6. **No topic match** — or only `EV`/`Grok`/`Sora`, which count only alongside a specific topic.
-   Model launches and price-per-token news also match "AI model release" / "price
-   performance" by shape (`topic_signals.py`).
-7. **Lost its cluster** — same story as a higher-ranked article (see `_twins` on the picks in
-   `articles.json`).
-8. **Ranking / caps** — score = topic *families* (synonyms count once, max 3) × tier ×
-   recency × outlet bonus (+25% per extra outlet, max +50%); newsletters/roundups/guides,
-   "Quoting …" posts and bare tool releases ×0.5.
-   Must-read needs (≥2 outlets and ≥2 families) or ≥3 families, published ≤48 h, base score
-   ≥10, not a roundup, and a C-tier feed needs ≥2 outlets — up to 3, **fewer is normal**.
-   Then 5 maybe: ≤2 per outlet (Reddit 1), ≤3 stories of one area (e.g. AI) when another
-   area's story scores ≥7.
-9. **Ratings** — the reader's 👎s lowered it (`[PREF] ×0.xx` lines in the run log; below ×0.7
-   it can't be must-read). `python3 feedback.py show` lists what was learned.
+6. **Not shortlisted** — no topic match and not from a camera, EV or gaming feed; or only
+   `Grok`/`Sora`, which count only beside a specific topic; or past the shortlist caps (100
+   topic matches; 12 camera, 12 EV, 18 gaming stories without one, ≤6 per feed).
+7. **Lost its cluster** — same story as a higher-ranked article (`_twins` in `articles.json`).
+8. **Judged out** — `articles_summarized.json` → `verdicts` has one row per candidate (type,
+   fit, section, shown). Out if its type is in `skip_types`, or its fit is under 2. A roundup
+   or a clear 👎 pattern (`_pref` < 0.7) costs one point of fit.
+9. **Didn't fit** — eligible, but below the cut: ≤15 stories, ≤5 per section, ≤4 per outlet,
+   ranked by outlets covering it (tellings of one event pooled), then fit, then score (topic families, max 3 × tier × recency
+   × outlet bonus; roundups, "Quoting …" posts and bare tool releases ×0.5).
 10. **Judged a repeat** — the model call said it retells a story already in the last 7 days
    of briefs, or a better-ranked one today: `[SAME-EVENT]` lines in the run log name the
    pair. Such an item is recorded as `"kind": "chained"` (3 days).
@@ -101,7 +99,7 @@ whether the shown copy's cluster recorded it (`_twins` / `_chained` in that day'
   verified candidates. Read the ✅ lines as the answer.
 - **Add / remove:** edit `scripts/feeds.py` (`(name, url, category, tier)`; A=3×, B=2×, C=1×).
   **Vet with the probe, not the doctor's verdict:**
-  `/usr/bin/python3 scripts/probe_feed.py URL [--tier C] [--label X]` prints entry count, usable
+  `/usr/bin/python3 scripts/probe_feed.py URL [--tier C] [--category ev] [--label X]` prints entry count, usable
   bodies, the newest item's age, matched/scored counts and the top scores — the same gates the
   pipeline applies, read-only. `feed_doctor`'s "usable" count measures body length only, so a
   frozen feed answers 200 with hundreds of "usable" entries and scores 0 (all outside the 7-day
@@ -128,7 +126,7 @@ whether the shown copy's cluster recorded it (`_twins` / `_chained` in that day'
   feed that every status check calls healthy.
 
 ## Reader ratings (👍 / 👎)
-The reader reacts on a brief's article messages: 👍 = like (+1), 👎 = dislike (−1); no
+The reader reacts on a brief's story cards: 👍 = like (+1), 👎 = dislike (−1); no
 reaction = neutral (not evidence — skipping a day's brief teaches nothing); 👍 + 👎 cancel. Each 7:30 run (`fetch_rss` → `feedback.sync_reactions`) re-reads the reactions on the
 last 7 days of briefs, so a rating can be added, changed or removed (un-react) for a week.
 Ratings teach per-**outlet**, per-**topic** and per-**title-word** affinities plus a boost /
@@ -151,15 +149,19 @@ If the reader gives a rating or reason in conversation, record it with `rate` (r
 
 ## Topics & format
 - **Topics:** `interests.json` `topics[]` (plurals match) / `block_keywords[]` (exact).
-- **Format rules (easy to regress):** `•` bullets · `**[title](<url>)**` (the `<>` stops
-  unfurling) · **one article per message** (a reaction must name one article) · each section
-  header once · the U+2800 separator only after the last must-read and after the last maybe · lengths in UTF-16 units (`_dlen`) ·
-  `embeds: []`, `flags: 4`, `allowed_mentions: {"parse": []}`. Always check with `--dry-run`.
-  Layout: `CLAUDE.md` → Discord formatting rules.
-- **"Summary unavailable"** should only appear for an article with no text at all. A short
-  feed lede is read from the article page (`Read N of M article pages with short feed
-  text`); publishers that block that (TechXplore, PetaPixel, Eurogamer on 2026-12-26) show
-  the model's summary of the lede, or the lede's opening sentences.
+- **The reader's profile:** `interests.json` `reader_profile` (plain words, shown to the
+  judge) and `skip_types` (from `editor.TYPES`). The judge also sees the latest rated headlines.
+- **Format rules (easy to regress):** **one card per message** (a reaction must name one
+  story) · linked headline, `•` facts, `-#` source · section title on a group's first card
+  only · day header on the first message, skipped count in the last card's footer ·
+  `allowed_mentions: {"parse": []}` and **no** `flags: 4` (it would hide the cards). Always
+  check with `--dry-run`. Layout: `CLAUDE.md` → Discord formatting rules.
+- **Cards show only the headline** (or the article's opening sentences) when the writer call
+  fails. A short feed text is read from the article page first (`Read N of M article
+  pages`); publishers that block that (TechXplore, PetaPixel, Eurogamer on 2026-12-26) give
+  a thinner card.
+- **"⚠ the model check failed" on the last card:** the judge call failed; the brief is up to
+  8 topic matches. Check the provider, then the `[WARN] judge` lines.
 - **Model:** follows Hermes' configured model (`hermes model`); read
   `references/provider-switch-checklist.md` first.
 
@@ -180,7 +182,7 @@ and summarize under a Hermes interpreter (see the entry point above).
 - One same-story predicate (`article_id.same_story`); one message builder (`build_messages`);
   one HTTP-with-deadline module (`bounded_http`) — second copies are how past bugs happened.
 - Each step's own budget sits below its wrapper timeout, and those below the 600 s watchdog.
-- Untrusted feed/LLM text is sanitized before Discord (title, URL and summary).
+- Untrusted feed/LLM text is sanitized before Discord (headline, URL, facts and source).
 - Feeds are parsed from bytes, never `resp.text`.
 
 ## References

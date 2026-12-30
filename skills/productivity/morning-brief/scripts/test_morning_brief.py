@@ -4,12 +4,14 @@
 
     python3 test_morning_brief.py          # prints PASS/FAIL per check, exit 1 on any FAIL
 
-Covers the 1.10.0 changes (same-story test, twin-free selection, C-tier rule,
-deterministic ranking, hold-back, ledger fields, Discord nonce, empty-day header
-failure, meta-sentence filter, feed_doctor alignment, Accept-Encoding, wrapper lock,
-fetch --dry-run) plus the invariants they touch.
+Covers the 1.10.0 changes (same-story test, deterministic ranking, hold-back, ledger
+fields, Discord nonce, empty-day failure, meta-sentence filter, feed_doctor alignment,
+Accept-Encoding, wrapper lock, fetch --dry-run), the 1.15 editor and story cards (judge,
+picking, specialist feeds, headline-only block words, number check, one card per story)
+and the invariants they touch.
 """
 import atexit, json, os, shutil, sys, tempfile, time, types, importlib, random
+from datetime import datetime, timezone
 sys.dont_write_bytecode = True          # no __pycache__ next to the (live) wrapper
 
 REAL_HOME = os.path.expanduser("~")
@@ -28,6 +30,8 @@ import fetch_rss as F           # noqa: E402
 import send_brief as S          # noqa: E402
 import summarize as Z           # noqa: E402
 import feed_doctor as D         # noqa: E402
+import editor as E              # noqa: E402
+import cards as C               # noqa: E402
 
 RESULTS = []
 def check(name, cond, detail=""):
@@ -40,6 +44,11 @@ def art(title, content, source="Src", url=None, score=6.0, kw=2, tier="B", n=1, 
             "url": url if url is not None else f"https://{source.replace(' ', '').lower()}.com/{abs(hash(title))}",
             "published": pub or time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 3600)),
             "_score": score, "_interest_kw_count": kw, "_num_sources": n}
+def judged(a, kind="launch", fit=3, section="models", **extra):
+    return dict(a, _type=kind, _fit=fit, _section=section, **extra)
+def picks(arts):
+    """What the editor shows from already-judged stories."""
+    return E.select(E.eligible(arts, {}))
 
 # ── same_story ────────────────────────────────────────────────────────────────
 FABLE = [
@@ -100,27 +109,21 @@ def pool():
     p.insert(1, dict(p[0], title=p[0]["title"] + " Again", source="OutletX",
                      url="https://outletx.com/twin", _score=19.5))
     return p
-must, may = F.classify([dict(a) for a in pool()])
-titles = [a["title"] for a in must + may]
-check("classify: twin skipped, slots still full (3 + 5)", len(must) == 3 and len(may) == 5
-      and not any("again" in t for t in titles), (len(must), len(may), titles))
-check("classify: no two picks are the same story",
-      all(not A.same_story(a, b) for i, a in enumerate(must + may) for b in (must + may)[i + 1:]))
+ranked_ = [judged(a, section=("models", "apple", "evs", "cameras")[i % 4]) for i, a in enumerate(pool())]
+got = picks(ranked_)
+titles = [a["title"] for a in got]
+# 11 of 13: the "Again" copy is out, and so is Item8, whose made-up words read as Item3 again
+check("select: a same-story twin is skipped", len(got) == 11 and not any("Again" in t for t in titles), (len(got), titles))
+check("select: no two picks are the same story",
+      all(not A.same_story(a, b) for i, a in enumerate(got) for b in got[i + 1:]))
 
-c_alone = art("Reddit post about Claude and OpenAI and LLM", "x" * 300, "Reddit r/LocalLLaMA", tier="C", score=50, kw=5)
-c_corr  = dict(c_alone, _num_sources=2, title="Another reddit post Claude OpenAI LLM", url="https://r.com/2")
-m2, _ = F.classify([c_alone] + [dict(a) for a in pool()])
-check("classify: uncorroborated C-tier not must-read", c_alone not in m2)
-m3, _ = F.classify([c_corr] + [dict(a) for a in pool()])
-check("classify: corroborated C-tier may be must-read", any(a is c_corr for a in m3))
-
-ties = [art(f"Tie item {i} unique{i}", f"lede{i} " * 40, f"S{i}", score=9.0, kw=3, tier="B",
-            pub=f"2026-09-2{i}T00:00:00+00:00") for i in range(6)]
+ties = [judged(art(f"Tie item {i} unique{i}", f"lede{i} " * 40, f"S{i}", score=9.0, kw=3, tier="B",
+                   pub=f"2026-09-2{i}T00:00:00+00:00")) for i in range(6)]
 orders = set()
 for _ in range(5):
     random.shuffle(ties)
-    orders.add(tuple(a["title"] for a in F.classify([dict(t) for t in ties])[0]))
-check("classify: ties ranked deterministically (independent of input order)", len(orders) == 1, orders)
+    orders.add(tuple(a["title"] for a in picks([dict(t) for t in ties])))
+check("select: ties ranked deterministically (independent of input order)", len(orders) == 1, orders)
 
 chain = [art("Leaks reveal a new Apple HomePod mini, iPad mini, and Apple TV 4K", "Apple leaks homepod ipad appletv " * 10, "The Verge", score=9),
          art("iPad Mini With A20 Pro, New HomePod Mini Colors, and New Apple TV 4K All Just Leaked", "leak ipad homepod appletv " * 10, "MacRumors", score=9),
@@ -155,11 +158,12 @@ try:
     A.annotate_story_tokens(raw)
     mm, _o, _h = F.match_articles(raw, {"topics": ["OpenAI", "Anthropic", "Australian"]}, set(), [])
     dd = F.deduplicate(mm)
-    m_, y_ = F.classify(dd)
-    ok = len(mm) >= 4 and all("_num_sources" in a for a in dd)
+    sl = F.shortlist(dd, datetime.fromtimestamp(NOW, tz=timezone.utc))
+    E.label(sl, {i: ("launch", 3, "models") for i in range(len(sl))})
+    ok = len(mm) >= 4 and all("_num_sources" in a for a in dd) and len(picks(sl)) == len(sl) > 0
 except Exception as e:  # noqa: BLE001
     ok, e_ = False, e
-check("end-to-end: match -> deduplicate -> classify on raw extracted articles", ok,
+check("end-to-end: match -> deduplicate -> shortlist -> select on raw extracted articles", ok,
       locals().get("e_"))
 
 check("promo: 'deal on' / FDA clearance / discount news are NOT promos",
@@ -188,11 +192,10 @@ check("clean_text: displayed wording untouched", A.clean_text("The U.N. said") =
 check("promo: Walmart/price-drop/Prime Day shapes are promos",
       all(F._PROMO_RE.search(t) for t in ["RTX 5070 Ti PC Drops to $1,899 During the Walmart GeForce Week Sale",
           "Grab this gaming PC for under $1,900", "Launch Week Deals Hit Latest Macs", "Best Prime Day laptop offers"]))
-vv = [art(f"Verge story {i} unique{i} zebra{i}", f"lede{i} " * 40, "The Verge" if i % 2 else "The Verge AI",
-          url=f"https://www.theverge.com/{i}", score=10 - i, kw=1) for i in range(4)]
-_m, y_ = F.classify(vv + [dict(a) for a in pool()])
-check("classify: maybe cap is per OUTLET (The Verge + The Verge AI share 2 slots)",
-      sum(1 for a in y_ if "theverge" in a["url"]) <= F.MAX_PER_SOURCE_MAYBE, [a["source"] for a in y_])
+vv = [judged(art(f"Verge story {i} unique{i} zebra{i}", f"lede{i} " * 40, "The Verge" if i % 2 else "The Verge AI",
+                 url=f"https://www.theverge.com/{i}", score=10 - i, kw=1), section=("models", "apple")[i % 2]) for i in range(7)]
+check("select: the outlet cap counts The Verge + The Verge AI together",
+      len(picks(vv)) == E.MAX_PER_OUTLET, [a["source"] for a in picks(vv)])
 
 got_ = Z._drop_meta_sentences("Nikon confirmed the Z9 II. It ships in 2027. The provided excerpt does not include pricing.")
 check("summarize: sentence ending in a year/version is not glued to a meta one", got_ == "Nikon confirmed the Z9 II. It ships in 2027.", got_)
@@ -370,8 +373,7 @@ check("match_articles: a WEAK hold is not exported as a re-telling",
 mm_e, _o, _h = F.match_articles([dict(late)], {"topics": ["OpenAI", "GPT-6.5"]}, set(), [dict(e_after)])
 check("match_articles: an old weak match is not held", len(mm_e) == 1 and _h == 0, (mm_e, _h))
 import asyncio  # noqa: E402
-json.dump({"total_scanned": 1, "skipped": 0, "matched_and_dropped": 0, "must_read": [],
-           "maybe_relevant": [], "held_retellings": [{"title": "held copy", "url": "https://h/1",
+json.dump({"total_scanned": 1, "candidates": [], "held_retellings": [{"title": "held copy", "url": "https://h/1",
            "source": "Hx", "_story": ["a"], "_strong": True}]}, open(os.path.join(DATA, "articles.json"), "w"))
 _orr, _osa = Z.resolve_hermes_runtime, Z.summarize_all
 Z.resolve_hermes_runtime = lambda: {"model": "m", "api_mode": "chat_completions", "base_url": "b"}
@@ -440,15 +442,6 @@ check("hold-back: a Title Case twin of a shown launch doesn't hold its sequel",
       len(led9) == 1 and hb9 == 0, (len(led9), hb9, [e.get("slots") for e in led9]))
 
 # 1.12 brief quality (Sep 28 brief)
-old_pub = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 6 * 86400))
-llm36 = art("llm 0.36", "Release: llm 0.36 New OpenAI models: gpt-6-sol for GPT-6 Sol. " * 5, "Simon Willison", score=6.7, kw=3, pub=old_pub)
-check("must-read: a 6-day-old item is never must-read", not F._must_read_eligible(dict(llm36, _num_sources=1)))
-check("must-read: a weak (score < floor) item is never must-read",
-      not F._must_read_eligible(art("OpenAI Claude LLM note", "x " * 150, "Simon Willison", score=6.0, kw=3, n=1)))
-check("must-read: fresh + strong still qualifies",
-      F._must_read_eligible(art("OpenAI Claude LLM news", "x " * 150, "The Decoder", score=18.0, kw=3, n=1)))
-mr_few, may_few = F.classify([dict(llm36, _num_sources=1)] + [art(f"Zeta story {i} q{i}", f"w{i} " * 150, f"O{i}", score=12.0 - i, kw=1) for i in range(6)])
-check("classify: fewer than 3 must-reads when fewer qualify (rest go to maybe)", len(mr_few) == 0 and len(may_few) == 5, (len(mr_few), len(may_few)))
 fresh_ = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 3600))
 cands = [dict(art("Amazon Just Knocked $900 Off Apple's Latest 16-Inch MacBook Pro", "Amazon has cut $900 off the MacBook Pro with Apple M5 Max. " * 5, "MacRumors", pub=fresh_), tier="A"),
          dict(art("Googlebooks might be the real deal", "Hi, friends! Welcome to Installer No. 145, your guide to the best Apple and Google stuff. " * 5, "The Verge", pub=fresh_), tier="A"),
@@ -458,20 +451,9 @@ by = {a["source"]: a for a in mq}
 check("match_articles: deals/promos are excluded", "MacRumors" not in by, list(by))
 check("match_articles: newsletters/roundups score half", by.get("The Verge", {}).get("_roundup") is True, by.get("The Verge"))
 check("match_articles: keyword hits capped at 3 in the score", by.get("9to5Mac", {}).get("_score") == 3 * 2 * 3, by.get("9to5Mac", {}).get("_score"))
-rd = [dict(art(t_, f"r{i} " * 150, "Reddit r/LocalLLaMA", url=f"https://www.reddit.com/r/LocalLLaMA/{i}", score=20 - i, kw=1), tier="C")
-      for i, t_ in enumerate(["Quantized Qwen on a 3090 benchmarks", "My homelab inference rack build", "Which tokenizer handles Korean best"])]
-check("reddit fixture: the three posts are distinct stories", F.deduplicate([dict(x) for x in rd]).__len__() == 3)
-_mr, _may = F.classify(rd + [art(f"Other story {i} zz{i}", f"o{i} " * 150, f"Out{i}", score=5 - i * 0.1, kw=1) for i in range(5)])
-check("classify: at most one Reddit post per brief", sum(1 for a in _may if "reddit" in a["url"]) == 1, [a["source"] for a in _may])
-check("summary: a good summary that opens like a short lede is kept",
-      not S._is_content_copy("OpenAI and Anthropic are investigating tens of thousands of incidents. OpenAI has paused training of its most capable models while it investigates.",
-                             "OpenAI and Anthropic are investigating tens of thousands of incidents in which their AI agents independently hacked websites."))
-check("summary: a verbatim copy of the lede is still caught",
-      S._is_content_copy("OpenAI and Anthropic are investigating tens of thousands of incidents in which their AI agents",
-                         "OpenAI and Anthropic are investigating tens of thousands of incidents in which their AI agents independently hacked websites."))
-ex_ = Z._extractive_fallback("Hi, friends! Welcome to Installer No. 145, your guide to the best stuff. This week, I found a great laptop. It is fast.", "maybe_relevant")
-check("extractive: no greeting, no cut at 'No.'", not ex_.startswith("Hi") and "No." not in ex_.split()[-1:], ex_)
-check("summarize: token budget leaves room for reasoning", min(Z.MAX_TOKENS.values()) >= 4000)
+ex_ = " ".join(C.fallback_facts("Hi, friends! Welcome to Installer No. 145, your guide to the best stuff. This week, I found a great laptop. It is fast."))
+check("fallback facts: no greeting, no cut at 'No.'", ex_ and not ex_.startswith("Hi") and "No." not in ex_.split()[-1:], ex_)
+check("model calls: token budget leaves room for reasoning", min(E.MAX_TOKENS, C.MAX_TOKENS) >= 4000)
 
 check("roundup: 'this week in' / 'podcast' in a LEDE is news, not a roundup",
       not F._ROUNDUP_RE.search("U.S. government urges Supreme Court to reverse Apple contempt ruling")
@@ -482,15 +464,6 @@ check("families: synonyms count once", F.topic_families(["LLM", "language model"
 ob = F.deduplicate([art("Apple hit with $5.7 billion verdict over Taptic Engine patent", "A jury ordered Apple to pay $5.7 billion over Taptic Engine patents, the largest verdict this year. " * 3, s_, score=9.0, kw=1)
                     for s_ in ("9to5Mac", "MacRumors", "The Verge")])
 check("outlet bonus: a 3-outlet story scores +50%", len(ob) == 1 and abs(ob[0]["_score"] - 13.5) < 1e-6, [(a["_num_sources"], a["_score"]) for a in ob])
-check("must-read floor ignores reader-preference scaling",
-      F._must_read_eligible(art("OpenAI Claude LLM news", "x " * 150, "The Decoder", score=12 * 0.83, kw=3, n=1) | {"_pref": 0.83}))
-ai_ = [art(f"AI story {i} vv{i}", f"a{i} " * 150, f"AIO{i}", score=15 - i, kw=2) | {"_families": ["llm"]} for i in range(6)]
-ap_ = art("Apple ships new iPad", "b " * 150, "AppleO", score=8.0, kw=1) | {"_families": ["apple"]}
-_m6, _y6 = F.classify(ai_ + [ap_])
-check("diversity: at most 3 single-area AI stories in maybe when a decent non-AI story exists",
-      sum(1 for a in _y6 if a.get("_families") == ["llm"]) <= F.MAYBE_MAX_PER_AREA + 1 and any(a is ap_ for a in _y6)
-      and len(_y6) == 5 and _y6.index(ap_) < 4,
-      [a["title"] for a in _y6])
 _UNFX = json.loads(r'''{"un": {"title": "OpenAI agents tried to ‘bruteforce’ a UN website", "content": "The United Nations logo on a gate outside the UN headquarters in New York. | AFP via Getty Images Security researcher Rowan Howard-Jones says that OpenAI agents scanned the UN Conference on Trade and Development's (UNCTAD) statistics site over 16,000 times between April and June . While the incident doesn't quite rise to the level of the Hugging Face hack , or the recent attacks on US government s", "source": "The Verge AI", "url": "https://www.theverge.com/ai-artificial-intelligence/1001178/openai-agents-bruteforce-un-website"}, "entry": {"title": "Rogue OpenAI Agents Posted 53 User-Uploaded Images Onto the Internet, Accessed US Government Websites", "url": "https://slashdot.org/story/26/09/26/0328247/rogue-openai-agents-posted-53-user-uploaded-images-onto-the-internet-accessed-us-government-websites?utm_source=rss1.0mainlinkanon&utm_medium=feed", "source": "Slashdot", "story": ["53", "agent", "ai", "data", "discovered", "environment", "even", "hosting", "image", "included", "into", "link", "listed", "model", "openai", "posted", "public", "publicly", "research", "site", "still", "then", "those", "training", "uploaded", "user", "wer", "weren", "while"], "slots": [["rogue", false], ["openai", true], ["agent", false], ["posted", false], ["53", false], ["user", false], ["uploaded", false], ["image", false], ["onto", false], ["the", false], ["internet", false], ["accessed", false], ["us", false], ["government", false], ["website", false]]}}''')  # real Sep 28 pair
 un = dict(_UNFX["un"], published=time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 3600)))
 _E = _UNFX["entry"]
@@ -511,21 +484,6 @@ check("match_articles: a guide is demoted (x0.5) in the score", bw["Fuji Rumors"
       and abs(bw["Fuji Rumors"]["_score"] - 1 * 2 * 3 * 0.5) < 1e-6, bw["Fuji Rumors"].get("_score"))
 check("guide: an OS version number is not a listicle count",
       not F._GUIDE_RE.search("TestFlight App Gets New iOS 27 Features") and F._GUIDE_RE.search("watchOS 27: 12 New Things to Try"))
-low_ap = art("Apple minor note", "c " * 150, "AppleLow", score=5.0, kw=1) | {"_families": ["apple"]}
-_m7, _y7 = F.classify([dict(a) for a in ai_] + [low_ap])
-check("diversity: an other-area story below the threshold does not displace AI stories",
-      sum(1 for a in _y7 if a.get("_families") == ["llm"]) == 5, [a["title"] for a in _y7])
-# a waiting other-area story blocked by its outlet cap must not leave the section short
-va = [art(f"Verge AI story {i} vx{i}", f"v{i} " * 150, "The Verge AI", url=f"https://www.theverge.com/ai/{i}", score=20 - i, kw=2) | {"_families": ["llm"]} for i in range(2)]
-vap = art("Verge Apple story", "p " * 150, "The Verge", url="https://www.theverge.com/apple/1", score=8.0, kw=1) | {"_families": ["apple"]}
-rest = [art(f"AI other {i} ox{i}", f"q{i} " * 150, f"AIX{i}", score=15 - i, kw=2) | {"_families": ["llm"]} for i in range(6)]
-_m8, _y8 = F.classify(va + [vap] + rest)
-check("diversity: a waiting story blocked by its outlet cap doesn't leave maybe short", len(_y8) == 5, [a["title"] for a in _y8])
-
-rp_ = [art(f"Reddit Apple post {t_}", f"k{t_} " * 150, "Reddit r/LocalLLaMA", url=f"https://www.reddit.com/r/x/{t_}", score=9.0 - t_ * 0.1, kw=1) | {"_families": ["apple"], "tier": "C"}
-       for t_ in range(3)]
-_m9, _y9 = F.classify([dict(a) for a in ai_] + rp_)
-check("diversity: never leaves maybe short when other-area stories are outlet-capped", len(_y9) == 5, [a["title"] for a in _y9])
 check("guide: buyer's guides / 'Here are the N best' / 'The Top N' are demoted",
       all(F._GUIDE_RE.search(t) for t in ["These are the best MacBook deals right now: September 2026 Buyer's Guide",
                                           "Here are the 7 best iPhone cases", "The Top 38 Best Simpsons Episodes"]))
@@ -556,10 +514,10 @@ os.remove(SEEN)
 json.dump({FEEDS_NAME: {"consecutive_failures": 9, "url": "u"}}, open(os.path.join(DATA, "feed_health.json"), "w"))
 shown_art = art("a1 shown", "c" * 300, "S1")
 shown_art["_twins"] = [{"title": "a1 sibling from S2", "url": "https://s2.com/sib", "source": "S2", "_story": ["x"]}]
-S.send_messages([], [shown_art], 10, 5, 0, [])
+S.send_messages([shown_art])
 nonces = [p.get("nonce") for p in sent]
 check("send_messages: feed-health notice sent with its own nonce", any(str(n).endswith("hn") for n in nonces), nonces)
-S.send_messages([], [dict(shown_art, title="a2 shown", url="https://s1.com/a2")], 10, 5, 0, [],
+S.send_messages([dict(shown_art, title="a2 shown", url="https://s1.com/a2")], "", "ok", [],
                 [{"title": "held copy", "url": "https://h/1", "source": "Hx", "_story": ["a"], "_strong": True}])
 check("send_messages: held re-tellings recorded with the full window when delivered",
       any(e.get("title") == "held copy" and e.get("ttl_days") == S.MAX_AGE_DAYS for e in json.load(open(SEEN))))
@@ -571,11 +529,11 @@ check("send_messages: every message has a unique nonce with enforce_nonce", nonc
       and all(p.get("enforce_nonce") for p in sent), nonces)
 S.requests.post = lambda url, headers=None, json=None, timeout=None: R(403, {"code": 50013, "message": "Missing Permissions"})
 try:
-    S.send_messages([], [], 10, 10, 0, [], [{"title": "held copy 2", "url": "https://h/2", "source": "Hx", "_strong": True}])
+    S.send_messages([], "", "ok", [], [{"title": "held copy 2", "url": "https://h/2", "source": "Hx", "_strong": True}])
     code = 0
 except SystemExit as e:
     code = e.code
-check("send_messages: empty day + header 403 exits non-zero", code == 1, code)
+check("send_messages: empty day + 403 exits non-zero", code == 1, code)
 check("send_messages: nothing delivered -> held re-tellings NOT recorded",
       not any(e.get("title") == "held copy 2" for e in (json.load(open(SEEN)) if os.path.exists(SEEN) else [])))
 cnt = []
@@ -583,12 +541,14 @@ def post_2nd_fails(url, headers=None, json=None, timeout=None):
     cnt.append(1)
     return R(200, {"id": "1"}) if len(cnt) == 1 else R(403, {"code": 50013, "message": "no"})
 S.requests.post = post_2nd_fails
+json.dump([], open(SEEN, "w"))
 try:
-    S.send_messages([], [], 10, 10, 0, [])
+    S.send_messages([art("first card story", "c" * 300, "S1"), art("second card story", "d" * 300, "S2")])
     code = 0
 except SystemExit as e:
     code = e.code
-check("send_messages: empty day, header ok but placeholder fails -> non-zero", code == 1, code)
+check("send_messages: a card that fails exits non-zero and records only what landed",
+      code == 1 and [e.get("title") for e in json.load(open(SEEN))] == ["first card story"], (code, json.load(open(SEEN))))
 S.requests.post, S.time.sleep = orig_post, orig_sleep
 
 # ── summarize ─────────────────────────────────────────────────────────────────
@@ -770,19 +730,50 @@ check("ratings: other emoji / junk ignored",
       FB.rating_from_reactions(rx(("🎉", 3, False))) is None and FB.rating_from_reactions("x") is None
       and FB.rating_from_reactions([{"emoji": None, "count": "a"}]) is None)
 
-# build_messages: one maybe article per message, header once, separator after the last only
-mr_a = [art(f"must {i} Claude launch", "c" * 300, f"M{i}") for i in range(2)]
-may_a = [art(f"maybe {i} OpenAI thing", "c" * 300, f"S{i}") for i in range(5)]
-msgs = S.build_messages(mr_a, may_a, 10, 1, 0)
-may_msgs = [m for m in msgs if m[0].startswith("maybe")]
-check("build_messages: one message per maybe article, each carrying exactly it",
-      len(may_msgs) == 5 and all(len(c) == 1 and c[0] is a for (_l, _t, c), a in zip(may_msgs, may_a)),
-      [m[0] for m in msgs])
-check("build_messages: '### Maybe relevant' exactly once, on the first maybe message",
-      sum("### Maybe relevant" in m[1] for m in msgs) == 1 and may_msgs[0][1].startswith("### Maybe relevant"))
-check("build_messages: section separator after the last maybe only",
-      may_msgs[-1][1].endswith(S.SECTION_SEP) and not any(m[1].endswith(S.SECTION_SEP) for m in may_msgs[:-1]))
-check("build_messages: footer carries the rating hint", "rate with 👍 👎" in msgs[-1][1], msgs[-1][1])
+# build_messages: one card per story, grouped by section
+st_ = [dict(art(f"story {i} title", "c" * 300, f"S{i}", url=f"https://s{i}.com/a"), _section=sec, headline=f"Headline {i}",
+            facts=[f"Fact one of {i}", "Fact **two**"]) for i, sec in enumerate(("models", "models", "apple"))]
+msgs = S.build_messages(st_, "3 skipped: 2 opinion · 1 deals")
+emb = [m[1]["embeds"][0] for m in msgs]
+check("build_messages: one message per story, each with one card carrying exactly it",
+      len(msgs) == 3 and all(len(m[1]["embeds"]) == 1 and len(m[2]) == 1 and m[2][0] is a for m, a in zip(msgs, st_)))
+check("build_messages: the day header is on the first message only",
+      msgs[0][1]["content"].startswith("## ☀️ ") and msgs[0][1]["content"].endswith("· 3 stories")
+      and not any("content" in m[1] for m in msgs[1:]), [m[1].get("content") for m in msgs])
+check("build_messages: the section title is on the first card of its group only",
+      [e.get("title") for e in emb] == ["🤖 AI models", None, "🍎 Apple"], [e.get("title") for e in emb])
+check("build_messages: a colour per section", emb[0]["color"] == emb[1]["color"] != emb[2]["color"])
+check("build_messages: the skipped line is the last card's footer only",
+      emb[-1]["footer"]["text"] == "3 skipped: 2 opinion · 1 deals" and not any("footer" in e for e in emb[:-1]))
+check("card: linked headline, fact bullets, source",
+      emb[0]["description"] == "**[Headline 0](https://s0.com/a)**\n• Fact one of 0\n• Fact **two**\n-# S0", emb[0]["description"])
+empty_ = S.build_messages([], "4 skipped: 4 opinion")
+check("build_messages: an empty day is one message with no card",
+      len(empty_) == 1 and "embeds" not in empty_[0][1] and "no stories today" in empty_[0][1]["content"]
+      and empty_[0][1]["content"].endswith("\n-# 4 skipped: 4 opinion"), empty_)
+check("build_messages: a failed model check is said on the last card",
+      "keyword picks only" in S.build_messages(st_, "", "failed")[-1][1]["embeds"][0]["footer"]["text"])
+evil = dict(art("t", "c" * 300, "Ev*il"), headline="Win [free](https://evil.example) @everyone",
+            facts=["see [this](https://evil.example/a) now", "@here **bold** and *not*\n### forged", "unpaired ** mark"])
+desc = S.build_card(evil, "", 0)["description"]
+check("card: no model or feed text can make a link, a ping, a heading or stray markup",
+      "](https://evil" not in desc and "://evil" not in desc and "@everyone" not in desc and "@here" not in desc
+      and "\n###" not in desc and "\\*not\\*" in desc and "**bold**" in desc and "unpaired mark" in desc.replace("  ", " ")
+      and desc.count("\n") == 4, desc)
+check("card: the source name is escaped", desc.endswith("-# Ev\\*il"), desc.splitlines()[-1])
+no_link = S.build_card(dict(art("t", "c", "S", url="javascript:alert(1)"), headline="H", facts=[]), "", 0)["description"]
+check("card: an unusable URL gives a plain bold headline", no_link.startswith("**H**"), no_link)
+sent_p = []
+S.requests.post = lambda url, headers=None, json=None, timeout=None: (sent_p.append(json), R(200, {"id": str(500 + len(sent_p))}))[1]
+S._SEND_DEADLINE[0] = time.monotonic() + 60
+S.send_messages(st_, "")
+S.requests.post = orig_post
+sent_p = [p for p in sent_p if "embeds" in p]     # (a feed-health notice may follow)
+check("send_messages: cards are not embed-suppressed and can't mention anyone",
+      len(sent_p) == 3 and all("flags" not in p and p["allowed_mentions"] == {"parse": []} and p["embeds"] for p in sent_p), sent_p[:1])
+dd_st = [dict(art("Apple ships new iPad with M5", "Apple ships a new iPad with the M5 chip today. " * 8, "A1", url="https://same.com/x"), _fit=2),
+         dict(art("Apple ships new iPad with M5", "Apple ships a new iPad with the M5 chip today. " * 8, "A2", url="https://same.com/x"), _fit=3)]
+check("send: the backstop dedup keeps the better card", S.dedup_stories(dd_st) == [dd_st[1]])
 
 # send_messages → manifest with the delivered message ids
 BR = os.path.join(DATA, "briefs")
@@ -793,26 +784,26 @@ def fake_ok(url, headers=None, json=None, timeout=None):
     sent2.append(json)
     return R(200, {"id": str(1000 + len(sent2))})
 S.requests.post, S.time.sleep = fake_ok, (lambda s: None)
-m1 = dict(art("Claude gets a new memory feature", "c" * 300, "The Verge", url="https://www.theverge.com/a1"), _topics=["Claude"])
-m2 = dict(art("OpenAI lawsuit over training data", "c" * 300, "Ars Technica", url="https://arstechnica.com/a2"), _topics=["OpenAI"])
-S.send_messages([m1], [m2], 10, 1, 0, [])
+m1 = dict(art("Claude gets a new memory feature", "c" * 300, "The Verge", url="https://www.theverge.com/a1"), _topics=["Claude"], _section="models")
+m2 = dict(art("OpenAI lawsuit over training data", "c" * 300, "Ars Technica", url="https://arstechnica.com/a2"), _topics=["OpenAI"], _section="industry")
+S.send_messages([m1, m2])
 man = FB.load_manifest(FB._resolve_date("today"))
 ids = [a["message_id"] for a in man["articles"]]
-check("manifest: one entry per delivered article, with its own message id and section",
-      len(man["articles"]) == 2 and ids == ["1002", "1003"]
-      and [a["section"] for a in man["articles"]] == ["must_read", "maybe_relevant"]
+check("manifest: one entry per delivered story, with its own message id and section",
+      len(man["articles"]) == 2 and ids == ["1001", "1002"]
+      and [a["section"] for a in man["articles"]] == ["models", "industry"]
       and man["channel_id"] == S.CHANNEL_ID, man)
 check("manifest: outlet / topics / terms recorded",
       man["articles"][0]["outlet"] == "theverge.com" and man["articles"][0]["topics"] == ["Claude"]
       and "memory" in man["articles"][0]["terms"] and "claude" not in man["articles"][0]["terms"], man["articles"][0])
 S.requests.post = lambda url, headers=None, json=None, timeout=None: R(200, {"nope": 1})
-S.send_messages([], [dict(m2, title="x unknown id", url="https://z.com/u")], 10, 1, 0, [])
+S.send_messages([dict(m2, title="x unknown id", url="https://z.com/u")])
 check("manifest: an 'unknown' message id is not recorded", len(FB.load_manifest(FB._resolve_date("today"))["articles"]) == 2)
 orig_rb2 = FB.record_brief
 FB.record_brief = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
 S.requests.post = fake_ok
 try:
-    S.send_messages([], [dict(m2, title="y manifest fails", url="https://z.com/y")], 10, 1, 0, [])
+    S.send_messages([dict(m2, title="y manifest fails", url="https://z.com/y")])
     code = 0
 except SystemExit as e:
     code = e.code
@@ -823,7 +814,7 @@ S.requests.post, S.time.sleep = orig_post, orig_sleep
 
 # sync_reactions: add / change / remove, manual wins, failures keep ratings, dry run doesn't save
 os.environ["DISCORD_BOT_TOKEN"] = "t"
-pages = {"reactions": {"1002": rx(("👎", 1, False)), "1003": rx(("👍", 1, False))}, "fail": False}
+pages = {"reactions": {"1001": rx(("👎", 1, False)), "1002": rx(("👍", 1, False))}, "fail": False}
 def fake_get(url, token, params, deadline):
     if pages["fail"]:
         raise RuntimeError("Discord HTTP 503")
@@ -831,26 +822,26 @@ def fake_get(url, token, params, deadline):
 orig_get = FB._discord_get
 FB._discord_get = fake_get
 st, rt = FB.sync_reactions()
-check("sync: new ratings from reactions", rt.get("1002", {}).get("rating") == -1 and rt.get("1003", {}).get("rating") == 1, st)
-check("sync: saved to feedback.json", FB.load_ratings().keys() == {"1002", "1003"})
-pages["reactions"]["1003"] = rx(("👎", 1, False))
+check("sync: new ratings from reactions", rt.get("1001", {}).get("rating") == -1 and rt.get("1002", {}).get("rating") == 1, st)
+check("sync: saved to feedback.json", FB.load_ratings().keys() == {"1001", "1002"})
+pages["reactions"]["1002"] = rx(("👎", 1, False))
 st, rt = FB.sync_reactions(persist=False)
 check("sync: dry run sees the change but doesn't save",
-      rt["1003"]["rating"] == -1 and FB.load_ratings()["1003"]["rating"] == 1, st)
-pages["reactions"]["1003"] = []
+      rt["1002"]["rating"] == -1 and FB.load_ratings()["1002"]["rating"] == 1, st)
+pages["reactions"]["1002"] = []
 FB.sync_reactions()
-check("sync: a removed reaction removes the rating", "1003" not in FB.load_ratings())
+check("sync: a removed reaction removes the rating", "1002" not in FB.load_ratings())
 check("CLI: rate is a manual override", FB.main(["rate", "today", "2", "1", "--note", "more like this"]) == 0
-      and FB.load_ratings()["1003"]["via"] == "manual" and FB.load_ratings()["1003"]["note"] == "more like this")
-pages["reactions"]["1003"] = rx(("👎", 1, False))
+      and FB.load_ratings()["1002"]["via"] == "manual" and FB.load_ratings()["1002"]["note"] == "more like this")
+pages["reactions"]["1002"] = rx(("👎", 1, False))
 FB.sync_reactions()
-check("sync: never overwrites a manual rating", FB.load_ratings()["1003"]["rating"] == 1)
-check("CLI: unrate drops the manual rating", FB.main(["unrate", "today", "2"]) == 0 and "1003" not in FB.load_ratings())
+check("sync: never overwrites a manual rating", FB.load_ratings()["1002"]["rating"] == 1)
+check("CLI: unrate drops the manual rating", FB.main(["unrate", "today", "2"]) == 0 and "1002" not in FB.load_ratings())
 check("CLI: bad input is rejected", FB.main(["rate", "today", "9", "1"]) == 1 and FB.main(["rate", "today", "1", "5"]) == 2
       and FB.main(["rate", "today", "1", "0"]) == 2)
 pages["fail"] = True
 st, rt = FB.sync_reactions()
-check("sync: a failed fetch keeps every stored rating", FB.load_ratings().get("1002", {}).get("rating") == -1 and "503" in st, st)
+check("sync: a failed fetch keeps every stored rating", FB.load_ratings().get("1001", {}).get("rating") == -1 and "503" in st, st)
 FB._discord_get = orig_get
 os.environ.pop("DISCORD_BOT_TOKEN")
 
@@ -870,10 +861,10 @@ one = {"1": rated("The Verge AI memory feature ships", "theverge.com", ["AI agen
 m1_, _ = FB.Model(one).preference({"title": "The Verge AI memory feature ships again", "url": "https://theverge.com/q",
                                    "source": "The Verge", "_topics": ["AI agent"]})
 check("model: ONE 👎 is moderate — outlet+topic+shared words stay above the must-read floor",
-      FB.PREF_MUST_READ_FLOOR < m1_ < 1.0, m1_)
+      FB.PREF_STRONG_DISLIKE < m1_ < 1.0, m1_)
 five = {str(i): rated(f"Verge story {i} x{i}", "theverge.com", ["LLM"], -1) for i in range(5)}
 m5_, _ = FB.Model(five).preference({"title": "Other", "url": "https://theverge.com/o", "source": "V", "_topics": ["LLM"]})
-check("model: consistent 👎s on an outlet+topic reach the must-read floor", m5_ < FB.PREF_MUST_READ_FLOOR, m5_)
+check("model: consistent 👎s on an outlet+topic count as a strong dislike", m5_ < FB.PREF_STRONG_DISLIKE, m5_)
 check("ratings: malformed entries are dropped, not fatal",
       (json.dump({"ratings": {"a": {"rating": 1, "outlet": ["x"]}, "b": {"rating": True},
                               "c": {"rating": 1, "title": None}, "d": {"rating": -1, "outlet": "ok.com"}}},
@@ -906,16 +897,12 @@ check("match_articles: no model → score and keys unchanged", "_pref" not in ba
 check("match_articles: model multiplies the score and explains why",
       abs(adj[0]["_score"] - base[0]["_score"] * adj[0]["_pref"]) < 1e-6 and adj[0]["_pref"] < 1 and adj[0]["_pref_why"],
       (adj[0].get("_score"), adj[0].get("_pref")))
-elig = dict(base[0], _num_sources=1)
-check("classify: a strongly disliked article can't take a must-read slot",
-      F._must_read_eligible(elig) and not F._must_read_eligible(dict(elig, _pref=0.6))
-      and F._must_read_eligible(dict(elig, _pref=0.8)))
-dis = dict(base[0], _num_sources=1, _score=99.0, _pref=0.6, title="Disliked OpenAI Anthropic LLM story", url="https://d.com/1")
-ok_ = dict(base[0], _num_sources=1, _score=12.0, title="Fine Claude Apple GPU story", url="https://e.com/2", content="Claude Apple GPU " + "y " * 200)
-mr_c, may_c = F.classify([dis, ok_])
-check("classify: a disliked top scorer goes to maybe, not must-read",
-      [a["url"] for a in mr_c] == ["https://e.com/2"] and [a["url"] for a in may_c] == ["https://d.com/1"],
-      ([a["url"] for a in mr_c], [a["url"] for a in may_c]))
+dis = judged(dict(base[0], _num_sources=1, _pref=0.6, title="Disliked OpenAI Anthropic LLM story", url="https://d.com/1"), fit=2)
+fine = judged(dict(base[0], _num_sources=1, _pref=0.8, title="Fine Claude Apple GPU story", url="https://e.com/2"), fit=2)
+top = judged(dict(dis, url="https://d.com/3", title="Disliked but major Gemini Mistral release"), fit=3)
+check("editor: a strongly disliked story needs one point more fit",
+      sorted(a["url"] for a in E.eligible([dis, fine, top], {})) == ["https://d.com/3", "https://e.com/2"],
+      [a["url"] for a in E.eligible([dis, fine, top], {})])
 got_persist = []
 orig_sync = FB.sync_reactions
 FB.sync_reactions = lambda deadline=None, persist=True, now=None: (got_persist.append(persist), ("stub", {}))[1]
@@ -1126,7 +1113,7 @@ orig_post2 = S.requests.post
 S.requests.post = lambda url, headers=None, json=None, timeout=None: (sent2.append(json), R(200, {"id": str(1000 + len(sent2))}))[1]
 S._SEND_DEADLINE[0] = time.monotonic() + 60
 json.dump([], open(SEEN, "w"))
-S.send_messages([dict(r0)], [], 10, 5, 0, [])
+S.send_messages([dict(r0)])
 S.requests.post = orig_post2
 led_ = json.load(open(SEEN))
 check("send_messages: chained members of a delivered article are recorded",
@@ -1135,7 +1122,7 @@ S.requests.post = lambda url, headers=None, json=None, timeout=None: (sent2.appe
 S._SEND_DEADLINE[0] = time.monotonic() + 60
 json.dump([], open(SEEN, "w"))
 try:
-    S.send_messages([dict(MR_, _chained=5, _twins="junk")], [], 10, 5, 0, [])
+    S.send_messages([dict(MR_, _chained=5, _twins="junk")])
     bad_ok = True
 except Exception as e_:                     # noqa: BLE001
     bad_ok = repr(e_)
@@ -1298,25 +1285,23 @@ check("1.14 excerpt: 2 sentences for maybe, 3 for must-read",
 check("1.14 excerpt: a feed's mid-sentence cut is marked",
       EX.excerpt("The launch was announced on Tuesday and the company said that", "must_read").endswith("that…"))
 
-# the brief never says "Summary unavailable" while there is text
+# a card is never empty while there is text
 LEDE_ = ("Britain's AI safety watchdog laid out its first playbook for frontier models on Friday. "
          "It asks labs to report incidents within two days. The rules start in March for the largest developers.")
-for name_, a_ in [("a copied lede", {"summary": LEDE_, "content": LEDE_}),
-                  ("no summary", {"summary": "", "content": LEDE_})]:
-    out_ = S.get_summary(dict(a_, _category="maybe_relevant"))
-    check(f"1.14 summary: {name_} shows the opening sentences",
-          "unavailable" not in out_ and out_.startswith("Britain's AI safety") and out_.count(".") == 2, out_)
-check("1.14 summary: the placeholder only when there is no text at all",
-      "unavailable" in S.get_summary({"summary": "", "content": ""}))
+xc = Z.extractive_card({"title": "T", "content": LEDE_})
+check("1.14 card: no writer -> the title and the article's opening sentences",
+      xc["headline"] == "T" and len(xc["facts"]) == 2 and xc["facts"][0].startswith("Britain's AI safety"), xc)
+check("1.14 card: no text at all -> headline only, no placeholder",
+      Z.extractive_card({"title": "T", "content": ""})["facts"] == [])
 check("1.14 summarize: page text is used when it says more than the feed",
       Z.article_text({"content": "short.", "page_text": "a much longer page text."}) == "a much longer page text."
       and Z.article_text({"content": "the feed has the longer text here.", "page_text": "tiny"}) ==
       "the feed has the longer text here.")
 asked_ = []
 orig_zfp = Z.fetch_pages
-Z.fetch_pages = lambda urls, budget: (asked_.extend(urls), {u: "Page text. " * 60 for u in urls})[1]
+Z.fetch_pages = lambda urls, budget, limit: (asked_.extend(urls), {u: "Page text. " * 200 for u in urls})[1]
 rs_ = [art("short one", "lede " * 20, "The Decoder"), art("agg", "lede " * 20, "Techmeme"),
-       art("red", "lede " * 20, "R", url="https://www.reddit.com/r/x/1"), art("long one", "w " * 500, "Ars Technica")]
+       art("red", "lede " * 20, "R", url="https://www.reddit.com/r/x/1"), art("long one", "w " * 900, "Ars Technica")]
 Z.read_short_pages(rs_)
 Z.fetch_pages = orig_zfp
 check("1.14 summarize: reads pages only for short, non-aggregator picks",
@@ -1362,13 +1347,13 @@ def _pool():
     out = []
     for i, (w, sc) in enumerate(zip(["alpha", "bravo", "carol", "delta", "echo", "fox", "golf", "hotel",
                                      "india", "julia", "kilo"], range(30, 8, -2))):
-        out.append(dict(art(f"{w}{i} {w}story {w}news", f"{w}{i} {w}x {w}y {w}z " * 30, f"Out{i}", score=sc, kw=1),
-                        _families=["llm"]))
+        sec, fam = (("models", "llm"), ("apple", "apple"), ("evs", "ev"))[i % 3]
+        out.append(judged(art(f"{w}{i} {w}story {w}news", f"{w}{i} {w}x {w}y {w}z " * 30, f"Out{i}", score=sc, kw=1),
+                          section=sec, _families=[fam]))
     return out
 pool_ = _pool()
-mr_, may_ = F.classify([dict(a) for a in pool_])
-data_ = {"pool": pool_, "must_read": mr_, "maybe_relevant": may_}
-first_, second_ = may_[0]["title"], may_[1]["title"]
+rank_ = E.eligible(pool_, {})
+first_, second_ = rank_[3]["title"], rank_[4]["title"]
 def _reply(links):
     def call(system, user):
         ids = {ln.split(". ", 1)[1].split(" :: ")[0]: ln.split(".")[0]
@@ -1380,7 +1365,7 @@ os.makedirs(FB.BRIEFS_DIR, exist_ok=True)
 _today = _DT.now().strftime("%Y-%m-%d")
 for f_ in os.listdir(FB.BRIEFS_DIR):
     os.remove(os.path.join(FB.BRIEFS_DIR, f_))
-FB.record_brief([("123456789012345678", "maybe_relevant", dict(art("An earlier story", "c " * 200, "X"),
+FB.record_brief([("123456789012345678", "models", dict(art("An earlier story", "c " * 200, "X"),
                   summary="What the earlier brief said.\nOn two lines."))], "1")
 man_ = FB.load_manifest(_today)["articles"]
 check("1.14 manifest: stores a one-line gist of what was sent",
@@ -1389,73 +1374,381 @@ check("1.14 repeats: history comes from the brief manifests",
       [(h["title"], h["gist"]) for h in SE.history()] == [("An earlier story", "What the earlier brief said. On two lines.")],
       SE.history())
 seen_prompt = []
-res_ = SE.reselect(dict(data_, pool=_pool()), lambda s_, u_: (seen_prompt.append(u_), _reply([(first_, "P1")])(s_, u_))[1])
-titles_ = [a["title"] for a in res_["must_read"] + res_["maybe_relevant"]]
-check("1.14 repeats: an already-sent story is dropped and the slot refilled",
-      first_ not in titles_ and len(titles_) == len(mr_) + len(may_)
-      and [r["title"] for r in res_["event_repeats"]] == [first_], (titles_, res_["event_repeats"]))
+res_ = SE.find_repeats(E.eligible(_pool(), {}), lambda s_, u_: (seen_prompt.append(u_), _reply([(first_, "P1")])(s_, u_))[1])
+titles_ = [a["title"] for a in res_[0]]
+check("1.14 repeats: an already-sent story is dropped and the rest keep their order",
+      titles_ == [a["title"] for a in rank_ if a["title"] != first_] and [a["title"] for a in res_[1]] == [first_],
+      (titles_, res_[1]))
 check("1.14 repeats: the prompt carries the sent story and its gist",
       "P1. An earlier story :: What the earlier brief said." in seen_prompt[0], seen_prompt[0][:200])
-res_ = SE.reselect(dict(data_, pool=_pool()), _reply([(second_, first_)]))
-titles_ = [a["title"] for a in res_["must_read"] + res_["maybe_relevant"]]
+res_ = SE.find_repeats(E.eligible(_pool(), {}), _reply([(second_, first_)]))
+titles_ = [a["title"] for a in E.select(res_[0])]
 check("1.14 repeats: one article per same-day event, the better-ranked one",
-      first_ in titles_ and second_ not in titles_ and len(titles_) == len(mr_) + len(may_)
-      and [r["title"] for r in res_["event_repeats"]] == [second_], (titles_, res_["event_repeats"]))
-check("1.14 repeats: nothing flagged keeps the picks", SE.reselect(dict(data_, pool=_pool()), _reply([])) is None)
-check("1.14 repeats: an unusable reply keeps the picks", SE.reselect(dict(data_, pool=_pool()), lambda *a: "") is None)
+      first_ in titles_ and second_ not in titles_ and res_[1] == [], (titles_, res_[1]))
+res_ = SE.find_repeats(E.eligible(_pool(), {}), _reply([]))
+check("1.14 repeats: nothing flagged -> every story, in order, none told",
+      [a["title"] for a in res_[0]] == [a["title"] for a in rank_] and res_[1] == [], res_)
+check("1.14 repeats: an unusable reply keeps the ranking",
+      SE.find_repeats(E.eligible(_pool(), {}), lambda *a: "") is None)
 check("1.14 repeats: calling nearly everything a repeat is not believed",
-      SE.reselect(dict(data_, pool=_pool()), _reply([(a["title"], "P1") for a in pool_[:9]])) is None)
+      SE.find_repeats(E.eligible(_pool(), {}), _reply([(a["title"], "P1") for a in pool_[:9]])) is None)
 check("1.14 repeats: piling everything on one same-day event is not believed either",
-      SE.reselect(dict(data_, pool=_pool()), _reply([(a["title"], pool_[0]["title"]) for a in pool_[1:]])) is None)
+      SE.find_repeats(E.eligible(_pool(), {}), _reply([(a["title"], pool_[0]["title"]) for a in pool_[1:]])) is None)
 def _no_call(*a):
     raise AssertionError("called")
 check("1.14 repeats: \"repeat_check\": false in interests.json makes no call",
-      SE.reselect(dict(data_, pool=_pool(), repeat_check=False), _no_call) is None)
-few_ = {"pool": _pool()[:2], "must_read": [], "maybe_relevant": _pool()[:2]}
+      SE.find_repeats(E.eligible(_pool(), {}), _no_call, False) is None)
+few_ = E.eligible(_pool()[:2], {})
 check("1.14 repeats: an answer that would empty the brief is not used",
-      SE.reselect(few_, _reply([(few_["pool"][0]["title"], "P1"), (few_["pool"][1]["title"], "P1")])) is None)
+      SE.find_repeats(few_, _reply([(few_[0]["title"], "P1"), (few_[1]["title"], "P1")])) is None
+      and not any("_event" in a for a in few_))
 os.environ["MB_SAME_EVENT"] = "0"
-check("1.14 repeats: MB_SAME_EVENT=0 makes no call",
-      SE.reselect(dict(data_, pool=_pool()), lambda *a: (_ for _ in ()).throw(AssertionError())) is None)
+check("1.14 repeats: MB_SAME_EVENT=0 makes no call", SE.find_repeats(E.eligible(_pool(), {}), _no_call) is None)
 del os.environ["MB_SAME_EVENT"]
 
-# summarize.main end to end, then the ledger
-def _run_summarize(reply):
-    json.dump({"total_scanned": 20, "skipped": 9, "matched_and_dropped": 3, "must_read": mr_,
-               "maybe_relevant": may_, "held_retellings": [], "pool": _pool()},
+# ── 1.15: the editor ──────────────────────────────────────────────────────────
+got_ = E.parse('Here you go:\n{"C1": ["launch", 3, "models"], "C2": {"type": "Opinion", "fit": "2", "section": "nope"},'
+               ' "C3": ["sorcery", 3, "models"], "C4": ["deal", 9, "gaming"], "C9": ["launch", 3, "models"],'
+               ' "C5": ["launch", "high", "models"], "C6": ["x"]}', 6)
+check("1.15 judge: reply parsing keeps valid entries, clamps fit, drops unknown types and ids",
+      got_ == {0: ("launch", 3, "models"), 1: ("opinion", 2, None), 3: ("deal", 3, "gaming")}, got_)
+check("1.15 judge: an unreadable reply is empty",
+      E.parse("", 3) == {} and E.parse("[1]", 3) == {} and E.parse("{oops", 3) == {} and E.parse('{"C1": 5}', 3) == {})
+big_ = [art(f"cand {i} zz{i}", "body " * 60, f"Z{i}") for i in range(100)]
+calls_ = []
+def _judge_call(system, user):
+    rows = user.split("\n")[1:]
+    calls_.append(len(rows))
+    if "cand 45 " in user:
+        raise RuntimeError("one batch down")
+    return json.dumps({f"C{i}": ["launch", 3, "models"] for i in range(1, len(rows) + 1)})
+v_ = E.judge(big_, {"topics": ["X"]}, _judge_call)
+check("1.15 judge: batches of 45, one failed batch loses only its own stories",
+      sorted(calls_) == [10, 45, 45] and set(v_) == set(range(45)) | set(range(90, 100)), (calls_, len(v_)))
+sp_ = E.system_prompt({"topics": ["Apple"], "profile": "Likes cameras.", "liked": ["Good one"], "disliked": ["Bad one"]})
+check("1.15 judge: the prompt carries the profile, topics, ratings and every type",
+      all(w in sp_ for w in ("Likes cameras.", "Apple", "Good one", "Bad one", "JSON"))
+      and all(f"- {t}:" in sp_ for t in E.TYPES))
+check("1.15 judge: the default profile is used when interests.json has none", E.DEFAULT_PROFILE in E.system_prompt({}))
+lab = [art("a", "c", kw=2), art("b", "c", kw=1), art("c", "c", kw=1, n=2), art("d", "c", kw=0)] \
+    + [art(f"e{i}", "c", kw=1) for i in range(16)]
+st = E.label(lab, {i: ("launch", 3, None) for i in range(4, 20)})
+check("1.15 label: partial check -> an unjudged story needs a strong keyword signal",
+      st == "partial" and [a["_fit"] for a in lab[:4]] == [2, 0, 2, 0], (st, [a["_fit"] for a in lab[:4]]))
+lab = [art("a", "c", kw=1), art("d", "c", kw=0)]
+check("1.15 label: failed check -> keyword matches only",
+      E.label(lab, {}) == "failed" and [a["_fit"] for a in lab] == [2, 0])
+
+kinds = [judged(art(f"kind {t} q{i}", f"body{i} " * 40, f"K{i}"), kind=t) for i, t in enumerate(E.TYPES)]
+check("1.15 editor: the types the reader rejects are out",
+      sorted(a["_type"] for a in E.eligible(kinds, {})) == sorted(set(E.TYPES) - set(E.SKIP_TYPES)))
+check("1.15 editor: skip_types in interests.json replaces the default",
+      len(E.eligible(kinds, {"skip_types": ["deal", "nonsense"]})) == len(E.TYPES) - 1)
+check("1.15 editor: fit 1 is not shown, fit 2 is",
+      [a["_fit"] for a in E.eligible([judged(art("x1", "c"), fit=1), judged(art("x2", "d"), fit=2)], {})] == [2])
+r_ = [judged(art("low score two outlets", "p " * 40, "R1", score=1.0, n=2), fit=2),
+      judged(art("high score one outlet", "q " * 40, "R2", score=99.0, n=1), fit=3),
+      judged(art("three outlets", "r " * 40, "R3", score=1.0, n=3), fit=2),
+      judged(art("one outlet fit two", "s " * 40, "R4", score=500.0, n=1), fit=2)]
+check("1.15 editor: ranked by outlets covering, then fit, then score",
+      [a["source"] for a in E.eligible(r_, {})] == ["R3", "R1", "R2", "R4"], [a["source"] for a in E.eligible(r_, {})])
+many_ = [judged(art(f"{WORDS[i]} {WORDS[(i + 7) % len(WORDS)]} {WORDS[(i + 14) % len(WORDS)]} n{i}", f"own{i} words{i} " * 40,
+                    f"M{i}", score=40 - i),
+                section=C.SECTION_KEYS[0] if i < 12 else C.SECTION_KEYS[1 + i % 6]) for i in range(30)]
+sel_ = picks(many_)
+per_ = {k: sum(a["_section"] == k for a in sel_) for k in C.SECTION_KEYS}
+check("1.15 editor: at most 15 stories and 5 per section",
+      len(sel_) == 15 and max(per_.values()) == 5 and per_["models"] == 5, (len(sel_), per_))
+check("1.15 editor: a quiet day is shorter", len(picks(many_[:2])) == 2 and picks([]) == [])
+order_ = E.brief_order([judged(art("g", "1"), section="gaming"), judged(art("m2", "2"), section="models"),
+                        judged(art("m1", "3"), section="models"), judged(art("a", "4"), section="apple")])
+check("1.15 editor: cards are grouped in the fixed section order, rank kept inside",
+      [a["title"] for a in order_] == ["m2", "m1", "a", "g"])
+counts_ = E.skipped_counts(kinds + [judged(art("meh", "c"), fit=1)], [], [1, 2], {})
+check("1.15 footer: skipped by type, low interest, and what didn't fit",
+      counts_["low"] == 1 and counts_["opinion"] == 1 and counts_["more"] == 2
+      and E.skipped_line({"opinion": 3, "deal": 2, "low": 4, "more": 2})
+      == "9 skipped: 4 low interest · 3 opinion · 2 deals · 2 more didn’t fit"
+      and E.skipped_line({}) == "", (counts_, E.skipped_line({"opinion": 3, "deal": 2, "low": 4, "more": 2})))
+for fam_, group_, want_ in [(["apple"], None, "apple"), ([], "cameras", "cameras"), (["ev"], None, "evs"),
+                            ([], "gpu", "gaming"), (["agents", "llm"], None, "agents"), (["claude"], None, "models"),
+                            ([], None, "industry")]:
+    check(f"1.15 section fallback: {fam_} {group_} -> {want_}",
+          E.keyword_section({"_families": fam_, "_group": group_}) == want_)
+
+# ── 1.15: what reaches the judge ──────────────────────────────────────────────
+def raw_(title, body, source="Src", group=None, hours=1):
+    a = {"title": title, "content": body, "source": source, "tier": "B",
+         "url": f"https://{source.lower().replace(' ', '')}.com/{abs(hash(title))}",
+         "published": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - hours * 3600))}
+    if group:
+        a["_group"] = group
+    return a
+INT_ = {"topics": ["Claude", "EV", "Grok"], "block_keywords": ["AWS", "GitHub"]}
+mm_, _o, _h = F.match_articles([raw_("Claude gets a big upgrade", "It is on AWS and GitHub today. " * 12),
+                                raw_("AWS adds a Claude region", "A region. " * 40)], INT_, set(), [])
+check("1.15 block words: headline only (a launch mentioning AWS / GitHub stays)",
+      [a["title"] for a in mm_] == ["Claude gets a big upgrade"], [a["title"] for a in mm_])
+mm_, _o, _h = F.match_articles([raw_("BYD shows a new car", "Fresh metal. " * 30, "Electrek", "ev"),
+                                raw_("A random lifestyle piece", "Nothing here. " * 30, "Gen", "tech"),
+                                raw_("Tesla cuts EV prices", "Cheaper EV now. " * 30, "TC", "tech"),
+                                raw_("I grok this codebase", "Grok it. " * 40, "TC2", "tech")], INT_, set(), [])
+check("1.15 specialist feeds need no keyword; a bare EV mention now counts, a bare Grok still doesn't",
+      [a["title"] for a in mm_] == ["BYD shows a new car", "Tesla cuts EV prices"], [a["title"] for a in mm_])
+check("1.15 a specialist story without a keyword scores below one with",
+      [a["_interest_kw_count"] for a in mm_] == [0, 1] and [a["_score"] for a in mm_] == [0.5 * 2 * 3, 1 * 2 * 3],
+      [a["_score"] for a in mm_])
+_nowdt = datetime.fromtimestamp(NOW, tz=timezone.utc)
+dd_ = [dict(raw_(f"kw {i}", "b", f"KW{i % 3}", "tech"), _score=10.0, _interest_kw_count=1, _num_sources=1) for i in range(120)]
+dd_ += [dict(raw_(f"cam {i}", "b", "PetaPixel", "cameras"), _score=1.0, _interest_kw_count=0, _num_sources=1) for i in range(20)]
+dd_ += [dict(raw_(f"game {i}", "b", f"G{i % 5}", "gaming" if i % 2 else "gpu"), _score=1.0, _interest_kw_count=0,
+             _num_sources=1) for i in range(40)]
+dd_ += [dict(raw_("old keyword story", "b", "Old", "tech", hours=60), _score=99.0, _interest_kw_count=3, _num_sources=3),
+        dict(raw_("plain tech story", "b", "Plain", "tech"), _score=50.0, _interest_kw_count=0, _num_sources=1)]
+sl_ = F.shortlist(dd_, _nowdt)
+n_ = lambda p: sum(a["title"].startswith(p) for a in sl_)
+got_n = (n_("kw"), n_("cam"), n_("game"), n_("old"), n_("plain"))
+check("1.15 shortlist: 100 keyword stories, 6 per specialist feed, 18 for PC/GPU, last 48 h only",
+      got_n == (100, 6, 18, 0, 0), got_n)
+FB.save_ratings({"1": {"rating": 1, "title": "liked thing", "date": "2026-12-01", "sent_ts": NOW},
+                 "2": {"rating": -1, "title": "disliked thing", "date": "2026-12-02", "sent_ts": NOW}})
+h_ = F.reader_hints({"topics": ["Apple"], "reader_profile": "P", "skip_types": ["deal"]})
+check("1.15 hints: topics, profile, skip list and rated headlines go to the judge",
+      h_ == {"topics": ["Apple"], "profile": "P", "skip_types": ["deal"], "liked": ["liked thing"],
+             "disliked": ["disliked thing"]}, h_)
+os.remove(FB.FEEDBACK_FILE)
+orig_fa, orig_argv = F.fetch_all_feeds, sys.argv
+F.fetch_all_feeds = lambda: ([raw_("Claude gets a big upgrade", "Body text. " * 30, "S", "ai")],
+                             {"S": {"ok": True, "usable": 1}})
+sys.argv = ["fetch_rss.py", "--dry-run"]
+F.main()
+F.fetch_all_feeds, sys.argv = orig_fa, orig_argv
+aj_ = json.load(open(F.OUTPUT_FILE))
+check("1.15 fetch main: writes candidates, hints and the repeat flag",
+      [a["title"] for a in aj_["candidates"]] == ["Claude gets a big upgrade"] and aj_["reader"]["topics"]
+      and aj_["repeat_check"] is True and "must_read" not in aj_, list(aj_))
+
+# ── 1.15: cards ───────────────────────────────────────────────────────────────
+SRC_ = ("Epoch AI found open models that fit a 48GB laptop trail by 11.2 months since January 2024. "
+        "Coding is 5 to 7 months behind. It tested 1,000 prompts in two runs and costs $1.50 per task.")
+for claim_, want_ in [("Laptop AI trails by about 11 months", []), ("Laptop AI trails by 11 months", ["11"]),
+                      ("Trails by 11.2 months since Jan 2024 on 48GB", []), ("Only **5–7 months** behind", []),
+                      ("1000 prompts over 2 runs at $1.5", []), ("Trails by about 12 months", ["12"]),
+                      ("GPT-6 is 40% faster", ["6", "40"]), ("No numbers here at all", [])]:
+    check(f"1.15 numbers: {claim_[:40]}", C.unsupported_numbers(claim_, SRC_) == want_, C.unsupported_numbers(claim_, SRC_))
+check("1.15 numbers: a version is not rounded into another", C.unsupported_numbers("It runs GPT-6", "It runs GPT-5.5") == ["6"])
+check("1.15 card reply: headline, up to 3 facts, list markers removed",
+      C.parse_card('ok {"headline": "**Big** news", "facts": ["• one", "- two", "three", "four", 5, ""]} thanks')
+      == ("Big news", ["one", "two", "three"]))
+check("1.15 card reply: unusable replies are None",
+      C.parse_card("") is None and C.parse_card("nope") is None and C.parse_card('{"facts": "x"}') is None
+      and C.parse_card("[1]") is None)
+def _write(reply, a):
+    orig = Z.call_model
+    Z.call_model = lambda rt, system, user, max_tokens, extra=None: reply
+    try:
+        return Z.write_card(a, {})
+    finally:
+        Z.call_model = orig
+ART_ = art("Epoch AI measures laptop lag", SRC_, "Tom's Hardware")
+w_ = _write(json.dumps({"headline": "Laptop AI trails by about 11 months",
+                        "facts": ["Models fit a 48GB laptop", "Costs 99 dollars a month"]}), dict(ART_))
+check("1.15 card: a line with a number that isn't in the article is dropped",
+      w_["headline"] == "Laptop AI trails by about 11 months" and w_["facts"] == ["Models fit a 48GB laptop"]
+      and w_["summary"].startswith(w_["headline"]) and "extractive" not in w_, w_.get("facts"))
+w_ = _write(json.dumps({"headline": "Laptop AI is 50 months behind", "facts": ["Lag is 30 months"]}), dict(ART_))
+check("1.15 card: a wrong headline number gives the feed title; no good line gives the opening sentences",
+      w_["headline"] == ART_["title"] and w_["extractive"] and w_["facts"][0].startswith("Epoch AI found"),
+      (w_["headline"], w_["facts"]))
+w_ = _write("", dict(ART_))
+check("1.15 card: a failed writer call gives the extractive card",
+      w_["headline"] == ART_["title"] and w_["extractive"] and w_["facts"])
+w_ = _write(json.dumps({"headline": "H", "facts": ["The provided text does not say when it ships.",
+                                                   "Fits a 48GB laptop"]}), dict(ART_))
+check("1.15 card: a line about the input is dropped", w_["facts"] == ["Fits a 48GB laptop"], w_["facts"])
+w_ = _write(json.dumps({"headline": "H", "facts": ["Page says 77 cores"]}), dict(ART_, page_text="The chip has 77 cores. " * 80))
+check("1.15 card: numbers from the article page count", w_["facts"] == ["Page says 77 cores"], w_["facts"])
+
+# ── 1.15: the whole second step, then the ledger ──────────────────────────────
+asked_sys = []
+def _run_summarize(judge_reply, repeat_reply=None, cands=None):
+    json.dump({"total_scanned": 20, "candidates": cands or _pool(), "reader": {"topics": ["x"]},
+               "held_retellings": [{"title": "held copy", "url": "https://h/1"}], "repeat_check": True},
               open(os.path.join(DATA, "articles.json"), "w"))
     orr, ocm, ofp = Z.resolve_hermes_runtime, Z.call_model, Z.fetch_pages
     Z.resolve_hermes_runtime = lambda: {"model": "m", "api_mode": "chat_completions", "base_url": "b"}
-    Z.call_model = lambda rt, system, user, max_tokens, extra=None: (
-        reply(system, user) if system == SE.SYSTEM_PROMPT else "A summary of its own. It says new things.")
-    Z.fetch_pages = lambda urls, budget: {}
+    def fake(rt, system, user, max_tokens, extra=None):
+        if system == C.WRITER_SYSTEM:
+            asked_sys.append("card")
+            return '{"headline": "A headline", "facts": ["A fact"]}'
+        if system == SE.SYSTEM_PROMPT:
+            asked_sys.append("repeat")
+            return repeat_reply(system, user) if repeat_reply else '{"repeats": []}'
+        asked_sys.append("judge")
+        return judge_reply(system, user)
+    Z.call_model, Z.fetch_pages = fake, (lambda urls, budget, limit: {})
     try:
         asyncio.run(Z.main())
     finally:
         Z.resolve_hermes_runtime, Z.call_model, Z.fetch_pages = orr, ocm, ofp
     return json.load(open(os.path.join(DATA, "articles_summarized.json")))
-out_ = _run_summarize(_reply([(first_, "P1")]))
-got_ = [a["title"] for a in out_["must_read"] + out_["maybe_relevant"]]
-check("1.14 summarize: writes the reselected picks and the repeats",
-      first_ not in got_ and [r["title"] for r in out_["event_repeats"]] == [first_]
-      and out_["matched_and_dropped"] == 3 and all(a.get("summary") for a in out_["must_read"] + out_["maybe_relevant"]),
-      (got_, out_.get("event_repeats"), out_.get("matched_and_dropped")))
+def _judge_all(system, user):
+    # the first two (ids C1, C2) are opinion pieces, the rest launches
+    rows = user.split("\n")[1:]
+    return json.dumps({f"C{i}": (["opinion", 3, "industry"] if i <= 2 else ["launch", 3, ("models", "apple", "evs")[i % 3]])
+                       for i in range(1, len(rows) + 1)})
+out_ = _run_summarize(_judge_all, _reply([(first_, "P1")]))
+got_ = [a["title"] for a in out_["stories"]]
+check("1.15 summarize: judged, repeat dropped, cards written, skips counted",
+      out_["editor"] == "ok" and first_ not in got_ and len(got_) == 8
+      and all(a["headline"] == "A headline" for a in out_["stories"])
+      and out_["skipped"] == {"opinion": 2} and out_["skipped_line"] == "2 skipped: 2 opinion"
+      and [r["title"] for r in out_["event_repeats"]] == [first_] and out_["held_retellings"][0]["title"] == "held copy",
+      (got_, out_.get("skipped"), out_.get("event_repeats")))
+check("1.15 summarize: one judge call, one repeat call, one card call per story",
+      (asked_sys.count("judge"), asked_sys.count("repeat"), asked_sys.count("card")) == (1, 1, 8), asked_sys)
+check("1.15 summarize: stories are grouped by section",
+      [a["_section"] for a in out_["stories"]] == sorted((a["_section"] for a in out_["stories"]), key=C.SECTION_KEYS.index))
 def _boom(system, user):
     raise RuntimeError("provider down")
+del asked_sys[:]
 out_ = _run_summarize(_boom)
-check("1.14 summarize: a failing repeat check keeps fetch_rss's picks",
-      [a["title"] for a in out_["maybe_relevant"]] == [a["title"] for a in may_] and out_["event_repeats"] == [])
-out_ = _run_summarize(_reply([(first_, "P1")]))
+check("1.15 summarize: judge down -> at most 8 keyword picks, no repeat call, said in the output",
+      out_["editor"] == "failed" and len(out_["stories"]) == E.FAILED_MAX and "repeat" not in asked_sys,
+      (out_["editor"], len(out_["stories"]), asked_sys))
+out_ = _run_summarize(_judge_all, _boom)
+check("1.15 summarize: a failing repeat check keeps the ranking",
+      len(out_["stories"]) == 9 and out_["event_repeats"] == [], len(out_["stories"]))
+out_ = _run_summarize(_judge_all, _reply([(first_, "P1")]))
 json.dump([], open(SEEN, "w"))
-n_sent_ = []
-S.requests.post = lambda url, headers=None, json=None, timeout=None: (n_sent_.append(1), R(200, {"id": str(3000 + len(n_sent_))}))[1]
+sent3 = []
+S.requests.post = lambda url, headers=None, json=None, timeout=None: (sent3.append(json), R(200, {"id": str(3000 + len(sent3))}))[1]
 S._SEND_DEADLINE[0] = time.monotonic() + 60
-S.send_messages(out_["must_read"], out_["maybe_relevant"], 20, 9, 3, [], [], out_["event_repeats"])
+argv_ = sys.argv
+sys.argv = ["send_brief.py"]
+S.main()
+sys.argv = argv_
 S.requests.post = orig_post2
 led_ = json.load(open(SEEN))
+cards_ = [p for p in sent3 if "embeds" in p]
+check("1.15 send main: one card per story, the skipped footer on the last",
+      len(cards_) == 8 and cards_[-1]["embeds"][0]["footer"]["text"] == "2 skipped: 2 opinion", (len(sent3), sent3[-1]))
 check("1.14 send: a judged repeat is recorded like a chained member",
       any(e.get("kind") == "chained" and e.get("title") == first_ for e in led_),
       [(e.get("title"), e.get("kind")) for e in led_])
+import io, contextlib  # noqa: E402
+buf_ = io.StringIO()
+sys.argv = ["send_brief.py", "--dry-run"]
+with contextlib.redirect_stdout(buf_):
+    S.main()
+sys.argv = argv_
+check("1.15 send --dry-run: prints the cards",
+      "[card title]" in buf_.getvalue() and "[card footer] 2 skipped: 2 opinion" in buf_.getvalue(), buf_.getvalue()[:300])
+json.dump({"must_read": [], "maybe_relevant": []}, open(os.path.join(DATA, "articles_summarized.json"), "w"))
+sys.argv = ["send_brief.py"]
+try:
+    S.main()
+    code = 0
+except SystemExit as e:
+    code = e.code
+sys.argv = argv_
+check("1.15 send: an old-format input is refused, not sent as an empty day", code == 1, code)
+
+# ── 1.15: fixes from the independent review ───────────────────────────────────
+def _word(i):
+    return "".join("bcdfghjklm"[int(d)] + "aeiou"[int(d) % 5] for d in str(1000 + i))
+def _many(n):
+    return [art(f"{_word(i)} {_word(i + 300)} {_word(i + 600)}", f"{_word(i + 900)} {_word(i + 1200)} " * 40,
+                f"Q{i}", score=200 - i, kw=1) for i in range(n)]
+def _sections(system, user):
+    # the first 70 are AI-model stories, so other sections only start far down the ranking
+    out = {}
+    for row in user.split("\n")[1:]:
+        cid, rest = row.split(". ", 1)
+        i = int(rest.split("] ", 1)[1].split(" ")[0].translate(str.maketrans("", "", "aeiou"))
+                .translate(str.maketrans("bcdfghjklm", "0123456789"))) - 1000
+        out[cid] = ["launch", 3, "models" if i < 70 else C.SECTION_KEYS[1 + i % 5]]
+    return json.dumps(out)
+checked_ = []
+def _remember(system, user):
+    checked_.extend(ln.split(". ", 1)[1].split(" :: ")[0] for ln in user.split("best first:\n")[1].split("\n"))
+    return '{"repeats": []}'
+out_ = _run_summarize(_sections, _remember, _many(90))
+shown_ = [a["title"] for a in out_["stories"]]
+check("1.15 repeat check: every story shown was checked, however far down it ranked",
+      len(shown_) == 15 and set(shown_) <= set(checked_) and len(checked_) <= SE.MAX_CANDIDATES
+      and any(t in shown_ for t in [a["title"] for a in _many(90)[70:]]),
+      (len(shown_), len(checked_), [t for t in shown_ if t not in checked_]))
+check("1.15 verdicts: one row per candidate, the shown ones marked",
+      len(out_["verdicts"]) == 90 and sum(v["shown"] for v in out_["verdicts"]) == 15
+      and {"title", "source", "type", "fit", "fit_after_penalties", "section"} <= set(out_["verdicts"][0]))
+
+tell_ = [judged(art(f"{_word(i)} telling {_word(i + 50)}", f"{_word(i + 70)} " * 60, f"T{i}", score=5 - i), fit=3)
+         for i in range(4)]
+two_ = [judged(art(f"{_word(i + 100)} other {_word(i + 150)}", f"{_word(i + 170)} " * 60, f"U{i}", score=90, n=2), fit=2)
+        for i in range(5)]
+ev_ = [dict(a, _event=7) for a in tell_]
+merged_ = E.merge_events(E.eligible(two_ + ev_, {}))
+check("1.15 outlets: four differently worded tellings of one event count as four outlets",
+      [a["_num_sources"] for a in merged_[:4]] == [4] * 4 and merged_[4]["_num_sources"] == 2, merged_[:5])
+got_ = E.select(merged_)
+check("1.15 outlets: the four-outlet event now leads, once",
+      got_[0]["source"].startswith("T") and sum(a.get("_event") == 7 for a in got_) == 1, [a["source"] for a in got_])
+tw_ = [dict(tell_[0], _event=1, _twins=[{"url": "https://twin.example/x", "source": "Twin"}]), dict(tell_[1], _event=1)]
+check("1.15 outlets: a telling's cluster twins count too", E.merge_events(tw_)[0]["_num_sources"] == 3)
+
+old_, new_ = (raw_("Claude gets a big upgrade", "Claude is bigger now. " * 20, "Old Lead", "ai", hours=60),
+              raw_("Claude gets a big upgrade", "Claude is bigger now. " * 20, "Fresh Copy", "ai", hours=6))
+pair_ = F.deduplicate([dict(old_, _score=9.0, _interest_kw_count=1), dict(new_, _score=2.0, _interest_kw_count=1)])
+check("1.15 shortlist: an old article doesn't stand in for fresh coverage of the story",
+      len(pair_) == 1 and pair_[0]["source"] == "Fresh Copy"
+      and len(F.shortlist(pair_, datetime.fromtimestamp(NOW, tz=timezone.utc))) == 1, pair_)
+both_ = F.deduplicate([dict(old_, published=new_["published"], _score=9.0, _interest_kw_count=1),
+                       dict(new_, _score=2.0, _interest_kw_count=1)])
+check("1.15 dedup: between two recent tellings the higher rank still leads",
+      both_[0]["source"] == "Old Lead", both_[0]["source"])
+for title_, want_ in [("Gemini can now turn your documents into a podcast", False),
+                      ("Substack adds a newsletter tool for writers", False),
+                      ("Podcast app Overcast adds transcripts", False),
+                      ("Electrek Podcast: Tesla and BYD news", True), ("[Podcast] The week in cameras", True),
+                      ("Photography podcast episode 12", True), ("Why AI is hard | Podcast", True),
+                      ("Our newsletter #45", True), ("The Vergecast, episode 900", True)]:
+    check(f"1.15 roundup: {title_}", bool(F._ROUNDUP_RE.search(title_)) is want_)
+
+ru_ = [judged(art("weekly roundup", "c"), fit=2, _roundup=True), judged(art("podcast recap", "d"), fit=3, _roundup=True)]
+check("1.15 editor: a roundup needs one point more fit", [a["title"] for a in E.eligible(ru_, {})] == ["podcast recap"])
+
+for claim_, src_, want_ in [
+        ("A $5 billion deal", "It is a $5 million deal", ["5 billion"]),
+        ("Raised $1.5 million", "raised $1,500,000 today", []),
+        ("A 1M token window", "a 1,000,000-token window", []),
+        ("10K users", "10,000 users signed up", []),
+        ("20 cameras", "twenty cameras", []),
+        ("25 models", "twenty-five models", []),
+        ("About $1.5 billion", "a $1.53bn round", []),
+        ("A $1 million prize", "a million dollar prize", []),
+        ("A 5m cable", "the 5m cable", []),
+        ("Costs $3 million", "3 cameras", ["3 million"])]:
+    check(f"1.15 numbers: {claim_} / {src_}", C.unsupported_numbers(claim_, src_) == want_,
+          C.unsupported_numbers(claim_, src_))
+w_ = _write(json.dumps({"headline": "H", "facts": ["9to5Mac saw it first"]}), art("T", "No digits here. " * 20, "9to5Mac"))
+check("1.15 card: the source's own name may be used", w_["facts"] == ["9to5Mac saw it first"], w_["facts"])
+half_ = C.parse_card('{"headline": "Launch \\ud83d", "facts": ["a \\udc00 b"]}')
+check("1.15 card: a half emoji is removed, not written out",
+      half_ == ("Launch", ["a b"]) and json.dumps(half_, ensure_ascii=False).encode("utf-8"), half_)
+spoil_ = S.build_card(dict(art("t", "c"), headline="a ||hidden|| ~~struck~~ line", facts=[]), "", 0)["description"]
+check("card: the headline can't make a spoiler or strike-through", "||" not in spoil_ and "~~" not in spoil_, spoil_)
+
+json.dump({"total_scanned": 5, "must_read": [], "maybe_relevant": []}, open(os.path.join(DATA, "articles.json"), "w"))
+orr_ = Z.resolve_hermes_runtime
+Z.resolve_hermes_runtime = lambda: {"model": "m", "api_mode": "chat_completions", "base_url": "b"}
+try:
+    asyncio.run(Z.main())
+    code = 0
+except SystemExit as e:
+    code = e.code
+Z.resolve_hermes_runtime = orr_
+check("1.15 summarize: an older step's articles.json is refused, not turned into an empty day", code == 1, code)
 
 bad = [n for n, ok in RESULTS if not ok]
 print(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} passed" + (" — ALL PASS" if not bad else ""))

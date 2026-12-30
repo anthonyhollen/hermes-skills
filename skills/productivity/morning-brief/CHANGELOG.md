@@ -3,6 +3,41 @@
 Per-tune-up provenance. Older per-bug history lives in `references/pitfalls-log.md`
 (31 entries relocated from SKILL.md) and `references/session-fixes.md`.
 
+## 1.15.0 — 2026-12-30 (story cards, and a model picks the stories)
+
+The reader: summaries were spent on uninteresting articles, busy mornings were capped at 8,
+the brief was a wall of text, and they open a link less than 5% of the time.
+
+- **A model judges each story** (`editor.py`): its type, how much this reader wants it (0-3)
+  and its section. Keywords now only decide who gets judged. Opinion, legal, policy,
+  entertainment, deals, how-to, personal and "other" pieces are left out
+  (`interests.json` `skip_types`). On blind labels of 228 delivered stories those types held
+  24 of 27 dislikes and 3 of 39 likes; not yet re-measured with the Pi's model.
+- **Camera, EV and PC gaming feeds** reach the judge without a keyword match. "EV" used to
+  count only beside another topic, so an EV story could never get in on its own.
+- **Block words apply to headlines only.** Matching the body dropped 12 of 161 stories on
+  26 Dec.
+- **Ranking:** outlets covering the story, then fit, then the old score. Tellings of one event
+  that the repeat check groups pool their outlet counts. A roundup needs one point more fit.
+- **No fixed slots** (was 3 must-read + 5 maybe): up to 15 stories, at most 5 per section and
+  4 per outlet. Only the last 48 h are considered.
+- **One card per story** (`cards.py`, `send_brief.py`), grouped by section: linked headline,
+  2-3 short facts, source. Each card is its own message, so 👍/👎 still names one story. The
+  last card's footer counts what was skipped.
+- **Card writer:** one call per shown story. A line with a number that isn't in the article
+  is dropped; with no usable reply the card carries the article's opening sentences.
+- **Repeat check** now runs before the picking (history 110 stories, 60 candidates: every
+  story that could be shown). Only checked stories are shown when it succeeds.
+- **Judge down:** up to 8 keyword picks and a warning on the last card.
+- **Cluster lead:** a telling from the last 48 h leads over an older one.
+- **Roundups:** "podcast" / "newsletter" mark one only as an episode or issue title, not in any
+  headline that says the word.
+- **Triage:** `articles_summarized.json` `verdicts` lists every candidate's type, fit and section
+  (in the file, not the run log: headlines there can read as errors to the upgrade monitor).
+- **Config:** `reader_profile` and `skip_types` in `interests.json`; topics "Nvidia", "RTX".
+- Removed: `classify`, must-read/maybe, the two-summary prompts, the three send-time dedup
+  passes (now one, `dedup_stories`). Manifest `section` is now the card section.
+
 ## 1.14.1 — 2026-12-30 (Simon Willison removed)
 
 The reader asked for the feed to go. Ratings to 26 Dec: 14 rated, 8 👍 (posts about new

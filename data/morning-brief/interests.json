@@ -18,6 +18,8 @@
     "mirrorless camera",
     "EV",
     "Nvidia GPU",
+    "Nvidia",
+    "RTX",
     "PC gaming",
     "MiniMax",
     "automation",
@@ -62,5 +64,16 @@
     "Musk vs Altman",
     "Elon Musk OpenAI trial",
     "OpenAI lawsuit"
+  ],
+  "reader_profile": "Wants concrete news: new AI models and major AI product launches, AI price and benchmark numbers, AI agents, Apple products and software, Fujifilm and mirrorless cameras, electric cars, PC gaming hardware and GPUs. Not interested in opinion pieces, lawsuits, politics, quotes from personal blogs, shopping deals, how-to guides, film or TV.",
+  "skip_types": [
+    "opinion",
+    "legal",
+    "policy",
+    "entertainment",
+    "deal",
+    "howto",
+    "personal",
+    "other"
   ]
 }

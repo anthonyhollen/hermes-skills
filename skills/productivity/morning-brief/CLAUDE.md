@@ -14,7 +14,7 @@ the command line and communicate only through those files.
 
 ```
 fetch_rss.py  →  articles.json  →  summarize.py  →  articles_summarized.json  →  send_brief.py  →  Discord
-                                   (repeat check: same_event.py → classify again)
+                                   (editor.py judge → same_event.py repeats → pick → cards.py)
 ```
 
 ## Layout
@@ -34,15 +34,18 @@ morning-brief/                         ← this skill dir (code + docs)
     ├── excerpt.py      — SHARED: feed-footer stripping and whole-sentence excerpts
     ├── topic_signals.py — model launches / price news → the reader's topic names
     ├── same_event.py   — Stage 2's one-call repeat check against today and the last 7 days
-    ├── fetch_rss.py    — Stage 1: fetch → match interests → score → dedupe → classify (+ writes feed_health.json)
-    ├── summarize.py    — Stage 2: LLM summaries via Hermes’ configured model (must-read 3-5 sent, maybe 2 sent)
-    ├── send_brief.py   — Stage 3: backstop dedup → format → POST to Discord → record seen (+ surfaces dead feeds)
+    ├── fetch_rss.py    — Stage 1: fetch → match interests → score → dedupe → shortlist (+ writes feed_health.json)
+    ├── editor.py       — Stage 2: the judge's prompt and reply, the picking rules, the skipped count
+    ├── cards.py        — Stage 2: the card writer's prompt and reply, the number check, the sections
+    ├── summarize.py    — Stage 2: judge → repeat check → pick → cards, via Hermes’ configured model
+    ├── send_brief.py   — Stage 3: backstop dedup → one card per story → POST → record seen (+ dead feeds)
+    ├── probe_feed.py   — on-demand tool: would this feed contribute?
     ├── feedback.py     — reader ratings: reaction sync, the preference model, briefs/ manifests, CLI
     ├── feed_doctor.py  — on-demand tool: find LLM-suggested + live-probed replacements for dead/zero-yield feeds
     └── test_morning_brief.py — offline regression suite (temp HOME; run with /usr/bin/python3)
 
 ~/.hermes/morning-brief/               ← RUNTIME DATA dir (separate from code; only interests.json is in git)
-├── interests.json                     ← topics[] + block_keywords[]  (hand-edited config; repo: data/morning-brief/interests.json)
+├── interests.json                     ← topics, block_keywords, reader_profile, skip_types (hand-edited; repo: data/morning-brief/)
 ├── articles.json                      ← Stage 1 output
 ├── articles_summarized.json           ← Stage 2 output
 ├── feed_health.json                   ← per-feed {consecutive_failures, last_ok, …} (auto-managed)
@@ -75,52 +78,67 @@ seen. Use `--dry-run` when iterating; the wrapper's `--dry-run` passes it to bot
 Articles are plain dicts passed stage to stage via JSON. Fields accrete:
 
 - Stage 1 (`fetch_feed`): `title, url, content` (tags stripped, then HTML entities decoded — feeds double-encode `&amp;nbsp;`; capped 2000 chars), `source, tier, published` (ISO str). `_extract_articles` returns `(articles, usable)` — `usable` is the count of entries ≥ `MIN_CONTENT_CHARS` measured BEFORE `MAX_ENTRIES_PER_FEED`, so feed health describes the feed and not our cap.
-- Stage 1 (`annotate_story_tokens` → `match_articles` → `deduplicate` → `classify`): adds `_story` (boilerplate-stripped lede words), `_story_deep` (the same for the first 1,000 chars), `_score, _interest_kw_count, _topics` (the matched topic names), `_pref, _pref_why` (only when a rating changed the score), `_sources, _num_sources, _cluster_size, _twins, _chained, _category`. `articles.json` also carries `held_retellings` (re-tellings held back today, recorded by send_brief) and `pool` (every deduplicated candidate, for Stage 2 to choose from again).
-- Stage 2: may replace the picks (repeat check: `_event` groups + `classify`), adds `page_text` (short feed ledes) and `summary`, passes `held_retellings` through and writes `event_repeats` (recorded by send_brief as chained entries).
+- Stage 1 (`annotate_story_tokens` → `match_articles` → `deduplicate` → `shortlist`): adds `_group` (the feeds.py category), `_story` (boilerplate-stripped lede words), `_story_deep` (the same for the first 1,000 chars), `_score, _interest_kw_count, _families, _topics`, `_roundup`, `_pref, _pref_why` (only when a rating changed the score), `_sources, _num_sources, _cluster_size, _twins, _chained`. `articles.json` carries `candidates` (the shortlist), `reader` (topics, profile, skip list, rated headlines — everything the judge is told), `held_retellings` and `repeat_check`.
+- Stage 2: `editor.label` adds `_type, _fit, _section`; the repeat check adds `_event`; chosen stories get `page_text` (short feed text), `headline`, `facts`, `summary` (headline + facts, what the repeat check remembers) and `extractive` when the writer gave nothing usable. `articles_summarized.json` carries `stories` (in brief order), `skipped`, `skipped_line`, `editor` (`ok` / `partial` / `failed`), `held_retellings`, `event_repeats` and `verdicts` (one row per candidate, for triage only).
 - Underscore-prefixed keys are internal pipeline state; none reach Discord or the LLM prompt. `published` is an **ISO string**, not a struct_time.
 
-## Scoring & classification (in code)
+## Shortlist, judge and picking (in code)
 
-`score = min(families, 3) × tier_mult × recency_mult` (× 0.5 for a roundup / newsletter /
-guide / minor post — `_ROUNDUP_RE` on the title, `_ROUNDUP_LEDE_RE` on the lede, `_GUIDE_RE`, `_MINOR_RE`), computed inline in
-`fetch_rss.match_articles` (`score_article` is a REPL-only copy — changing it changes nothing):
-- **Filters, in order:** seen (any identity hash) → block keyword → freshness (older than
-  `MAX_ARTICLE_AGE_DAYS = 7` or undated → dropped; recency is only a multiplier, Pitfall 18) →
-  teaser (`content < MIN_CONTENT_CHARS` = 200) → **promo** (`_PROMO_RE` on the title —
-  dropped, counted as skipped) → keyword pass (plus `signal_topics`) → **hold-back** (below).
+Keywords decide who gets judged; the judge decides what each story is; code picks.
+
+**Stage 1 (`fetch_rss`).** `score = (min(families, 3) or 0.5) × tier_mult × recency_mult`, × 0.5 for
+a roundup / newsletter / guide / minor post (`_ROUNDUP_RE`, `_ROUNDUP_LEDE_RE`, `_GUIDE_RE`,
+`_MINOR_RE`; also sets `_roundup`), computed inline in `match_articles` (`score_article` is a
+REPL-only copy).
+- **Filters, in order:** seen (any identity hash) → block keyword **in the headline** → older
+  than `MAX_ARTICLE_AGE_DAYS = 7` or undated → teaser (`content < MIN_CONTENT_CHARS` = 200) →
+  promo (`_PROMO_RE` on the title) → topic match, or a specialist feed (`SPECIALIST_GROUPS`:
+  cameras, ev, gaming, gpu) → hold-back (below).
 - **Before matching**, `enrich_teasers` swaps a fresh TechCrunch / Wired / Fuji Rumors teaser
   for the article page's text (≤30 pages, inside what's left of the fetch budget).
-- **Topic families** (`TOPIC_FAMILIES`): synonyms count once — LLM / language model / frontier
-  model…, OpenAI / ChatGPT / GPT-6…, AI agent / agentic / automation, … `_interest_kw_count`
-  is the FAMILY count (used by the score cap and must-read eligibility); `_topics` keeps the
-  raw topics for feedback.py. Areas for the diversity rule: `NON_AI_FAMILIES` (apple, camera,
-  ev, GPU, gaming), everything else "ai".
-- Keyword matching is word-boundary regex (`\bEV\b`), plural-tolerant for topics
-  (`\bLLMs?\b`) and exact for `block_keywords` (`compile_keyword_patterns(..., allow_plural=False)`).
-- **Broad-keyword scoping (A4):** `BROAD_KEYWORDS = {"EV", "Grok", "Sora"}` count only when a specific topic also matched.
+- **Topic families** (`TOPIC_FAMILIES`): synonyms count once. `_topics` keeps the raw topics
+  for feedback.py. Matching is word-boundary regex, plural-tolerant for topics, exact for
+  `block_keywords`. `BROAD_KEYWORDS = {"Grok", "Sora"}` count only beside a specific topic.
 - `TIER_MULT = {A:3, B:2, C:1}`; recency: `<24h → 3×, <48h → 2×, else 1×`.
-- **Reader ratings** (`feedback.Model.preference`, passed in as `prefs`): `_score ×= mult`
-  (×0.5–×1.8) right after scoring (so after the hold-back) and before clustering, so it
-  also picks the cluster representative. No ratings →
-  `prefs is None` → the pass is skipped entirely. `_pref < PREF_MUST_READ_FLOOR` (0.7)
-  blocks must-read. The reactions are synced on a thread started before `fetch_all_feeds`
-  (`SYNC_BUDGET_SECONDS` 20, joined before matching); late/failed → the saved ratings.
-- **Ranking is deterministic** — `_rank_key` = (score, `_num_sources`, keywords, tier, published, url, source, title). Ties used to fall to `as_completed` order, i.e. network timing.
-- **Outlet bonus** (in `deduplicate`, once `_num_sources` is known): `_score ×= 1 + min(0.5, 0.25 × (outlets − 1))`.
-- **Must-read:** `(num_sources≥2 AND kw≥2) OR kw≥3`, published ≤ `MUST_READ_MAX_AGE_HOURS` (48),
-  score before ratings ≥ `MUST_READ_MIN_SCORE` (10), not a roundup, and a **C-tier** article
-  only with `num_sources≥2`. Up to 3 slots; fewer when fewer qualify (the rest compete for maybe).
-- **Maybe:** the rest by rank, ≤ `MAX_PER_SOURCE_MAYBE` (2) per **outlet** (`outlet_key`, so The
-  Verge + The Verge AI share; `MAX_PER_OUTLET_MAYBE` sets reddit.com to 1), and ≤
-  `MAYBE_MAX_PER_AREA` (3) single-area stories of one area while another area's story scores ≥
-  `MAYBE_OTHER_AREA_MIN` (7). 5 slots.
-- **Selection walks the whole ranked pool** and skips a same-story twin of anything already picked, so dedup never leaves a slot empty (it used to cut to 3 + 5 first and let send_brief remove twins: 4 of 12 briefs went out short).
-- `num_sources` = distinct **outlets** among cluster members that match the representative directly (not via a chain, not promotional — `_PROMO_RE`), clamped to the distinct feed names.
+- **Reader ratings** (`feedback.Model.preference`): `_score ×= mult` (×0.5–×1.8) before
+  clustering, so they also pick the cluster representative. Reactions are synced on a thread
+  (`SYNC_BUDGET_SECONDS` 20); late or failed → the saved ratings.
+- **`_rank_key`** = (score, `_num_sources`, keywords, tier, published, url, source, title) —
+  deterministic. Outlet bonus: `_score ×= 1 + min(0.5, 0.25 × (outlets − 1))`.
+- `num_sources` = distinct **outlets** among cluster members that match the representative
+  directly (not via a chain, not promotional). A cluster is led by a member ≤48 h old if it
+  has one, then by `_rank_key`.
+- **`shortlist`:** stories whose lead is ≤ `CANDIDATE_MAX_AGE_HOURS` (48) old:
+  up to 100 with a topic match, plus without one up to 12 camera, 12 EV and 18 gaming / GPU
+  stories, ≤6 per feed. Most-covered first.
+
+**Stage 2 (`editor`).**
+- **Judge:** batches of 45 in parallel. Reply is `{"C1": [type, fit 0-3, section]}`. A failed
+  batch loses only its own stories.
+- **`label`:** an unjudged story is shown only on a strong keyword signal (2 outlets or 2
+  families), or any topic match when the whole check failed (`status = "failed"`, then at
+  most `FAILED_MAX` 8 and no repeat call).
+- **`eligible`:** type not in `skip_types`, and `fit_of ≥ MIN_FIT` (2). `fit_of` takes a point
+  off a `_roundup` and off `_pref < PREF_STRONG_DISLIKE` (0.7).
+- **Ranking:** `(outlets, fit_of, _rank_key)`.
+- **Repeat check, then pick:** `check_pool` (up to 60: every story that could be shown, with 3
+  spares per section and outlet) goes to `same_event.find_repeats`. When the check succeeds
+  only its survivors can be shown, and `merge_events` pools the outlet counts of tellings of
+  one event before ranking again. A failed check picks from the unchecked ranking.
+- **`select`:** ≤ `MAX_STORIES` 15, ≤ `MAX_PER_SECTION` 5, ≤ `MAX_PER_OUTLET` 4, no same-story
+  twins, one per event. `brief_order` then groups by `cards.SECTIONS`.
+- The type definitions in `editor.TYPES` are the ones tested against the reader's ratings.
+  Re-measure before rewording them.
+
+**Cards (`cards`).** One call per chosen story, JSON `{"headline", "facts"}`. A fact with a
+number that isn't in the title, feed text, page text or source name is dropped (magnitudes
+compared as values: "$5 billion" is not "$5 million"; "about 11" may round 11.2). A bad headline
+falls back to the feed title; no usable fact falls back to the opening sentences.
 
 ## Same-story detection & dedup
 
 One predicate, `article_id.same_story` (fast form `same_story_f` on `story_features`), used by
-fetch_rss clustering + selection, send_brief's backstop, and the hold-back. The rules
+fetch_rss clustering, editor.select, send_brief's backstop, and the hold-back. The rules
 (constants and calibration notes in `article_id.py`):
 - same normalized url;
 - a **sequel veto**: equal-length headlines differing only in 1–2 identifiers (versions,
@@ -148,8 +166,7 @@ that match a direct twin (not the rep) become `rep["_chained"]`, recorded by ide
 path) that is not an aggregator / round-up / promo item, and never for an aggregator or
 round-up member, a member from the rep's own outlet, a sequel of the rep, or under a
 round-up rep. The
-send-time passes (`dedup_mr_vs_may` → `dedup_within_mr` → `dedup_within_may`) are a backstop
-and cannot drop anything fetch_rss clustered.
+send-time pass (`dedup_stories`) is a backstop for a hand-edited or stale input.
 
 **Hold-back** (`fetch_rss._hold_grade`, against ledger entries from the last 7 days + 6 h):
 a *re-telling* (url, title > 0.55, or content ≥ 0.35) is held while eligible and itself
@@ -176,22 +193,19 @@ names) aren't distinguished.
   `chat_completions` → POST `{base_url}/chat/completions` (inline `<think>…</think>` is stripped).
   `call_model` retries empty/errored AND malformed-but-200 responses (`_extract_chat` is `.get`-defensive
   so an error envelope / empty `choices` yields `""`; `call_model` catches `RequestException` plus
-  `ValueError/KeyError/IndexError` — Pitfall 25); on final failure `summarize_article`
-  emits a sentence-boundary **extractive** fallback flagged `summary_is_extractive` (shown as-is by
-  `send_brief.py::get_summary`, which also shows an excerpt in place of a content-echo —
-  "Summary unavailable" only when there is no text).
-- **Repeat check** (`same_event.reselect`, called from `summarize.main`): one extra call with
-  its own 45 s slice of the 150 s step budget, thinking off, JSON mode (`EXTRA` is dropped on
-  a 400). Any failure keeps fetch_rss's picks. It reads `briefs/<date>.json` (`title`,
-  `gist`). Keep its answer's `new` field: without it the model matched an Opus launch to an
-  earlier safety post. Change the prompt only with a replay over past briefs.
-  `send_brief.py::get_summary` also strips `<think>` defensively.
+  `ValueError/KeyError/IndexError` — Pitfall 25); on final failure the story gets
+  `summarize.extractive_card` (the feed title and the article's opening sentences).
+- **Repeat check** (`same_event.find_repeats`, called from `summarize.main`): one call with its
+  own 45 s slice of the step budget, thinking off, JSON mode (`EXTRA` is dropped on a 400). It
+  reads `briefs/<date>.json` (`title`, `gist`), up to 110 past stories against 60 of today's.
+  Keep its answer's `new` field: without it the model matched an Opus launch to an earlier
+  safety post. Change the prompt only with a replay over past briefs.
 - **Discord** Bot API v10, posts to channel `1499972245437550602` as multiple messages. `post_message`
   retries transient errors (429 honoring `Retry-After`, 5xx, network) up to `POST_RETRIES=4` and caps
-  content to the 2000-char limit (`_cap_summary` + a final truncate). `send_messages` posts every message
+  content to the 2000-char limit (a final truncate). `send_messages` posts every message
   with `fatal=False`: on the first failure it stops, records exactly the articles that landed (each built
-  message carries its articles), then exits 1 — unless only the footer / health line was lost (exit 0 with a
-  `[WARN]`). On an empty day a lost header or placeholder is a failure too. Twins are recorded only when every
+  message carries its articles), then exits 1 — unless only the health line was lost (exit 0). On an empty
+  day the single "no stories" message failing is a failure too. Twins are recorded only when every
   article-carrying message landed (cluster twins: those of each delivered article). Every POST carries a
   per-message Discord `nonce` + `enforce_nonce`, identical across its retries and unique per run, so a
   retried POST that Discord had already accepted can't double-post. `save_seen_articles` and `update_feed_health`
@@ -215,60 +229,43 @@ names) aren't distinguished.
   (optional model-name override); `HERMES_HOME` (wrapper's Hermes root, default `~/.hermes`).
 - **Step budgets** (each step bounds itself below its wrapper timeout — a SIGKILL lands before the step
   writes, so an overrun destroys the brief or, in send, delivers it and loses the ledger): fetch
-  `FETCH_BUDGET_SECONDS` 100 / 120, summarize `STEP_BUDGET_SECONDS` 150 / 200, send `SEND_BUDGET_SECONDS`
+  `FETCH_BUDGET_SECONDS` 100 / 120, summarize `STEP_BUDGET_SECONDS` 150 / 200 (inside it: judge 50,
+  repeat check 45, pages, then the cards), send `SEND_BUDGET_SECONDS`
   195 / 240; wrapper 30 s lock wait + steps, capped to 600 − 20 s.
 - **Model creds** come from Hermes’ resolved runtime (the active provider's token, credential pool, and fallbacks — deepseek-flash as of 2026-09) — no model API key lives in this skill. **Discord secrets** for `send_brief.py` resolve from env first, then `~/.hermes/.env`: `DISCORD_BOT_TOKEN`, `DISCORD_BRIEF_CHANNEL_ID` (or `DISCORD_HOME_CHANNEL`).
 - Python libs: `feedparser`, `requests` (no requirements.txt — assumed present in the hermes env). `bounded_http.py` touches urllib3 internals (`resp.raw.stream(..., decode_content=False)`, the socket behind `resp.raw`) — if urllib3 is upgraded, re-run the drip/header-stall probes in `references/performance-notes.md`.
 
 ## Discord formatting rules (load-bearing — easy to regress)
 
-The exact message sequence (relocated from SKILL.md 2026-09-14 — `build_messages()` is the
-single source of truth, and `--dry-run` prints it verbatim):
+`build_messages()` is the single source of truth, and `--dry-run` prints it.
 
 ```
-1  ## 🤖 Morning brief  |  dd-MMM-yyyy
-2  ### Must-read news                    (or "*No must-read stories today.*")
-   • **[Headline](<URL>)**
-     Full summary                        ← ONE MESSAGE PER must-read article
-   ⠀                                     ← blank-row glyph, after the LAST must-read only
-3  ### Maybe relevant                    (header on the FIRST message only; "*Nothing to show today.*" if empty)
-   • **[Headline](<URL>)**
-     2-sentence summary                  ← ONE MESSAGE PER maybe article (since 1.11 — a
-                                           👍/👎 reaction must name exactly one article)
-   ⠀                                     ← after the LAST maybe only
-4  __X articles scanned · N must-read · M maybe · D matched & dropped · Y skipped · rate with 👍 👎__
-5  🩺 _Feed health: …_                   ← only when a feed is down / yields nothing usable
+1..N  one message per story, each with ONE embed card:
+      content   "## ☀️ Wed 30 Dec · 12 stories"        ← first message only
+      title     "🤖 AI models"                          ← first card of a section only
+      color     the section's colour
+      desc      **[Headline](url)**
+                • fact
+                • fact
+                -# Source
+      footer    "9 skipped: 3 opinion · … · 2 more didn’t fit"   ← last card only
+N+1   🩺 _Feed health: …_                              ← only when a feed is down
 ```
+An empty day is one content-only message with the same skipped line.
 
-- **Lengths are UTF-16 units, not code points** (`_dlen`): that is how Discord counts, and an
-  emoji-dense 1,852-char message is 3,652 units. Every limit check and every summary budget
-  goes through it, and a summary's budget is derived from the ACTUAL rendered headline length
-  (a flat 1500-char cap produced a 2010-char message for a 217-char title + 280-char URL).
-- **`build_messages()` is the only assembler.** `send_messages` and `dry_run` both consume it,
-  and it returns `(label, content, articles)` — the article list is what lets a partial send
-  record exactly what was delivered.
-
-- Links MUST be `**[title](<url>)**` — the **angle brackets** are what actually suppress
-  link-preview unfurling. The payload uses `embeds:[]` + `flags:4` (SUPPRESS_EMBEDS); the old
-  `unfurl_links`/`disable_web_page_preview` keys were Slack/Telegram params Discord ignores.
-- **Untrusted-content sanitization (security, don't regress):** titles/summaries are feed- and
-  LLM-sourced, and some feeds (Reddit self-posts, HN) have user-submitted titles. So: every POST
-  sends `allowed_mentions:{"parse":[]}` (blocks @everyone/@here/role pings server-side);
-  `format_headline` runs `html.unescape` → whitespace-collapse → escapes `_TITLE_META`
-  (`\ ` `` ` `` `* _ [ ] < >`) so a crafted title can't inject a masked link or forge lines (parens
-  are intentionally NOT escaped — escaping `[ ]` already prevents a link label from forming, and it
-  keeps legit parenthetical titles clean); `_defang_untrusted` breaks `](` / `://` / `@everyone`
-  in summaries with a zero-width space. The `<url>` in the wrapper is added by the function, not
-  from the title, so unfurl-suppression is preserved.
-- Bullets are `•`, never `-`. Sections are separated by a **blank-row glyph** — a line holding
-  only `⠀` (U+2800), via the `SECTION_SEP = "\n⠀"` constant. Plain blank lines collapse and `---`
-  renders as a heavy `<hr>`; U+2800 survives trimming and reads as an empty row.
-- `format_headline()` already bolds; do NOT re-wrap its output in `**` (causes `****`).
-- Every article is its own message (maybe-relevant was chunked 2/message until 1.11; don't
-  re-chunk — `send_messages` records each article message's id in `briefs/<date>.json` and a
-  reaction on a 2-article message can't say which one it rates). The `### Maybe relevant`
-  header appears **exactly once** (first message only), likewise `### Must-read news` —
-  messages 2+ start with a bare `•` bullet (Pitfall 9).
+- **One card per message** (a 👍/👎 reaction must name one story): `send_messages` records each
+  message's id in `briefs/<date>.json`.
+- **No `flags: 4`:** SUPPRESS_EMBEDS would hide the cards. A link inside an embed never
+  unfurls, so `format_headline(bracket=False)` writes `(url)` without `<>`.
+- **Lengths are UTF-16 units** (`_dlen`). A card is far below Discord's limits (title ≤140
+  chars, three facts ≤240 each); the description is still cut at 4096.
+- **`build_messages()` is the only assembler.** It returns `(label, payload, articles)`; the
+  article list is what lets a partial send record exactly what was delivered.
+- **Untrusted-content sanitization (security, don't regress):** headlines, facts and source
+  names are model or feed text. Every POST sends `allowed_mentions:{"parse":[]}`.
+  `format_headline` escapes Markdown (plus `~ |` on cards) and defangs a card headline;
+  `card_line` keeps paired `**bold**` only, escapes the rest, and `_defang_untrusted` breaks
+  `](`, `://` and `@everyone` with a zero-width space and collapses newlines.
 - `cron` job MUST use `--deliver local` — `send_brief.py` posts to Discord itself; `deliver=discord:…` double-posts.
 - **`_safe_url` sanitizes the LINK, not just the title.** Both come from the same untrusted
   feed item; a `>` in the URL used to close the angle bracket and turn the rest of the line
@@ -284,10 +281,14 @@ single source of truth, and `--dry-run` prints it verbatim):
 ## When editing
 
 - Adding/removing feeds → `feeds.py` only; tiers drive scoring, keep them honest. `fetch_feed` sends a **browser User-Agent** (a bot UA gets 403'd by Cloudflare on several feeds) and **retries transient failures** (network/429/5xx, not 403/404). Per-feed outcomes are tracked in `feed_health.json`; a feed is "dead" after 3 straight failed runs, surfaced in the brief by `send_brief.py`. Run `feed_doctor.py` to get verified replacement candidates. Probe new feeds before adding (full content ≥200 chars or the paywall guard zeroes them); SG mainstream feeds are teaser-only.
-- Changing scoring/classification → `fetch_rss.py` (`match_articles` computes the score; `classify`, `_rank_key`, `_must_read_eligible`). Tunables at the top: `BROAD_KEYWORDS` (A4), `MAX_PER_SOURCE_MAYBE` (B2), `_PROMO_RE`, the `HOLD_BACK_*` constants. Same-story thresholds live in `article_id.py` — change them only after re-running the pair scan over a full captured fetch, and add the case to `test_morning_brief.py`.
-- Changing the model/provider → do it in Hermes (`hermes model` / `config.yaml`), NOT here; `summarize.py` follows automatically. Changing summary length/prompt → `summarize.py` (`MAX_TOKENS`: must-read 2000, maybe 1500 — reasoning tokens count against this, so don’t set it too low or the visible text gets squeezed out).
+- Changing what reaches the judge → `fetch_rss.py` (`match_articles`, `shortlist` and the
+  tunables above `shortlist`'s callers). Changing what gets shown → `editor.py` (`TYPES`,
+  `SKIP_TYPES`, caps). The reader's own words → `interests.json` `reader_profile` / `skip_types`.
+  Same-story thresholds live in `article_id.py` — change them only after re-running the pair
+  scan over a full captured fetch, and add the case to `test_morning_brief.py`.
+- Changing the model/provider → do it in Hermes (`hermes model` / `config.yaml`), NOT here; `summarize.py` follows automatically. Changing card length or prompt → `cards.py` (`WRITER_SYSTEM`; keep `MAX_TOKENS` generous — reasoning tokens count against it).
 - Changing Discord output → `send_brief.py`; always verify with `--dry-run` first.
-- Tuning throughput → `MAX_WORKERS` (`fetch_rss.py`; raised to `len(FEEDS)` at runtime so all feeds fetch in ONE wave — two waves doubled the worst case past the step timeout) and `CONCURRENT_LIMIT` (`summarize.py`, 8 = max articles/run so all summaries issue in one wave). See `references/performance-notes.md`.
+- Tuning throughput → `MAX_WORKERS` (`fetch_rss.py`; raised to `len(FEEDS)` at runtime so all feeds fetch in ONE wave — two waves doubled the worst case past the step timeout) and `CONCURRENT_LIMIT` (`summarize.py`, 8 card calls at a time, so 15 stories take two waves). See `references/performance-notes.md`.
 - **Changing any timeout → check it against its step budget**, and the budget against the wrapper's `STEP_TIMEOUT`: fetch 100/120, summarize 150/200, send 195/240, sum 560 < the 600s watchdog. A step killed by the watchdog dies *before* writing, so an unbounded call doesn't slow the brief, it destroys it. All HTTP goes through `bounded_http.py`; do not add a bare `requests.get/post` on a pipeline path.
 - **The ledger contract:** `send_brief` writes it, `fetch_rss` reads it, `article_id` defines identity, and each entry keeps the LEGACY `hash` so a rollback still reads it. Entries carry `hashes, ts, title, source, url, story, story_deep, slots` and optionally `ttl_days` (`DEDUPED_TWIN_TTL_DAYS` 3 for a send-time twin; cluster twins and held re-tellings get `MAX_AGE_DAYS`; a pre-1.10 twin — `ttl_days` but no `story` — is read as `MAX_AGE_DAYS`; a `"kind": "chained"`
 entry has `ttl_days` (`CHAINED_TTL_DAYS` 3) and no `story`/`slots` by design, keeps its ttl, and

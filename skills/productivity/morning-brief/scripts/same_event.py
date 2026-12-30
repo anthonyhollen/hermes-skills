@@ -4,9 +4,9 @@ Word overlap can't see that "An AI couldn't beat humans at StarCraft, so it deci
 and "OpenAI model was caught stealing a human's work" are one story: 17 of the 23 repeats in
 30 days of briefs were invisible to article_id.same_story. So the model Hermes already uses
 reads the headlines once, against each other and against the past week's briefs, and
-fetch_rss.classify then chooses again without the repeats.
+editor.select then picks without the repeats.
 
-Never costs the brief: any failure keeps fetch_rss's picks. MB_SAME_EVENT=0 turns it off.
+Never costs the brief: any failure leaves the ranking as it was. MB_SAME_EVENT=0 turns it off.
 """
 
 import json
@@ -16,12 +16,11 @@ import sys
 from datetime import datetime, timedelta
 
 import feedback
-import fetch_rss
 from excerpt import strip_footer
 
 HISTORY_DAYS   = 7
-MAX_HISTORY    = 60          # newest delivered stories
-MAX_CANDIDATES = 30          # today's picks plus the next best
+MAX_HISTORY    = 110         # newest delivered stories (a week of up to 15 a day)
+MAX_CANDIDATES = 60          # today's stories: all the brief could be picked from
 MIN_SUSPECT    = 4           # hiding more than this AND over 70% is a garbled answer
 LEDE_CHARS     = 240
 BUDGET_SECONDS = 45          # its own slice of summarize's 150 s step budget
@@ -145,68 +144,42 @@ def group(links: list, n: int):
     return told, events
 
 
-def _key(art: dict) -> tuple:
-    return (art.get("url"), art.get("title"))
-
-
-def reselect(data: dict, call, now: datetime = None):
-    """{"must_read", "maybe_relevant", "event_repeats"} chosen without the repeats, or None
-    to keep what fetch_rss chose. `call(system, user)` returns the model's reply."""
+def find_repeats(ranked: list, call, enabled: bool = True, now: datetime = None):
+    """(ranked without the already-told stories, the already-told ones), or None when no
+    check was made. The best MAX_CANDIDATES are compared with each other and with the last
+    week; same-day tellings of one event are tagged `_event`, so only one gets picked.
+    `call(system, user)` returns the model's reply."""
     # "repeat_check": false in interests.json (fetch_rss passes it on), or MB_SAME_EVENT=0.
-    if data.get("repeat_check") is False or os.environ.get("MB_SAME_EVENT", "1").strip() == "0":
+    if not enabled or os.environ.get("MB_SAME_EVENT", "1").strip() == "0":
         print("[SAME-EVENT] off")
         return None
-    pool = [a for a in data.get("pool") or [] if isinstance(a, dict)]
-    chosen = list(data.get("must_read") or []) + list(data.get("maybe_relevant") or [])
-    if not pool or not chosen:
-        return None
-    ranked = sorted(pool, key=fetch_rss._rank_key, reverse=True)
-    picked_keys = {_key(a) for a in chosen}
-    extra = [a for a in ranked if _key(a) not in picked_keys]
-    wanted = picked_keys | {_key(a) for a in extra[:max(0, MAX_CANDIDATES - len(picked_keys))]}
-    candidates = [a for a in ranked if _key(a) in wanted]
+    candidates = ranked[:MAX_CANDIDATES]
     hist = history(now)
-    if len(candidates) + len(hist) < 2:
+    if not candidates or len(candidates) + len(hist) < 2:
         return None
     links = parse(call(SYSTEM_PROMPT, build_prompt(hist, candidates)), len(candidates), len(hist))
     if links is None:
-        print("[SAME-EVENT] no usable answer — keeping the picks", file=sys.stderr)
+        print("[SAME-EVENT] no usable answer — keeping the ranking", file=sys.stderr)
         return None
     told, events = group(links, len(candidates))
     # Everything that would be hidden: told before, plus all but one of each same-day group.
     hidden = len(told) + len(events) - len(set(events.values()))
     if hidden > max(MIN_SUSPECT, 0.7 * len(candidates)):
         print(f"[SAME-EVENT] {hidden} of {len(candidates)} called repeats — not believable, "
-              f"keeping the picks", file=sys.stderr)
+              f"keeping the ranking", file=sys.stderr)
         return None
     print(f"[SAME-EVENT] judged {len(candidates)} candidates against {len(hist)} sent: "
           f"{len(told)} already told, {len(set(events.values()))} same-day group(s)")
-    if not told and not events:
-        return None
     for i, kind, j, why in links:
         other = hist[j] if kind == "P" else candidates[j]
         print(f"[SAME-EVENT]   '{str(candidates[i].get('title'))[:60]}' = "
               f"{kind}{j + 1} '{str(other.get('title'))[:60]}' ({why})")
 
-    told_keys = {_key(candidates[i]) for i in told}
-    event_of = {_key(candidates[i]): n for i, n in events.items()}
-    again = []
-    for a in pool:
-        if _key(a) in told_keys:
-            continue
-        a.pop("_category", None)
-        if _key(a) in event_of:
-            a["_event"] = event_of[_key(a)]
-        again.append(a)
-    must_read, maybe_rel = fetch_rss.classify(again)
-    if not must_read and not maybe_rel:
-        print("[SAME-EVENT] nothing would be left — keeping the picks", file=sys.stderr)
+    told_ids = {id(candidates[i]) for i in told}
+    remaining = [a for a in ranked if id(a) not in told_ids]
+    if not remaining:
+        print("[SAME-EVENT] nothing would be left — keeping the ranking", file=sys.stderr)
         return None
-
-    shown = must_read + maybe_rel
-    shown_keys = {_key(a) for a in shown}
-    shown_events = {a["_event"] for a in shown if "_event" in a}
-    repeats = [candidates[i] for i in sorted(told)]
-    repeats += [a for a in again if a.get("_event") in shown_events and _key(a) not in shown_keys]
-    return {"must_read": must_read, "maybe_relevant": maybe_rel,
-            "event_repeats": [{k: a.get(k) for k in ("title", "url", "source")} for a in repeats]}
+    for i, n in events.items():
+        candidates[i]["_event"] = n
+    return remaining, [candidates[i] for i in sorted(told)]

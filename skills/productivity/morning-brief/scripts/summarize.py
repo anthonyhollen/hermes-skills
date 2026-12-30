@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Step 2: Generate LLM summaries for matched articles.
+Step 2: pick today's stories and write their cards.
 
-Provider-agnostic: this script summarizes with **whatever model Hermes Agent is
-currently configured to use** — it reads `model.default` from `~/.hermes/config.yaml`
-and resolves the live provider/base_url/api_key/api_mode via Hermes'
-`resolve_runtime_provider()`. There is no hardcoded provider. When you switch
-models/providers (e.g. `hermes model`), this script follows on the next run with
-no code change.
+  1. editor.judge      — the model labels every shortlisted story: type, fit, section
+  2. same_event        — one call drops stories already told, groups same-day retellings
+  3. editor.select     — code picks: unwanted types out, ranked by outlets then fit, capped
+  4. write_card        — headline + 2-3 facts per story, from the article's own text
+
+Provider-agnostic: this script uses **whatever model Hermes Agent is currently configured
+to use** — it reads `model.default` from `~/.hermes/config.yaml` and resolves the live
+provider/base_url/api_key/api_mode via Hermes' `resolve_runtime_provider()`. There is no
+hardcoded provider. When you switch models/providers (e.g. `hermes model`), this script
+follows on the next run with no code change.
 
 Input:  ~/.hermes/morning-brief/articles.json
 Output: ~/.hermes/morning-brief/articles_summarized.json
-
-Must-read     -> 3-5 sentence summary
-Maybe relevant -> exactly 2 sentence summary
 
 Transport: uses only `requests` (the cron interpreter /usr/bin/python3 has no
 openai/anthropic SDK). Two wire formats are supported, selected by api_mode:
@@ -34,11 +35,12 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from article_id import AGGREGATOR_SOURCES   # noqa: E402
+import cards     # noqa: E402
+import editor    # noqa: E402
 from bounded_http import (TooLarge, read_bounded,   # noqa: E402
                           request_bounded)
-from excerpt import excerpt, sentences as _sentences, strip_footer   # noqa: E402
+from excerpt import sentences as _sentences, strip_footer   # noqa: E402
 from page_text import fetch_pages   # noqa: E402
-from topic_signals import PRICE_TOPICS, RELEASE_TOPICS   # noqa: E402
 try:        # the repeat check is optional: a broken module must never cost the brief
     import same_event  # noqa: E402
 except Exception as _e:                         # noqa: BLE001
@@ -53,11 +55,10 @@ OUTPUT_FILE = os.path.join(BASE_DIR, "articles_summarized.json")
 # These import cleanly under /usr/bin/python3 (they do NOT require the openai SDK).
 HERMES_AGENT_DIR = os.path.expanduser("~/.hermes/hermes-agent")
 
-CONCURRENT_LIMIT = 8           # = max articles per run (3 must-read + 5 maybe), so
-                               # all summaries issue in a single concurrent wave
+CONCURRENT_LIMIT = 8           # card calls in flight (up to 15 stories: two waves)
 REQUEST_TIMEOUT  = 45          # per-socket read timeout for one POST
 CONNECT_TIMEOUT  = 10          # separate connect timeout (a dead host fails fast)
-# Hard wall-clock budget for ALL summarization, enforced inside the retry loop.
+# Hard wall-clock budget for ALL model calls, enforced inside the retry loop.
 #
 # Without it the retry arithmetic overran the wrapper's 200s step timeout: with the
 # original 60s read timeout, 3 attempts budgeted 184.5s, and a provider that 400s
@@ -65,35 +66,19 @@ CONNECT_TIMEOUT  = 10          # separate connect timeout (a dead host fails fas
 # 8-article run. REQUEST_TIMEOUT is 45s now, but the budget is what guarantees it.
 # Because the step is SIGKILLed *before* it writes anything, blowing the budget doesn't
 # degrade the brief — it destroys it. With the deadline, a hung provider instead falls
-# through to extractive summaries and the brief still ships. bounded_http extends the
-# same deadline over the request phase AND the body read, where a dripping provider hides.
-STEP_BUDGET_SECONDS = 150      # < STEP_TIMEOUT["summarize.py"] (200s) with margin to write
-MAX_TOKENS = {                 # must cover reasoning tokens + the visible summary
-    # deepseek-flash began spending ~1,000-1,550 hidden reasoning tokens per summary around
-    # 2026-09-27; at 1,500 a newsletter hit finish_reason=length with 0 visible chars
-    # (probed on the Pi: content 0 / reasoning 1,500; at 4,000 it finished with 455
-    # chars). Unused max_tokens is not billed, so the headroom is free.
-    "must_read":      4000,
-    "maybe_relevant": 4000,
-}
-# How much article text to send per task type. The stored `content` is already capped
-# at 2000 chars by fetch_rss, so the old `content[:3000]` slice was a no-op that only
-# looked like a limit. A 2-sentence summary needs far less source text than a 3-5
-# sentence one. (Trim the prompt slice, never the stored field — `content` also feeds
-# scoring, the paywall guard and the extractive fallback.)
-PROMPT_CONTENT_CHARS = {
-    "must_read":      2000,
-    "maybe_relevant": 1200,
-}
-
+# through to keyword picks and extractive cards and the brief still ships. bounded_http
+# extends the same deadline over the request phase AND the body read, where a dripping
+# provider hides.
+STEP_BUDGET_SECONDS  = 150     # < STEP_TIMEOUT["summarize.py"] (200s) with margin to write
+JUDGE_BUDGET_SECONDS = 50      # its slice: the repeat check (45) and the cards need the rest
 # Retry an empty/failed summary call before giving up (#1). Today's "Summary
 # unavailable" came from an intermittent empty model response — a single retry
 # recovers it. Permanent rejections (handled inside call_model) are not looped.
 SUMMARY_RETRIES         = 2     # extra attempts after the first
 SUMMARY_BACKOFF_SECONDS = 1.5   # linear backoff between attempts
-# A feed lede shorter than this leaves the model nothing to do but repeat it ("Summary
-# unavailable"), so a chosen article's text is read from its page first (1.14).
-SHORT_TEXT_CHARS    = 700
+# A chosen story with less feed text than this has its article page read first: the card's
+# facts come from the article, and most feeds send only the opening.
+SHORT_TEXT_CHARS    = 1500
 PAGE_BUDGET_SECONDS = 15
 
 # Inline reasoning wrapper emitted by some chat_completions models (stripped from
@@ -427,13 +412,13 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 1:
-                    print("[WARN] summary call abandoned mid-downgrade: step budget "
+                    print("[WARN] model call abandoned mid-downgrade: step budget "
                           "exhausted", file=sys.stderr)
                     return ""
                 used = dict(_FEAT)
                 resp = _post(min(REQUEST_TIMEOUT, remaining))
             if resp.status_code >= 400 and not _is_retryable(resp.status_code):
-                print(f"[WARN] summary call rejected (HTTP {resp.status_code}, not "
+                print(f"[WARN] model call rejected (HTTP {resp.status_code}, not "
                       f"retryable): {resp.text[:200]}", file=sys.stderr)
                 return ""
             if resp.status_code == 429:
@@ -451,7 +436,7 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
             last_err = "empty response"
         except TooLarge as e:
             # Permanent for this response — retrying re-downloads the same oversize body.
-            print(f"[WARN] summary response rejected: {e}", file=sys.stderr)
+            print(f"[WARN] model response rejected: {e}", file=sys.stderr)
             return ""
         except requests.RequestException as e:
             last_err = f"{type(e).__name__}: {e}"
@@ -465,18 +450,15 @@ def call_model(runtime: dict, system_prompt: str, user_prompt: str, max_tokens: 
         if attempt < SUMMARY_RETRIES:
             time.sleep(min(SUMMARY_BACKOFF_SECONDS * (attempt + 1),
                            max(0.0, deadline - time.monotonic())))
-    print(f"[WARN] summary call failed after {SUMMARY_RETRIES + 1} attempts: {last_err}",
+    print(f"[WARN] model call failed after {SUMMARY_RETRIES + 1} attempts: {last_err}",
           file=sys.stderr)
     return ""
 
 
-_extractive_fallback = excerpt     # whole-sentence extract when the model gives nothing (#3)
-
-
-# The model sees only the RSS lede; on a short one it narrates its own input ("…though the
-# provided excerpt did not include a launch date", PetaPixel must-read, 2026-09-26). Tell
-# it not to, and trim what still does. Deliberately NOT a higher content floor: breaking
-# items often have short ledes (Techmeme ~300 chars).
+# On a short lede the model narrates its own input ("…though the provided excerpt did not
+# include a launch date", PetaPixel, 2026-09-26). The writer prompt forbids it, and this
+# trims what still does. Deliberately NOT a higher content floor: breaking items often have
+# short ledes (Techmeme ~300 chars).
 #
 # The trim is narrow on purpose — it fires only on a reference to the model's INPUT
 # ("the provided excerpt", "the given text") in the same sentence as an absence verb
@@ -484,8 +466,6 @@ _extractive_fallback = excerpt     # whole-sentence extract when the model gives
 # and "the text provided to regulators" are news. It does not split after abbreviations
 # ("U.S.", "Dr.", "2."), so a sentence ENDING in one is joined to the next — if that next
 # one is meta, both go (rare: the prompt forbids meta). It never empties a summary.
-_NO_META_RULE = ("Summarize only what the text says; never mention the excerpt, the "
-                 "provided text or content, or what it does not include.")
 # Requires an input qualifier: a bare "the excerpt" is too often the news itself
 # ("Penguin shared the excerpt with reviewers but did not include the ending").
 _META_INPUT_RE = re.compile(
@@ -528,12 +508,12 @@ def article_text(article: dict) -> str:
 
 
 def read_short_pages(articles: list) -> None:
-    """Set `page_text` on chosen articles whose feed text is too short to summarise."""
+    """Set `page_text` on chosen stories whose feed text is too short to write a card from."""
     short = [a for a in articles if len(a.get("content", "") or "") < SHORT_TEXT_CHARS
              and a.get("source") not in AGGREGATOR_SOURCES and "reddit.com" not in (a.get("url") or "")]
     if not short:
         return
-    texts = fetch_pages([a.get("url", "") for a in short], PAGE_BUDGET_SECONDS)
+    texts = fetch_pages([a.get("url", "") for a in short], PAGE_BUDGET_SECONDS, cards.WRITER_CHARS)
     for a in short:
         if len(texts.get(a.get("url"), "")) > len(a.get("content", "") or ""):
             a["page_text"] = texts[a["url"]]
@@ -541,72 +521,95 @@ def read_short_pages(articles: list) -> None:
           f"with short feed text")
 
 
-def check_repeats(data: dict, runtime: dict):
-    """same_event.reselect with its own slice of the step budget; None keeps the picks."""
+def _sliced(runtime: dict, seconds: float, max_tokens: int, extra: dict):
+    """A call(system, user) that runs inside its own slice of the step budget. Returns
+    (call, restore); call restore() when the slice is over."""
     step_deadline = _DEADLINE[0]
+    _DEADLINE[0] = min(step_deadline, time.monotonic() + seconds)
 
-    def ask(system_prompt: str, user_prompt: str) -> str:
-        _DEADLINE[0] = min(step_deadline, time.monotonic() + same_event.BUDGET_SECONDS)
-        try:
-            return call_model(runtime, system_prompt, user_prompt, same_event.MAX_TOKENS,
-                              extra=same_event.EXTRA)
-        finally:
-            _DEADLINE[0] = step_deadline
+    def call(system_prompt: str, user_prompt: str) -> str:
+        return call_model(runtime, system_prompt, user_prompt, max_tokens, extra=extra)
+
+    def restore():
+        _DEADLINE[0] = step_deadline
+    return call, restore
+
+
+def run_judge(candidates: list, reader: dict, runtime: dict) -> dict:
+    call, restore = _sliced(runtime, JUDGE_BUDGET_SECONDS, editor.MAX_TOKENS, editor.EXTRA)
     try:
-        return same_event.reselect(data, ask) if same_event else None
+        return editor.judge(candidates, reader, call)
+    except Exception as e:                      # noqa: BLE001 — keyword picks instead
+        print(f"[WARN] judge failed ({type(e).__name__}: {e})", file=sys.stderr)
+        return {}
+    finally:
+        restore()
+
+
+def check_repeats(ranked: list, enabled: bool, runtime: dict):
+    """same_event.find_repeats with its own slice of the step budget; None keeps the ranking."""
+    if not same_event:
+        return None
+    call, restore = _sliced(runtime, same_event.BUDGET_SECONDS, same_event.MAX_TOKENS,
+                            same_event.EXTRA)
+    try:
+        return same_event.find_repeats(ranked, call, enabled)
     except Exception as e:                      # noqa: BLE001 — never costs the brief
         print(f"[WARN] repeat check failed ({type(e).__name__}: {e})", file=sys.stderr)
         return None
+    finally:
+        restore()
 
 
-def summarize_article(article: dict, runtime: dict) -> dict:
-    """Summarize one article with the active model. Returns the updated dict."""
-    category = article.get("_category", "maybe_relevant")
-    content  = article_text(article)
-    title    = article.get("title", "")
-    source   = article.get("source", "")
+def extractive_card(article: dict) -> dict:
+    """The feed's title and the article's opening sentences: the card when the writer can't."""
+    article["headline"] = article.get("title", "")
+    article["facts"] = cards.fallback_facts(article_text(article))
+    article["extractive"] = True
+    article["summary"] = " ".join(article["facts"])
+    return article
 
-    if category == "must_read":
-        system_prompt = (
-            "You are a news summarizer. Write a clear, factual 3-5 sentence summary "
-            "of the article below. Include key facts, numbers, dates, and implications. "
-            "Do not start with 'This article'. Do not add a title or label. "
-            + _NO_META_RULE
-        )
-    else:
-        system_prompt = (
-            "You are a news summarizer. Write exactly 2 sentences summarizing this article. "
-            "Be concise and factual. Include key facts and implications. "
-            "Do not start with 'This article'. " + _NO_META_RULE
-        )
-    if set(article.get("_topics") or []) & set(RELEASE_TOPICS + PRICE_TOPICS):
-        system_prompt += " Include any prices and benchmark figures the text gives."
-    # The URL is deliberately NOT sent: the model never refers to it (it is told to
-    # produce prose only, and the link is rendered by send_brief from the stored
-    # field), so it was ~144 chars of dead weight in every prompt.
+
+def write_card(article: dict, runtime: dict) -> dict:
+    """Headline and 2-3 facts for one story, from its own text. Returns the updated dict."""
+    title   = article.get("title", "")
+    content = article_text(article)
+    # The URL is deliberately NOT sent: the model never refers to it (the link is rendered
+    # by send_brief from the stored field), so it would be dead weight in every prompt.
     user_prompt = (
         f"Article title: {title}\n"
-        f"Source: {source}\n"
-        f"Article content:\n{content[:PROMPT_CONTENT_CHARS.get(category, 1200)]}"
+        f"Source: {article.get('source', '')}\n"
+        f"Article text:\n{content[:cards.WRITER_CHARS]}"
     )
-
     try:
-        summary = call_model(runtime, system_prompt, user_prompt, MAX_TOKENS.get(category, 1500))
-    except Exception as e:
+        card = cards.parse_card(call_model(runtime, cards.WRITER_SYSTEM, user_prompt,
+                                           cards.MAX_TOKENS, extra=cards.EXTRA))
+    except Exception as e:                      # noqa: BLE001
         print(f"[WARN] LLM failed for '{title[:60]}...': {e}", file=sys.stderr)
-        summary = ""
+        card = None
+    if not card:
+        return extractive_card(article)
 
-    summary = _drop_meta_sentences(summary)
-    if summary:
-        article["summary"] = summary
-    else:
-        # Model couldn't summarize: show a clean extract (#3) rather than nothing. Flag
-        # it so send_brief displays it as-is. The placeholder is only for no text at all.
-        article["summary"] = _extractive_fallback(content, category)
-        article["summary_is_extractive"] = bool(article["summary"])
-        if not article["summary"]:
-            article["summary"] = "Summary unavailable — article may be paywalled."
-
+    # Everything a number may be checked against: the title and all the article text we hold.
+    evidence = " ".join(str(article.get(k) or "")
+                        for k in ("title", "content", "page_text", "source"))
+    headline, facts = card
+    if not headline or cards.unsupported_numbers(headline, evidence):
+        headline = title
+    kept = []
+    for fact in facts:
+        fact = _drop_meta_sentences(fact)
+        missing = cards.unsupported_numbers(fact, evidence)
+        if missing:
+            print(f"[CHECK] dropped a line with number(s) {', '.join(missing)} not in the "
+                  f"article: '{title[:60]}'")
+        elif not _is_meta(fact):
+            kept.append(fact)
+    if not kept:
+        kept = cards.fallback_facts(content)
+        article["extractive"] = True
+    article["headline"], article["facts"] = headline, kept
+    article["summary"] = f"{headline}. " + " ".join(kept)   # what the repeat check remembers
     return article
 
 
@@ -619,7 +622,7 @@ async def summarize_all(articles: list, runtime: dict) -> list:
     async def gated(art):
         async with semaphore:
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(executor, summarize_article, art, runtime)
+            return await loop.run_in_executor(executor, write_card, art, runtime)
 
     try:
         return await asyncio.gather(*[gated(a) for a in articles], return_exceptions=True)
@@ -651,61 +654,71 @@ async def main():
         print(f"[ERROR] {INPUT_FILE} is not valid JSON ({e}) — a partial/corrupt write.",
               file=sys.stderr)
         sys.exit(1)
-    must_read = data.get("must_read", [])
-    maybe_rel = data.get("maybe_relevant", [])
-    matched_and_dropped = data.get("matched_and_dropped", 0)
-    event_repeats = []
-    again = check_repeats(data, runtime)
-    if again:
-        matched_and_dropped += (len(must_read) + len(maybe_rel)
-                                - len(again["must_read"]) - len(again["maybe_relevant"]))
-        must_read, maybe_rel = again["must_read"], again["maybe_relevant"]
-        event_repeats = again["event_repeats"]
+    if not isinstance(data, dict) or "candidates" not in data:
+        print(f"[ERROR] {INPUT_FILE} has no candidate list (written by an older fetch_rss.py?)",
+              file=sys.stderr)
+        sys.exit(1)
+    candidates = [c for c in data.get("candidates") or [] if isinstance(c, dict)]
+    reader = data.get("reader") if isinstance(data.get("reader"), dict) else {}
+
+    print(f"Judging {len(candidates)} shortlisted stories...")
+    verdicts = run_judge(candidates, reader, runtime) if candidates else {}
+    status = editor.label(candidates, verdicts) if candidates else "ok"
+    if status != "ok":
+        print(f"[WARN] model check {status}: {len(verdicts)} of {len(candidates)} judged",
+              file=sys.stderr)
+    ranked = editor.eligible(candidates, reader)
+    print(f"{len(ranked)} of {len(candidates)} pass the editor")
+
+    pool, told = ranked, []
+    # With the judge down the provider is most likely down: don't spend 45 s finding out.
+    if status != "failed" and same_event:
+        checked = check_repeats(editor.check_pool(ranked, same_event.MAX_CANDIDATES),
+                                data.get("repeat_check") is not False, runtime)
+        if checked:                         # only checked stories may be shown
+            survivors, told = checked
+            pool = editor.merge_events(survivors)
+    stories = editor.select(pool, editor.FAILED_MAX if status == "failed"
+                            else editor.MAX_STORIES)
+    shown_events = {a["_event"] for a in stories if "_event" in a}
+    retold = [a for a in pool if a.get("_event") in shown_events
+              and not any(a is b for b in stories)]
+    skipped = editor.skipped_counts(candidates, stories,
+                                    [a for a in ranked
+                                     if not any(a is b for b in told + retold)],
+                                    reader)
+    # Every candidate's verdict, for "why wasn't X in the brief?". Kept in the output file,
+    # not the run log: headlines there ("Apple denied …") read as errors to the monitor.
+    verdicts_kept = [{"title": a.get("title"), "source": a.get("source"), "type": a.get("_type"),
+                      "fit": a.get("_fit"), "fit_after_penalties": editor.fit_of(a),
+                      "section": a.get("_section"), "shown": any(a is b for b in stories)}
+                     for a in candidates]
+    event_repeats = [{k: a.get(k) for k in ("title", "url", "source")} for a in told + retold]
+    stories = editor.brief_order(stories)
+
     try:
-        read_short_pages(must_read + maybe_rel)
+        read_short_pages(stories)
     except Exception as e:                      # noqa: BLE001 — extra text is optional
         print(f"[WARN] article pages skipped ({type(e).__name__}: {e})", file=sys.stderr)
-    print(f"Must-read articles to summarize: {len(must_read)}")
-    print(f"Maybe-relevant articles to summarize: {len(maybe_rel)}")
 
-    all_articles = must_read + maybe_rel
-
-    print(f"\nCalling LLM (concurrent limit: {CONCURRENT_LIMIT})...")
-    results = await summarize_all(all_articles, runtime)
-
-    processed_mr, processed_may = [], []
-    for i, r in enumerate(results):
-        if isinstance(r, Exception):
-            print(f"[WARN] Exception for article {i}: {r}", file=sys.stderr)
-            art = all_articles[i]
-            # Route this through the SAME extractive fallback as an ordinary model
-            # failure. The old raw `content[:200]` slice was never flagged
-            # summary_is_extractive, so send_brief's echo-detector recognised it as a
-            # copy of the content and replaced it with "Summary unavailable" — the
-            # reader got nothing, while the intended path gives a readable excerpt.
-            # (`or ""` because a null content would make the slice a TypeError here,
-            # crashing main() before the output file is written.)
-            art_content = article_text(art)
-            art["summary"] = _extractive_fallback(
-                art_content, art.get("_category", "maybe_relevant"))
-            art["summary_is_extractive"] = True
-            if not art["summary"]:
-                art["summary"] = "Summary unavailable — article may be paywalled."
-                art["summary_is_extractive"] = False
-            r = art
-        if i < len(must_read):
-            processed_mr.append(r)
-        else:
-            processed_may.append(r)
+    print(f"\nWriting {len(stories)} cards (concurrent limit: {CONCURRENT_LIMIT})...")
+    results = await summarize_all(stories, runtime)
+    written = []
+    for art, r in zip(stories, results):
+        if isinstance(r, BaseException):
+            print(f"[WARN] card failed for '{str(art.get('title'))[:60]}': {r}", file=sys.stderr)
+            r = extractive_card(art)
+        written.append(r)
 
     out = {
-        "total_scanned":       data.get("total_scanned", 0),
-        "skipped":             data.get("skipped", 0),
-        "matched_and_dropped": matched_and_dropped,
-        "must_read":           processed_mr,
-        "maybe_relevant":      processed_may,
-        "held_retellings":     data.get("held_retellings", []),   # passed through to send_brief
-        "event_repeats":       event_repeats,   # dropped by the repeat check; send_brief records them
+        "total_scanned":   data.get("total_scanned", 0),
+        "stories":         written,
+        "skipped":         skipped,         # what the editor left out, by type
+        "skipped_line":    editor.skipped_line(skipped),     # …as send_brief prints it
+        "editor":          status,          # "ok" | "partial" | "failed"
+        "held_retellings": data.get("held_retellings", []),   # passed through to send_brief
+        "event_repeats":   event_repeats,   # dropped by the repeat check; send_brief records them
+        "verdicts":        verdicts_kept,   # one row per candidate; nothing downstream reads it
     }
 
     # Atomic write (temp + fsync + os.replace). A plain open("w") truncates first and
@@ -720,8 +733,7 @@ async def main():
     os.replace(tmp, OUTPUT_FILE)
 
     print(f"\n✓ Saved to {OUTPUT_FILE}")
-    print(f"  {len(processed_mr)} must-read summarized")
-    print(f"  {len(processed_may)} maybe-relevant summarized")
+    print(f"  {len(written)} cards — {editor.skipped_line(skipped) or 'nothing skipped'}")
 
 
 if __name__ == "__main__":

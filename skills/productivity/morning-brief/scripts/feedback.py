@@ -12,14 +12,15 @@ No reaction = neutral: the article adds no evidence either way.
 Flow
   send_brief.send_messages → record_brief(): after delivery, writes briefs/<date>.json —
       one entry per DELIVERED article message (its Discord message id + the features below).
-      Each article is its own message (maybe-relevant is no longer chunked) so a reaction
-      names exactly one article.
+      Each story is its own message, so a reaction names exactly one article.
   fetch_rss.main → sync_reactions(): lists the channel's messages since the oldest brief
       message in the last COLLECT_DAYS (1–2 GETs; each message carries its reaction counts)
       and reconciles feedback.json — a removed reaction removes the rating. Runs on a thread
       beside the feed fetch, so it costs no wall time; any failure keeps the stored ratings.
   fetch_rss.match_articles → preference(): `_score *= mult`, before clustering, so a liked
-      outlet also tends to lead its cluster; mult < PREF_MUST_READ_FLOOR can't be must-read.
+      outlet also tends to lead its cluster. editor.py takes one point off the fit of a story
+      with mult < PREF_STRONG_DISLIKE, and fetch_rss.reader_hints shows the judge recently
+      rated headlines.
 
 The model (all ratings, each weighted w = 0.5 ** (age_days / HALF_LIFE_DAYS)):
   affinity(feature) = Σ rating·w / (SHRINK_K + Σ w)      — in (-1, 1); unrated articles
@@ -65,7 +66,7 @@ COLLECT_DAYS       = 7      # reactions are re-read for this many days; older ra
 MANIFEST_KEEP_DAYS = 30
 RATING_KEEP_DAYS   = 365    # at a 45-day half-life a year-old rating weighs ~0.4%
 SYNC_BUDGET_SECONDS = 20    # runs beside the ~20 s feed fetch (FETCH_BUDGET_SECONDS = 100)
-SYNC_MAX_PAGES     = 5      # 100 messages a page; the channel gets ~15/day
+SYNC_MAX_PAGES     = 5      # 100 messages a page; the channel gets up to ~17/day
 SYNC_MAX_BYTES     = 4 * 1024 * 1024
 
 HALF_LIFE_DAYS = 45
@@ -74,7 +75,7 @@ W_OUTLET, W_TOPIC, W_TERM, W_STORY = 0.8, 0.6, 0.4, 0.4
 CONF_K         = 3.0        # evidence scaling: 1 rating → 25% strength, 9 → 75%
 STORY_DAYS     = 14         # follow-ups only matter while the story is live
 MULT_MIN, MULT_MAX   = 0.5, 1.8
-PREF_MUST_READ_FLOOR = 0.7  # a strongly disliked article may still be a maybe, not a must-read
+PREF_STRONG_DISLIKE = 0.7   # below this, editor.py marks the story's fit down by one
 
 _EMOJI_MODIFIERS = re.compile("[\uFE0F\U0001F3FB-\U0001F3FF]")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -155,7 +156,7 @@ def _manifest_path(date: str) -> str:
 
 
 def record_brief(delivered: list, channel_id: str, now: datetime = None) -> int:
-    """Record the article messages that reached Discord, for reaction sync. Returns the
+    """Record the story messages that reached Discord, for reaction sync. Returns the
     number recorded. `delivered` is [(message_id, section, article)]. A same-day re-run
     appends to that day's manifest (numbering continues)."""
     now = now or datetime.now()
@@ -458,7 +459,7 @@ def _cmd_show() -> None:
     m = Model(ratings)
     print(f"{len(ratings)} rating(s): {m.n[1]} 👍 · {m.n[-1]} 👎 "
           f"(half-life {HALF_LIFE_DAYS}d; multiplier ×{MULT_MIN}–×{MULT_MAX}; "
-          f"must-read needs ≥ ×{PREF_MUST_READ_FLOOR})")
+          f"below ×{PREF_STRONG_DISLIKE} a story's fit is marked down)")
     for kind, label in (("outlet", "Outlets"), ("topic", "Topics"), ("term", "Title words")):
         rows = sorted(((a, k, m.evidence[(kd, k)]) for (kd, k), a in m.aff.items()
                        if kd == kind and abs(a) >= 0.05), reverse=True)

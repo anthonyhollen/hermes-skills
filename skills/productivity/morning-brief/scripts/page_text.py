@@ -131,7 +131,7 @@ class _Paragraphs:
                 self.start(name)
 
 
-def extract_text(markup: str) -> str:
+def extract_text(markup: str, limit: int = PAGE_TEXT_CHARS) -> str:
     """The story's paragraphs: the FIRST <article> with a story's worth of text (comments and
     cards are often articles too, further down). Every paragraph only when no <article> holds
     one (9to5Mac and Electrek use <article> for sidebar cards alone); otherwise "" and the
@@ -144,7 +144,7 @@ def extract_text(markup: str) -> str:
     else:
         paras = parser.loose
     # A subtitle is often printed twice (The Verge); once is enough.
-    return " ".join(dict.fromkeys(paras))[:PAGE_TEXT_CHARS].strip()
+    return " ".join(dict.fromkeys(paras))[:limit].strip()
 
 
 def _site(url: str) -> str:
@@ -166,7 +166,7 @@ def _site(url: str) -> str:
     return ".".join(labels[-2:])
 
 
-def fetch_page_text(url: str, deadline: float) -> str:
+def fetch_page_text(url: str, deadline: float, limit: int = PAGE_TEXT_CHARS) -> str:
     """The article text at `url`, or "" on any failure. Redirects stay on the same site."""
     site = _site(url)
     try:
@@ -188,19 +188,19 @@ def fetch_page_text(url: str, deadline: float) -> str:
                 resp.close()
                 return ""
             body = read_bounded(resp, deadline, PAGE_MAX_BYTES).content
-            text = extract_text(body.decode("utf-8", errors="replace"))
+            text = extract_text(body.decode("utf-8", errors="replace"), limit)
             return text if len(text) >= PAGE_MIN_CHARS else ""
     except (requests.RequestException, ValueError, UnicodeError, OSError):
         return ""
     return ""
 
 
-def fetch_pages(urls: list, budget_seconds: float) -> dict:
+def fetch_pages(urls: list, budget_seconds: float, limit: int = PAGE_TEXT_CHARS) -> dict:
     """{url: text} for the pages that answered within the budget."""
     urls = list(dict.fromkeys(u for u in urls if _site(u)))
     if not urls:
         return {}
     deadline = time.monotonic() + budget_seconds
     with ThreadPoolExecutor(max_workers=min(PAGE_WORKERS, len(urls))) as pool:
-        texts = pool.map(lambda u: (u, fetch_page_text(u, deadline)), urls)
+        texts = pool.map(lambda u: (u, fetch_page_text(u, deadline, limit)), urls)
         return {u: t for u, t in texts if t}

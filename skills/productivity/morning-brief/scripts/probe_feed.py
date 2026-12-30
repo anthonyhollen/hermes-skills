@@ -16,6 +16,11 @@ cannot see that; this script can.
 Usage:
   /usr/bin/python3 probe_feed.py https://example.com/feed
   /usr/bin/python3 probe_feed.py https://example.com/feed --tier B --label "My Feed"
+  /usr/bin/python3 probe_feed.py https://example.com/feed --category ev
+
+--category is the feeds.py category. Camera, EV, gaming and GPU feeds reach the brief
+without a topic match, so leaving it out under-reports them. It is filled in by itself for
+a URL already in feeds.py.
 
 Read-only: fetches over the network, writes nothing (no ledger, no feed_health, no articles).
 
@@ -33,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import fetch_rss as F
 from article_id import MIN_CONTENT_CHARS
+from feeds import FEEDS
 
 
 def main() -> int:
@@ -40,6 +46,7 @@ def main() -> int:
     ap.add_argument("url")
     ap.add_argument("--tier", default="C", choices=["A", "B", "C"])
     ap.add_argument("--label", default=None, help="feed name (defaults to the URL)")
+    ap.add_argument("--category", default=None, help="feeds.py category (e.g. ev, cameras, gaming)")
     ap.add_argument("--top", type=int, default=5, help="how many scored entries to print")
     a = ap.parse_args()
     name = a.label or a.url
@@ -65,6 +72,9 @@ def main() -> int:
         print("           guard zeroes them all. Re-adding the same URL reproduces this.")
         return 1
 
+    category = a.category or next((f[2] for f in FEEDS if f[1] == a.url), "")
+    for x in arts:
+        x["_group"] = category
     interests = F.load_interests()
     scored, too_old, held = F.match_articles(arts, interests, set())
     roundups = sum(1 for x in scored if x.get("_roundup"))
@@ -79,7 +89,8 @@ def main() -> int:
     if not scored:
         hint = (f" the newest entry is {age:.1f} days old - the publication probably moved;"
                 if age is not None and age > 7 else
-                " entries are recent, so this feed simply matches no interest topic;")
+                " entries are recent, so this feed simply matches no interest topic (a camera,\n"
+                "           EV or gaming feed needs --category to count);")
         print("  VERDICT: DEAD WEIGHT - 0 entries scored.")
         print(f"           {hint} find its successor or another source.")
         return 1

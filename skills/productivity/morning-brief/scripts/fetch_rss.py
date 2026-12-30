@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-Step 1: Fetch RSS feeds, match against user interests, deduplicate.
+Step 1: Fetch RSS feeds, shortlist by interest, deduplicate.
 Output: ~/.hermes/morning-brief/articles.json
 
 Features:
   - Recency boost: today=3×, yesterday=2×, older=1×
   - Feed authority weighting: A-tier=3×, B-tier=2×, C-tier=1×
   - Seen article tracking: skip articles featured within their retention window
-  - Broad-keyword scoping (A4): EV/Grok/Sora only count alongside a specific topic
+  - Broad-keyword scoping (A4): Grok/Sora only count alongside a specific topic
+  - Keywords only SHORTLIST (1.15): editor.py (in Step 2) judges and picks. The EV, camera
+    and gaming feeds reach the judge without a keyword match; block words apply to
+    headlines only
   - Same-story clustering (article_id.same_story): paraphrased coverage merges, so
     _num_sources reflects how many outlets ran the story
   - Hold-back: a re-telling of a story already shown (another outlet's copy) is not
     re-featured while still eligible; a weaker match is held for one run only
-  - Per-source diversity cap (B2): ≤2 maybe-relevant slots per source
-  - Selection walks the whole ranked pool, skipping same-story twins, so the
-    3 + 5 slots stay filled (send_brief's dedup is only a backstop)
   - Reader ratings (feedback.py): reactions on past briefs are synced beside the fetch
-    and turned into a per-article score multiplier (×0.5–×1.8)
+    and turned into a per-article score multiplier (×0.5–×1.8); recent liked and disliked
+    headlines also go to the judge as hints
   - Teaser-only feeds (TechCrunch, Wired, Fuji Rumors): fresh items take their text from
     the article page (page_text.py)
   - Model launches and price news match by shape, not wording (topic_signals.py)
@@ -29,6 +30,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -72,8 +74,8 @@ _FETCH_DEADLINE = [float("inf")]
 MAX_AGE_DAYS   = 7          # forget seen articles older than this
 # Hard freshness cutoff: articles older than this (or with no parseable date) are
 # excluded BEFORE scoring, so stale content can never be featured in must-read or
-# maybe-relevant. Recency is otherwise only a score multiplier, which is too weak
-# to keep a high-keyword 5-month-old post out of must-read.
+# the brief. Recency is otherwise only a score multiplier, which is too weak to keep a
+# high-keyword 5-month-old post out.
 MAX_ARTICLE_AGE_DAYS = 7
 
 # ── Fetch retry + feed-health tracking ─────────────────────────────────────────
@@ -122,7 +124,9 @@ TIER_MULT = {"A": 3, "B": 2, "C": 1}
 # at least one *specific* (non-broad) interest keyword also matches the article, i.e.
 # the article is about a core topic AND happens to be EV-flavoured. Strings must match
 # the topic spellings in interests.json exactly.
-BROAD_KEYWORDS = {"EV", "Grok", "Sora"}
+# "EV" left this set in 1.15: it was the only EV topic, so EV news never qualified (0 of 228
+# stories in 31 days). The judge now drops the stray mentions scoping used to guard against.
+BROAD_KEYWORDS = {"Grok", "Sora"}
 # "Grok" is a common verb on HN/Simon Willison ("grok the codebase") and "Sora" is a
 # Kingdom Hearts character on the gaming feeds — both only count alongside a specific
 # topic (an xAI/OpenAI release story will also match the vendor name or "LLM").
@@ -210,20 +214,27 @@ HOLD_BACK_RETELL_TITLE   = 0.55
 HOLD_BACK_RETELL_CONTENT = 0.35
 
 # ── Brief quality (1.12, 2026-09-28) ───────────────────────────────────────────
-# The Sep 28 brief (reader: "noticeably worse") made a 6-day-old CLI release note
-# must-read #2 at score 6.7 while four maybe items scored 12+, and filled maybe with a
-# $900-off deal, a Verge newsletter issue and two keyword-heavy Reddit posts. User's
-# choices: must-read must be FRESH and STRONG (fewer than 3 is fine); promos out;
-# newsletters/roundups demoted; keyword stuffing capped; one Reddit slot.
-MUST_READ_MAX_AGE_HOURS = 48     # a must-read is news from the last two days
-MUST_READ_MIN_SCORE     = 10.0   # e.g. fresh B-tier + 2 keywords (12) passes; 6.7 doesn't
-SCORE_KEYWORD_CAP       = 3      # keyword hits counted in the SCORE (eligibility uses all)
+# The Sep 28 brief (reader: "noticeably worse") led with a 6-day-old CLI release note.
+# User's choices: news must be FRESH; promos out; newsletters/roundups demoted; keyword
+# stuffing capped.
+CANDIDATE_MAX_AGE_HOURS = 48     # a brief is news from the last two days
+SCORE_KEYWORD_CAP       = 3      # keyword hits counted in the score
+NO_KEYWORD_WEIGHT       = 0.5    # a specialist-feed story with no keyword match
 ROUNDUP_MULT            = 0.5    # newsletter issues, daily/weekly roundups, podcast episodes
+
+# ── Shortlist for the judge (1.15) ─────────────────────────────────────────────
+# feeds.py category → shortlist bucket, for the feeds that need no keyword match.
+SPECIALIST_GROUPS     = {"cameras": "cameras", "ev": "ev", "gaming": "gaming", "gpu": "gaming"}
+SHORTLIST_KEYWORD_MAX = 100      # keyword-matched stories the judge sees
+SHORTLIST_SPECIALIST  = {"cameras": 12, "ev": 12, "gaming": 18}   # …plus, without a keyword
+SHORTLIST_PER_FEED    = 6        # of those, from any one feed
+HINT_TITLES           = 15       # recent liked / disliked headlines shown to the judge
 # Shapes of a roundup rather than a story. TITLE patterns are checked on the title only
 # ("…this week in the Apple vs. Epic case" / "said on his podcast" in a LEDE are news);
 # LEDE patterns only on the first 200 chars of the body.
 _ROUNDUP_RE = re.compile(
-    r"\binstaller no\.|\bnewsletter\b|\b9to5mac daily\b|\bovertime \d+|\bpodcast\b|"
+    r"\binstaller no\.|\b9to5mac daily\b|\bovertime \d+|[|–—-]\s*podcast\s*$|"
+    r"\b(?:podcast|newsletter)\b(?=\s*(?:[:|\])#]|\d|episode\b|issue\b))|"
     r"\bepisode \d+|\bweek in review\b|\bthis week in\b|\bweekly roundup\b|^the download\b|"
     r"\bmacrumors show\b", re.I)
 _ROUNDUP_LEDE_RE = re.compile(
@@ -238,9 +249,7 @@ _MINOR_RE = re.compile(
 TEASER_SOURCES = {"TechCrunch", "Wired", "Fuji Rumors"}
 TEASER_MAX_PAGES = 30
 TEASER_BUDGET_SECONDS = 15
-# Per-outlet maybe cap overrides (default MAX_PER_SOURCE_MAYBE).
-MAX_PER_OUTLET_MAYBE = {"reddit.com": 1}
-# Guides and listicles are demoted like roundups (evergreen buying guides took maybe slots:
+# Guides and listicles are demoted like roundups (evergreen buying guides took brief slots:
 # "Top 12 Fujifilm primes", "Best iPhone 18 Pro cases").
 _GUIDE_RE = re.compile(
     # A list count only at the start or after a colon/"these" — "iOS 27 Features" is a
@@ -266,13 +275,9 @@ TOPIC_FAMILIES = {
     "xai":     ["Grok", "xAI"],
     "cost":    ["affordable AI", "price performance"],
     "camera":  ["Fujifilm", "mirrorless camera"],
+    "nvidia":  ["Nvidia", "Nvidia GPU", "RTX"],
     "claude":  ["Claude", "Anthropic"],
 }
-# Interest AREAS for the maybe-section diversity rule. A family not listed is "ai".
-NON_AI_FAMILIES = {"apple": "apple", "camera": "camera", "ev": "ev", "nvidia gpu": "hardware",
-                   "pc gaming": "gaming"}
-MAYBE_MAX_PER_AREA  = 3     # at most this many maybe slots to stories only in ONE area…
-MAYBE_OTHER_AREA_MIN = 7.0  # …when a story from another area scores at least this
 OUTLET_BONUS_PER    = 0.25  # score × (1 + this per extra outlet), capped below
 OUTLET_BONUS_MAX    = 0.50
 
@@ -282,14 +287,6 @@ def topic_families(topics) -> set:
         for m in members:
             fam[m.lower()] = f
     return {fam.get(t.lower(), t.lower()) for t in topics}
-
-def article_areas(art: dict) -> set:
-    return {NON_AI_FAMILIES.get(f, "ai") for f in (art.get("_families") or [])}
-
-# ── Per-source diversity cap (B2) ──────────────────────────────────────────────
-# Cap how many maybe-relevant slots any single source can occupy, so one prolific
-# blog (e.g. Simon Willison filling 3 of 5 slots) can't crowd out variety.
-MAX_PER_SOURCE_MAYBE = 2
 
 # ── Interests ─────────────────────────────────────────────────────────────────
 
@@ -486,11 +483,11 @@ def fetch_all_feeds() -> tuple[list, dict]:
     _FETCH_DEADLINE[0] = time.monotonic() + FETCH_BUDGET_SECONDS
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(fetch_feed, name, url, tier): (name, url, tier)
+            executor.submit(fetch_feed, name, url, tier): (name, url, tier, category)
             for name, url, category, tier in FEEDS
         }
         for future in as_completed(futures):
-            f_name, f_url, f_tier = futures[future]
+            f_name, f_url, f_tier, category = futures[future]
             # fetch_feed only catches requests.RequestException, so anything else a
             # worker raises (a feedparser blow-up, MemoryError on a huge feed) used to
             # escape future.result() and abort the WHOLE run — update_feed_health would
@@ -509,6 +506,8 @@ def fetch_all_feeds() -> tuple[list, dict]:
                 print(f"  {name}: {len(articles)} articles ({usable} usable)")
             else:
                 print(f"  [DOWN] {name}: {status}", file=sys.stderr)
+            for a in articles:
+                a["_group"] = category       # feeds.py category (SPECIALIST_GROUPS)
             all_articles.extend(articles)
     return all_articles, statuses
 
@@ -521,7 +520,7 @@ def enrich_teasers(articles: list, statuses: dict, seen_hashes: set) -> int:
         if art.get("source") not in TEASER_SOURCES or len(art.get("content", "")) >= MIN_CONTENT_CHARS:
             continue
         pub = parse_published(art)
-        if pub is None or (now - pub).total_seconds() > MUST_READ_MAX_AGE_HOURS * 3600:
+        if pub is None or (now - pub).total_seconds() > CANDIDATE_MAX_AGE_HOURS * 3600:
             continue
         if _PROMO_RE.search(art["title"]) or seen_hashes.intersection(article_hashes(art)):
             continue
@@ -804,8 +803,9 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
 
         text = art["title"] + " " + art.get("content", "")
 
-        # Block keyword filter (word-boundary — see audit B3)
-        if any(pat.search(text) for _kw, pat in block_patterns):
+        # Block keyword filter (word-boundary — see audit B3). HEADLINE only since 1.15: a
+        # launch that mentions AWS or GitHub in passing was dropped (12 of 161 on 26 Dec).
+        if any(pat.search(art["title"]) for _kw, pat in block_patterns):
             continue
 
         # Promotions never appear (deals, giveaways, price drops — user's call, 1.12).
@@ -813,7 +813,7 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
             continue
 
         # Hard freshness cutoff: drop stale or undated articles before scoring, so
-        # a high-keyword months-old post can never reach must-read/maybe-relevant.
+        # a high-keyword months-old post can never reach the brief.
         published_dt = parse_published(art)
         if published_dt is None or (now - published_dt).total_seconds() / 86400 > MAX_ARTICLE_AGE_DAYS:
             too_old += 1
@@ -829,7 +829,7 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
         # AND re-parse the date — both already done above.)
         topics = matched_keywords(text, topic_patterns,
                                   signal_topics(art, interests.get("topics", [])))
-        if not topics:
+        if not topics and art.get("_group") not in SPECIALIST_GROUPS:
             continue
         # Count topic FAMILIES, not synonyms (see TOPIC_FAMILIES).
         families = topic_families(topics)
@@ -854,7 +854,8 @@ def match_articles(articles: list, interests: dict, seen_hashes: set,
 
         # Keyword hits are capped in the SCORE: a post that merely names many models
         # (Claude, GPT-6, LLM, OpenAI…) outranked real news on count alone.
-        art["_score"] = (min(kw_count, SCORE_KEYWORD_CAP) * TIER_MULT.get(art.get("tier", "C"), 1)
+        art["_score"] = ((min(kw_count, SCORE_KEYWORD_CAP) or NO_KEYWORD_WEIGHT)
+                         * TIER_MULT.get(art.get("tier", "C"), 1)
                          * recency_multiplier(published_dt))
         if _ROUNDUP_RE.search(art["title"]) or _GUIDE_RE.search(art["title"]) \
                 or _MINOR_RE.search(art["title"]) \
@@ -1009,12 +1010,21 @@ def deduplicate(articles: list) -> list:
     for i in range(len(articles)):
         groups.setdefault(find(i), []).append(i)
     clusters = []
+    now = datetime.now(timezone.utc)
+
+    def lead_key(a):
+        pub = parse_published(a)
+        recent = pub is not None and (now - pub).total_seconds() <= CANDIDATE_MAX_AGE_HOURS * 3600
+        return (recent, _rank_key(a))
+
     for idxs in sorted(groups.values()):
         members = [articles[i] for i in idxs]
         # Representative by the full deterministic ranking, not "first to arrive wins
         # ties": arrival order is as_completed order, i.e. network timing (30 shuffles of
         # one fetch gave 4 different line-ups at the lap-1 gate).
-        k = max(idxs, key=lambda i: _rank_key(articles[i]))
+        # A member from the last 48 h leads over an older one, however well the older one
+        # ranks: the lead's headline and text are what the card is written from.
+        k = max(idxs, key=lambda i: lead_key(articles[i]))
         clusters.append((articles[k], members, feats[k], {id(articles[i]): feats[i] for i in idxs}))
 
     deduped = []
@@ -1107,143 +1117,60 @@ def deduplicate(articles: list) -> list:
         deduped.append(rep)
     return deduped
 
-# ── Classify ───────────────────────────────────────────────────────────────────
-
-MUST_READ_SLOTS = 3
-MAYBE_SLOTS     = 5
+# ── Ranking and the judge's shortlist ──────────────────────────────────────────
 
 def _rank_key(art: dict) -> tuple:
     """Deterministic ranking: score, corroboration, keywords, tier, recency, url.
 
     The trailing keys matter: a 9.0 / 1-source / 3-keyword tie between four items was
     otherwise broken by list order, i.e. by which feed's HTTP response completed first
-    (as_completed), so the must-read line-up depended on network timing.
+    (as_completed), so the line-up depended on network timing.
     """
     # .get: deduplicate() ranks members BEFORE _num_sources exists (it sets it).
     return (art["_score"], art.get("_num_sources", 0), art.get("_interest_kw_count", 0),
             TIER_MULT.get(art.get("tier", "C"), 1), str(art.get("published") or ""),
             str(art.get("url") or ""), str(art.get("source") or ""), str(art.get("title") or ""))
 
-def _must_read_eligible(art: dict) -> bool:
-    """(≥2 distinct outlets AND ≥2 keywords) OR (≥3 keywords), published within
-    MUST_READ_MAX_AGE_HOURS with _score >= MUST_READ_MIN_SCORE, not a roundup — and a C-tier source
-    (r/LocalLLaMA) only when its cluster spans ≥2 outlets. feeds.py always said
-    C-tier "cannot reach must-read on its own"; classify() never checked, and two
-    Reddit posts took 2 of 3 must-read slots on 2026-09-26."""
-    num_sources = art["_num_sources"]
-    kw_count    = art.get("_interest_kw_count", 0)
-    if art.get("tier", "C") == "C" and num_sources < 2:
-        return False
-    # Reader ratings: something they've clearly disliked may still be a maybe, but it
-    # doesn't take one of the three must-read slots on keyword count alone.
-    if feedback and art.get("_pref", 1.0) < feedback.PREF_MUST_READ_FLOOR:
-        return False
-    # Fresh and strong (1.12): must-read is recent news of real weight, not whatever
-    # else happens to name three topics — fewer than 3 must-reads is fine.
-    pub = parse_published(art)
-    if pub is None or (datetime.now(timezone.utc) - pub).total_seconds() > MUST_READ_MAX_AGE_HOURS * 3600:
-        return False
-    # The floor is on the score BEFORE reader-preference scaling: ratings have their own
-    # must-read gate (PREF_MUST_READ_FLOOR); applying both made a mild 👎 (×0.83) act like
-    # a strong one on a 12-point story.
-    base = art.get("_score", 0) / (art.get("_pref") or 1.0)
-    if base < MUST_READ_MIN_SCORE or art.get("_roundup"):
-        return False
-    return (num_sources >= 2 and kw_count >= 2) or kw_count >= 3
+def shortlist(deduped: list, now: datetime = None) -> list:
+    """The stories the judge sees: the last two days' keyword matches, then the newest
+    stories from the specialist feeds that matched no keyword. Most-covered first."""
+    now = now or datetime.now(timezone.utc)
 
-def classify(articles: list) -> tuple[list, list]:
-    """Pick MUST_READ_SLOTS + MAYBE_SLOTS articles from the ranked pool.
+    def fresh(a):
+        pub = parse_published(a)
+        return pub is not None and (now - pub).total_seconds() <= CANDIDATE_MAX_AGE_HOURS * 3600
 
-    Walks the WHOLE ranked pool and skips any article that is the same story as one
-    already picked, so a twin costs nothing: the old code cut to 3 + 5 first and let
-    send_brief's dedup remove twins afterwards, which left 4 of 12 briefs short
-    (Sep 23: 5 of 8). send_brief still re-checks as a backstop.
-    """
-    ranked = sorted(articles, key=_rank_key, reverse=True)
-    picked = []
-    fcache = {}
-
-    def _f(a):
-        if id(a) not in fcache:
-            fcache[id(a)] = story_features(a)
-        return fcache[id(a)]
-
-    def _twin(art):
-        # `_event`: same_event.py judged these to be one story in different words.
-        event = art.get("_event")
-        if event is not None and any(p.get("_event") == event for p in picked):
-            return True
-        return any(same_story_f(_f(art), _f(p)) for p in picked)
-
-    must_read = []
-    for art in ranked:
-        if len(must_read) >= MUST_READ_SLOTS:
-            break
-        if _must_read_eligible(art) and not _twin(art):
-            art["_category"] = "must_read"
-            must_read.append(art)
-            picked.append(art)
-
-    # Articles that qualified for must-read but lost the cap stay in the maybe pool
-    # (ranked by score like everything else) rather than being discarded — discarding
-    # them once dropped an 18.0 / 6-keyword article while a 12.0 / 2-keyword one showed.
-    # Maybe-relevant: by score, ≤ MAX_PER_SOURCE_MAYBE per source (B2), no twins.
-    per_source: dict = {}
-    maybe_rel = []
-    per_area: dict = {}
-    # Diversity: a single-area story beyond MAYBE_MAX_PER_AREA only goes in if no story
-    # from another area clears MAYBE_OTHER_AREA_MIN — checked lazily below.
-    def _placeable(a):
-        o = outlet_key(a) or a["source"]
-        return per_source.get(o, 0) < MAX_PER_OUTLET_MAYBE.get(o, MAX_PER_SOURCE_MAYBE)
-
-    def _other_area_waiting(area):
-        # Only a story that could actually be PLACED counts — one blocked by its outlet
-        # cap would otherwise "wait" forever and leave the section short (lap-2 gate).
-        return any(not any(a is m for m in must_read + maybe_rel)
-                   and article_areas(a) and article_areas(a) != {area}
-                   and a.get("_score", 0) >= MAYBE_OTHER_AREA_MIN and not _twin(a)
-                   and _placeable(a)
-                   for a in ranked)
-    for art in ranked:
-        if len(maybe_rel) >= MAYBE_SLOTS:
-            break
-        if any(art is m for m in must_read):
+    ranked = sorted((a for a in deduped if fresh(a)),
+                    key=lambda a: (a.get("_num_sources", 1), _rank_key(a)), reverse=True)
+    picked = [a for a in ranked if a.get("_interest_kw_count", 0)][:SHORTLIST_KEYWORD_MAX]
+    room, per_feed = dict(SHORTLIST_SPECIALIST), Counter()
+    for a in ranked:
+        bucket = SPECIALIST_GROUPS.get(a.get("_group"))
+        if a.get("_interest_kw_count", 0) or not bucket or room.get(bucket, 0) <= 0 \
+                or per_feed[a.get("source")] >= SHORTLIST_PER_FEED:
             continue
-        areas = article_areas(art)
-        if len(areas) == 1:
-            (area,) = areas
-            if per_area.get(area, 0) >= MAYBE_MAX_PER_AREA and _other_area_waiting(area):
-                continue
-        # Per OUTLET (The Verge + The Verge AI are one), so one publisher can't take 4 of
-        # 5 slots through its two feeds.
-        src = outlet_key(art) or art["source"]
-        if per_source.get(src, 0) >= MAX_PER_OUTLET_MAYBE.get(src, MAX_PER_SOURCE_MAYBE) or _twin(art):
-            continue
-        per_source[src] = per_source.get(src, 0) + 1
-        for a_ in areas:
-            per_area[a_] = per_area.get(a_, 0) + 1
-        art["_category"] = "maybe_relevant"
-        maybe_rel.append(art)
-        picked.append(art)
+        room[bucket] -= 1
+        per_feed[a.get("source")] += 1
+        picked.append(a)
+    return picked
 
-    # Second pass: the area rule only REORDERS — if skipping single-area stories left
-    # slots empty (the other-area stories ran out or were outlet-capped), fill them now,
-    # still honouring the outlet cap and twins. One pass lost 1-2 slots (lap-3 gate).
-    for art in ranked:
-        if len(maybe_rel) >= MAYBE_SLOTS:
-            break
-        if any(art is m for m in must_read) or any(art is m for m in maybe_rel):
-            continue
-        if not _placeable(art) or _twin(art):
-            continue
-        src = outlet_key(art) or art["source"]
-        per_source[src] = per_source.get(src, 0) + 1
-        art["_category"] = "maybe_relevant"
-        maybe_rel.append(art)
-        picked.append(art)
-
-    return must_read, maybe_rel
+def reader_hints(interests: dict, ratings: dict = None) -> dict:
+    """What the judge is told about the reader: topics, the optional profile and skip list
+    from interests.json, and recently rated headlines."""
+    hints = {"topics": interests.get("topics", []),
+             "profile": interests.get("reader_profile"),
+             "skip_types": interests.get("skip_types"),
+             "liked": [], "disliked": []}
+    try:
+        rows = ratings if isinstance(ratings, dict) else feedback.load_ratings()
+        newest = sorted(rows.values(), key=lambda e: str(e.get("date") or ""), reverse=True)
+        for e in newest:
+            key = {1: "liked", -1: "disliked"}.get(e.get("rating"))
+            if key and len(hints[key]) < HINT_TITLES and e.get("title"):
+                hints[key].append(e["title"])
+    except Exception as e:                      # noqa: BLE001 — hints are optional
+        print(f"[WARN] no rating hints ({type(e).__name__}: {e})", file=sys.stderr)
+    return hints
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
@@ -1334,32 +1261,23 @@ def main():
     deduped = deduplicate(matched)
     print(f"After deduplication: {len(deduped)}")
 
-    must_read, maybe_rel = classify(deduped)
-    adjusted = [a for a in deduped if "_pref" in a]
+    candidates = shortlist(deduped)
+    unkeyed = sum(1 for a in candidates if not a.get("_interest_kw_count", 0))
+    print(f"Shortlisted for the editor: {len(candidates)} "
+          f"({unkeyed} from the EV, camera and gaming feeds without a keyword)")
+    adjusted = [a for a in candidates if "_pref" in a]
     if adjusted:
-        print(f"Preferences adjusted {len(adjusted)} of {len(deduped)} candidates "
+        print(f"Preferences adjusted {len(adjusted)} of {len(candidates)} candidates "
               f"(×{min(a['_pref'] for a in adjusted):.2f}–×{max(a['_pref'] for a in adjusted):.2f})")
-        for a in must_read + maybe_rel:
-            if "_pref" in a:
+        for a in adjusted:
+            if a["_pref"] < getattr(feedback, "PREF_STRONG_DISLIKE", 0):
                 print(f"  [PREF] ×{a['_pref']:.2f} {a['title'][:70]}  ({a['_pref_why']})")
 
     total_scanned = len(all_articles)
-    skipped       = total_scanned - len(matched)
-    # Matched articles that didn't make it to final display, as known AT THIS STAGE:
-    #  - dropped during dedup (lower-scoring in cluster)
-    #  - demoted from must-read and then cut by the maybe-relevant cap
-    #  - didn't make the maybe-relevant cap (ranked 6+) or the per-source cap
-    # send_brief.py's three send-time dedup passes (mr_vs_may, within_mr, within_may)
-    # run later and ADD their drops to this figure themselves — this stage cannot know
-    # them, and the footer identity is what keeps the two halves consistent.
-    matched_and_dropped = len(matched) - (len(must_read) + len(maybe_rel))
-
     result = {
         "total_scanned":       total_scanned,
-        "skipped":             skipped,
-        "matched_and_dropped": matched_and_dropped,
-        "must_read":           must_read,
-        "maybe_relevant":      maybe_rel,
+        "candidates":          candidates,
+        "reader":              reader_hints(interests, fb.get("ratings")),
         # re-tellings held back today: send_brief records them after delivery so they
         # stay held for their own eligible life (not just the shown story's)
         "held_retellings":     [{k: a.get(k) for k in ("title", "url", "source", "_story",
@@ -1367,8 +1285,6 @@ def main():
                                 | {"_strong": True,
                                    "_slots": [list(t) for t in story_features(a)[7]]}
                                 for a in held_out],
-        # every ranked candidate, so summarize can choose again after the repeat check
-        "pool":                deduped,
         "repeat_check":        interests.get("repeat_check", True) is not False,
     }
 
@@ -1384,8 +1300,7 @@ def main():
     os.replace(tmp, OUTPUT_FILE)
 
     print(f"\n✓ Saved to {OUTPUT_FILE}")
-    print(f"  {total_scanned} articles scanned")
-    print(f"  {len(must_read)} must-read, {len(maybe_rel)} maybe-relevant, {skipped} skipped")
+    print(f"  {total_scanned} articles scanned, {len(candidates)} shortlisted")
 
 if __name__ == "__main__":
     main()
