@@ -16,6 +16,7 @@ The Pi sync posts a card to Discord #alerts for every commit that moves (Pi → 
    - Run the skill's tests if it has any (e.g. `scripts/test_*.py`) and they don't need Pi-only resources (Hermes home, `.env`, Discord, live APIs).
 5. Commit with a clear message and push to `main`. If the push is rejected, run `git pull --rebase` and push again (unless you have just made a merge commit; see *Conflicts*). The #alerts card is built from the commit:
    - Subject `<skill-name> <version>: <summary>` gives the card its name and version.
+   - For work on the sync itself, head the subject `hermes-skills: <summary>` (or `pi_sync:`). The card is then titled "Hermes Skills sync", even if a skill's notes change with it.
    - A body line `Notify: <what changes for Ham>` is the description Ham reads. Write one plain sentence about behaviour, with no file names or code identifiers, under about 150 characters. Without it the card shows the subject.
    - Ham matches the card's 7-character hash against the one you report, so report the hash that was actually pushed (after any rebase).
 6. Confirm it went live:
