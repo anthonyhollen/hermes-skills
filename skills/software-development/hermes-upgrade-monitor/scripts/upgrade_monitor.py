@@ -43,7 +43,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(SKILL_DIR, "config.json")
 
@@ -2005,15 +2005,75 @@ def _perf_lines(w, bl, runs, cfg, jmap):
     return lines or ["No runs to compare yet"]
 
 
-def _log_lines(w):
+def _log_lines(w, bl, cfg, day0, day_items=()):
+    """The EOD's Hermes-logs digest: (lines, findings the lines show).
+
+    Only what deserves a look gets its line — a new error signature, an error-rate spike, or
+    errors well above the usual day. Known signatures are counted in one summary line instead
+    of being listed."""
+    th = cfg["thresholds"]
     lt = w.get("log_today") or {}
     errs = sum(v["n"] for v in lt.values() if v["lvl"] != "WARNING")
     warns = sum(v["n"] for v in lt.values() if v["lvl"] == "WARNING")
-    new = sum(1 for f in w["findings"].values() if f.get("kind") == "log")
-    lines = ["Today: %d error%s, %d warning%s · new error patterns since the upgrade: %d"
-             % (errs, "" if errs == 1 else "s", warns, "" if warns == 1 else "s", new)]
-    for v in sorted(lt.values(), key=lambda v: -v["n"])[:3]:
-        lines.append("• %s ×%d%s" % (redact(v["sig"], 95), v["n"], " (new)" if v["new"] else " (known)"))
+    base = (bl or {}).get("logs") or {}
+    span = max(float(base.get("span_days") or 1.0), 1.0)
+    usual = sum(x.get("n", 0) for x in (base.get("sigs") or {}).values() if x.get("level") != "WARNING") / span
+    items, seen = list(day_items), set(id(f) for f in day_items)
+    for f in sorted(w["findings"].values(), key=lambda f: f.get("first_seen") or 0):
+        if f.get("kind") == "log" and not f.get("resolved_at") and id(f) not in seen:
+            items.append(f)
+            seen.add(id(f))
+    lines, shown = [], []
+    for f in items[:3]:
+        lines.append(issue_line(f, with_since=True))
+        shown.append(f)
+    if len(items) > 3:
+        lines.append("… +%d more log issue%s" % (len(items) - 3, "" if len(items) == 4 else "s"))
+    counts = "%d error%s, %d warning%s" % (errs, "" if errs == 1 else "s", warns, "" if warns == 1 else "s")
+    heavy = errs >= th["log_rate_min"] and errs > th["log_rate_ratio"] * max(usual, 0.34)
+    if heavy:
+        lines.append("%s Today: %s%s" % (EMOJI["amber"], counts,
+                                         (" — usually ~%.1f errors a day" % usual) if usual >= 0.05 else ""))
+    elif lines:
+        lines.append("Today: %s" % counts)
+    else:
+        lines = ["Quiet — %s today, no new error signatures since the upgrade" % counts]
+    return lines, shown
+
+
+def _other_lines(w, day0):
+    """The EOD's Other-observations lines: one short line per kind, never a raw list.
+
+    New warning types are grouped by logger; upgrade config/plugin changes and sentinel
+    events are each a single line. Empty when nothing happened today."""
+    lines = []
+    lw = [f for f in w["findings"].values() if f.get("kind") == "logw" and (f.get("last_seen") or 0) >= day0]
+    if lw:
+        groups = {}
+        for f in sorted(lw, key=lambda f: -(f.get("count") or 1)):
+            sig = (f.get("title") or "").replace("New warning in Hermes logs: ", "")
+            lg, _, msg = sig.partition(": ")
+            g = groups.setdefault(lg, {"n": 0, "gist": msg})
+            g["n"] += int(f.get("count") or 1)
+        order = sorted(groups.items(), key=lambda kv: (-kv[1]["n"], kv[0]))
+        parts = ["%s ×%d" % (lg, g["n"]) for lg, g in order[:2]]
+        if len(order) > 2:
+            parts.append("+%d more" % (len(order) - 2))
+        gist = redact(order[0][1].get("gist") or "", 70)
+        lines.append("New log warnings: %d type%s — %s%s" % (
+            len(lw), "" if len(lw) == 1 else "s", ", ".join(parts), (" — " + gist) if gist else ""))
+    pl = [f for f in w["findings"].values() if f.get("kind") == "plugin" and (f.get("last_seen") or 0) >= day0]
+    if pl:
+        parts = sorted((f.get("title") or "").replace("Plugin ", "", 1) for f in pl)
+        lines.append("Plugins updated: " + "; ".join(parts))
+    if not w.get("eod_count"):
+        chg = [c[len("config "):] for c in (w.get("changes") or []) if c.startswith("config ")]
+        if chg:
+            lines.append("Config changed with the upgrade: " + "; ".join(chg))
+    ev = [e for e in (w.get("events") or []) if e.get("t", 0) >= day0]
+    if ev:
+        lines.append("Sentinel: " + "; ".join("%s %s at %s" % (e.get("kind"), e.get("state"), hhmm(e.get("t")))
+                                             for e in ev[:3]))
     return lines
 
 
@@ -2039,6 +2099,10 @@ def build_eod(st, bl, cfg, now):
     bad = [r for r in runs if not r["clean"]]
     weekly, monthly, cov, todo = coverage_info(w, jobs, cfg)
     open_f, _, issue_refs = _issue_lines(w, day0)
+    # Log findings are not listed with the other issues: the 📜 Hermes logs digest below is
+    # their one place (a short summary, or nothing when they do not deserve a look).
+    log_refs = [f for f in issue_refs if f.get("kind") in ("log", "lograte")]
+    issue_refs = [f for f in issue_refs if f.get("kind") not in ("log", "lograte")]
     worst = "red" if any(f["sev"] == "red" for f in open_f) else ("amber" if open_f else "green")
     n = len(open_f)
     desc = {"green": "🟢 **Nothing needs your attention today.**",
@@ -2068,7 +2132,6 @@ def build_eod(st, bl, cfg, now):
     if gf:
         fields.append(spacer())
         fields += gf
-    w["_eod_shown"] = shown
     todo.sort(key=lambda j: parse_ts(j.get("next_run_at")) or 9e18)
     if todo:
         fields.append(field("⏭️ Still to run cleanly", ["• %s · %s" % (j.get("name"), dshort(parse_ts(j.get("next_run_at")))) for j in todo]))
@@ -2077,16 +2140,12 @@ def build_eod(st, bl, cfg, now):
         fields.append(field("📅 Monthly · import-checked", ["• %s · %s · next %s" % (
             j.get("name"), "❌ imports" if j.get("name") in bad_imports else "✅ imports", dshort(parse_ts(j.get("next_run_at")))) for j in monthly]))
     fields.append(field("⚡ Performance", ["• " + x for x in _perf_lines(w, bl, runs, cfg, jmap)]))
-    fields.append(field("📜 Hermes logs", ["• " + x if not x.startswith("•") else x for x in _log_lines(w)]))
-    other = []
-    if not w.get("eod_count") and w.get("changes"):
-        other += w["changes"]
-    other += [f["title"] for f in w["findings"].values()
-              if f.get("sev") == "info" and f.get("kind") not in ("svc_manual",) and (f.get("last_seen") or 0) >= day0]
-    other += ["Sentinel %s · %s at %s" % ("alert" if ev["state"] == "alerted" else "recovered", ev["kind"], hhmm(ev["t"]))
-              for ev in w.get("events") or [] if ev["t"] >= day0]
+    log_lines, log_shown = _log_lines(w, bl, cfg, day0, log_refs)
+    fields.append(field("📜 Hermes logs", ["• " + x for x in log_lines]))
+    other = _other_lines(w, day0)
     if other:
         fields.append(field("🔍 Other observations", ["• " + x for x in other]))
+    w["_eod_shown"] = shown + log_shown
     return {"title": "%s📋 Post-upgrade watch · day %d" % ("[TEST] " if w.get("test") else "", day_n(w, now)),
             "description": desc, "color": COLORS[worst], "fields": budget_fields(fields),
             "footer": {"text": "Ends when every weekly job has run cleanly — %s at the latest · upgrade-monitor %s" % (dshort(w["cap_at"]), VERSION)},

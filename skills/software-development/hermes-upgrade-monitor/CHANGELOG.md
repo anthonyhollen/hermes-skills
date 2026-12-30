@@ -1,5 +1,17 @@
 # Changelog — hermes-upgrade-monitor
 
+## 1.1.2 — 2026-12-30
+Notify: the 23:30 post-upgrade summary keeps the Hermes-logs and other-observations sections short — only what deserves a look gets a line.
+- 23:30 summary: the 📜 Hermes logs field is a digest, not a log dump. One `Quiet — …` line (counts
+  only) unless a new error signature, an error-rate spike or a day well above the usual error rate
+  needs a look — then at most three short lines plus a counts line. Log findings now appear only
+  there, never also as a second issue field (both headers were `📜 Hermes logs`).
+- 23:30 summary: 🔍 Other observations collapses each kind to one line — new warning types grouped
+  by logger (with the top message as gist), plugin version changes, upgrade config changes (first
+  summary only) and sentinel events — and the field is left out when there is nothing to say.
+- Tests: three new EOD cases (quiet digest, new-error digest, one-line-per-kind observations).
+  User request after the day-5 summary was a wall of warning signatures.
+
 ## 1.1.1 — 2026-12-25
 - Start notice title says how the watch began: "started automatically" (the sentinel, after an
   upgrade) or "started manually" (`arm`), instead of "started" / "started by hand".

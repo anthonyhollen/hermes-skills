@@ -1,7 +1,7 @@
 ---
 name: hermes-upgrade-monitor
 category: software-development
-version: 1.1.1
+version: 1.1.2
 description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted, and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
 author: ham
 triggers:
@@ -70,6 +70,15 @@ monitor.log, sentinel.log). Not mirrored to git.
    summary opens with six tiles (🏃 Runs today · 🧭 Coverage · 🚨 Open issues · 🤖 LLM today · 💾 Host ·
    🔄 Restarts); sentinel posts are a red 🚨 embed.
 
+   **Summary digest (23:30):** the `📜 Hermes logs` field is a verdict, not a log dump — one
+   `Quiet — …` line when the logs need no look, otherwise at most a few lines for what does (a
+   new error signature, an error-rate spike, a day well above the usual error rate), followed by
+   one counts line. Log findings appear only there, never also under the issue headers.
+   `🔍 Other observations` collapses each kind to one line (new warning types grouped by logger,
+   plugin version changes, upgrade config changes on the first summary only, sentinel events)
+   and is left out when there is nothing to say. Say it only when the detail would change what
+   Ham does.
+
    **Delivery:** every post goes through the bot's REST API (to #alerts; #playground for a test
    watch), so alerts don't depend on the Hermes delivery path being monitored. If a post fails,
    the text goes to stdout and the cron job delivers it to #alerts as a backup.
@@ -107,7 +116,7 @@ import-checked on day 1 and daily, and watched normally if they fire inside the 
 | | gateway CPU | 🟡 | 2-h average > max(6 %, 3× baseline) |
 | | disk / RAM | 🔴/🟡 | < 1 / 2 GB free · < 600 MB available |
 | | LLM tokens/cost today | 🟡 | > max(3× baseline daily mean, 150k tokens / $0.10) |
-| Info (summary only) | new warning signatures, planned restarts, plugin version changes | ℹ️ | — |
+| Info (summary only) | new warning signatures (one grouped line), planned restarts, plugin version changes | ℹ️ | — |
 
 Every collector is guarded: if one crashes, that becomes a 🟡 "Monitor check … failed" finding,
 so a blind spot is never silent. Thresholds live in `DEFAULT_CONFIG` and can be overridden in
@@ -158,6 +167,12 @@ never carries over: a real upgrade during it starts a real watch.
   the baseline is computed and frozen at arm time.
 - The hourly check at :00 judges runs that finished before it; a job that fires at :00 is judged
   an hour later. The sentinel runs at :07/:22/:37/:52 to stay clear of :00 and :30.
+- The 23:30 digest is the only place `log`/`lograte` findings are shown: `build_eod` drops
+  them from the issue groups (they used to render as a second `📜 Hermes logs` field) and
+  passes them to `_log_lines`. Whatever the digest displays must go into `_eod_shown` too —
+  `cmd_eod` only marks what is in that list as reported, else the next hourly check re-alerts
+  the same finding. The "errors above the usual day" line reuses `log_rate_min` /
+  `log_rate_ratio` so the config overrides still tune it.
 - Release-specific notes (e.g. the v1.0 `hermes cron run` blocking change) belong in the
   hermes-upgrade-analysis records, not here.
 

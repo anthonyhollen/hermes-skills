@@ -415,6 +415,63 @@ class WatchFlow(unittest.TestCase):
         self.assertTrue(all(len(f["value"]) <= 1024 for f in embed["fields"]))
         self.assertEqual(self.posts[-1][0], CFG["alert_channel"])
 
+    def test_eod_logs_are_a_short_digest_not_a_dump(self):
+        um.save_state(self.arm())
+        self.check()
+        self.h.run("hourly", self.ws + 3600, ["Found 0 inbox email(s)", "Triage complete (2s)."], dur=3.0)
+        self.h.log(NOW - 30, "WARNING", "cron.scheduler", "a warning line that must not be dumped")
+        self.h.flush()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            um.cmd_eod(CFG, force=True)
+        embed = self.posts[-1][2]
+        fields = {f["name"]: f["value"] for f in embed["fields"]}
+        self.assertEqual(len(fields["📜 Hermes logs"].splitlines()), 1)
+        self.assertIn("Quiet", fields["📜 Hermes logs"])
+        self.assertNotIn("a warning line that must not be dumped", fields["📜 Hermes logs"])
+        self.assertIn("New log warnings: 1 type — cron.scheduler ×1", fields["🔍 Other observations"])
+
+    def test_eod_log_digest_summarises_a_new_error(self):
+        um.save_state(self.arm())
+        self.check()
+        self.h.log(NOW - 60, "ERROR", "cron.scheduler", "Job 'abc12345ff' crashed: KeyError 'x'")
+        self.h.log(NOW - 50, "WARNING", "agent.auxiliary_client", "Auxiliary title_generation: request timed out")
+        self.h.flush()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            um.cmd_eod(CFG, force=True)
+        embed = self.posts[-1][2]
+        names = [f["name"] for f in embed["fields"]]
+        self.assertEqual(names.count("📜 Hermes logs"), 1, "log findings must not also appear as a second issue field")
+        logs = [f["value"] for f in embed["fields"] if f["name"] == "📜 Hermes logs"][0]
+        self.assertIn("New error in Hermes logs", logs)
+        self.assertIn("Today: 1 error, 1 warning", logs)
+        other = [f["value"] for f in embed["fields"] if f["name"] == "🔍 Other observations"][0]
+        self.assertIn("New log warnings: 1 type — agent.auxiliary_client ×1", other)
+
+    def test_eod_other_observations_are_one_line_per_kind(self):
+        st = self.arm()
+        w = st["watch"]
+        for i in range(4):
+            um.upsert(w, "logw:%d" % i, "info", "logw",
+                      "New warning in Hermes logs: agent.auxiliary_client: Auxiliary title_generation: timed out %d" % i,
+                      NOW - 100 + i)
+        um.upsert(w, "plugin:x", "info", "plugin", "Plugin spotify 2.2.1 → 2.2.2", NOW - 50)
+        um.upsert(w, "plugin:y", "info", "plugin", "Plugin google 1.0.2 → 1.2.0", NOW - 40)
+        w["changes"] = ["config lsp.enabled true → false", "config voice.voice_chat_mode added (\"chained\")"]
+        um.save_state(st)
+        self.check()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            um.cmd_eod(CFG, force=True)
+        embed = self.posts[-1][2]
+        other = [f["value"] for f in embed["fields"] if f["name"] == "🔍 Other observations"][0].splitlines()
+        self.assertEqual(len(other), 3)
+        self.assertIn("New log warnings: 4 types", other[0])
+        self.assertIn("agent.auxiliary_client ×4", other[0])
+        self.assertIn("Plugins updated: google 1.0.2 → 1.2.0; spotify 2.2.1 → 2.2.2", other[1])
+        self.assertIn("Config changed with the upgrade: lsp.enabled true → false", other[2])
+
     def test_eod_outside_window_is_noop(self):
         um.save_state(self.arm())
         if um.in_window(time.time(), CFG["eod_window"]):
