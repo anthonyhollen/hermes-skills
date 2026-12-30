@@ -10,6 +10,7 @@ push of this file can't take the sync down (see promote_self). One pass:
   3. push     - push the Pi's commits
   4. check    - py_compile / bash -n / SKILL.md frontmatter / JSON on files about to be written
   5. apply    - write incoming changes (last_applied..HEAD) into the live install
+Commits that moved are posted to Discord #alerts as cards (see notify_commits).
 
 Baseline: state["last_applied"] is the commit the live install matches. A live file
 is a *live edit* only if it differs from both HEAD and the baseline. A file equal to
@@ -29,6 +30,8 @@ Safety rules:
 Usage: pi_sync.py [--dry-run] [--no-alert] [--no-error-alert] [-v] [--self-test]
 """
 import argparse
+import collections
+import datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -41,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -54,8 +58,7 @@ LOG_FILE = os.path.join(SYNC_DIR, "sync.log")
 BRANCH = "main"
 CONFLICT_BRANCH = "pi-conflict"
 APPLIED_TAG = "pi-applied"
-REPO_URL = "https://github.com/anthonyhollen/hermes-skills"
-ALERT_CHANNEL = "1501742338639401071"  # Discord playground
+ALERT_CHANNEL = "1499972245437550602"  # Discord #alerts
 ALERT_REPEAT_S = 6 * 3600
 QUIET_S = 60
 HUNG_S = 2 * 3600          # lock held and no successful run for this long -> alert
@@ -86,6 +89,61 @@ SECRET_PATTERNS = [re.compile(p) for p in (
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----",
 )]
 
+# Commit cards. skill dir name -> (label, cron script whose next run first uses a change)
+SKILL_CARDS = {
+    "email-gmail-triage": ("Gmail triage", "gmail_triage.py"),
+    "morning-brief": ("Morning brief", "morning_brief_run.py"),
+    "spotify-playlist-refresh": ("Spotify playlist", "spotify_refresh_wrapper.py"),
+    "sg-commute": ("SG commute", "morning_commute.py"),
+    "sg-car-plate-range": ("Car plate range", "lta_car_prefix.py"),
+    "sg-econ-barometer": ("SG economy", "sg_econ_cron.py"),
+    "cc-bill-review": ("Card bill review", None),  # mostly runs when a statement is uploaded
+    "foodpanda-expense-tracker": ("Foodpanda expenses", "foodpanda_sync.py"),
+    "task-tracker": ("Task tracker", "task_nudge.py"),
+    "token-usage": ("Token usage", "token_report_no_agent.py"),
+    "vault-audit": ("Vault audit", "vault_audit_cron.py"),
+    "backup-cleaner": ("Backup cleaner", "backup_cleaner_cron.py"),
+    "hermes-upgrade-monitor": ("Upgrade monitor", "upgrade_monitor_check.py"),
+}
+# scripts/ files with no twin in a skill dir: file name prefix -> skill
+SCRIPT_SKILLS = (
+    ("gmail_", "email-gmail-triage"), ("morning_brief", "morning-brief"),
+    ("morning_commute", "sg-commute"), ("evening_weather", "sg-commute"), ("commute_", "sg-commute"),
+    ("lta_car", "sg-car-plate-range"), ("cc_payment", "cc-bill-review"),
+    ("spotify_", "spotify-playlist-refresh"), ("task_", "task-tracker"),
+    ("token_report", "token-usage"), ("upgrade_monitor", "hermes-upgrade-monitor"),
+    ("backup_cleaner", "backup-cleaner"),
+)
+# Code that doesn't first run with its skill's main job: file name -> the cron script that
+# runs it, "now" for on-demand tools, or what has to happen before it is used.
+RUNS_BY = {
+    "llm_discovery.py": "spotify_llm_discover_wrapper.py",
+    "llm_report.py": "spotify_deepseek_report_wrapper.py",
+    "poller.py": "spotify_poll_wrapper.py",
+    "sampler.py": "sampler restart", "skipsig.py": "sampler restart",
+    "spotify_sampler.py": "sampler restart",
+    "profiling_pause.py": "now", "spotify_profiling.py": "now", "nearest_carpark.py": "now",
+    "reminder.py": "cc_payment_reminder.py", "payments.py": "cc_payment_reminder.py",
+}
+ALERT_TITLES = (  # alert key prefix -> card title
+    ("conflict", "\U0001F6D1 Sync conflict: nothing applied"),
+    ("blocked-", "\U0001F6D1 Not applied: checks failed"),
+    ("root-", "\U0001F6D1 Sync paused: folder missing"),
+    ("mass-delete", "\u26a0\ufe0f Deletion not saved to GitHub"),
+    ("refused-", "\u26a0\ufe0f File not saved to GitHub"),
+    ("push", "\u26a0\ufe0f Push to GitHub failed"),
+    ("overwrote-", "\u26a0\ufe0f Un-synced live edits replaced"),
+    ("twins-", "\u26a0\ufe0f Script copies differ"),
+    ("selftest-", "\u26a0\ufe0f New sync version rejected"),
+    ("hung", "\u26a0\ufe0f Sync may be hung"),
+    ("error", "\u26a0\ufe0f Sync error"),
+)
+JOBS_FILE = os.path.join(HERMES, "cron", "jobs.json")
+GREEN, ORANGE, RED = 0x2ECC71, 0xE67E22, 0xE74C3C
+BLANK = "\u2800"  # Braille blank: a blank line that survives on iOS
+CARD_MAX = 2400    # two cards must fit Discord's 6000 characters per message
+LINE_MAX = 240
+
 VERBOSE = False
 
 
@@ -98,10 +156,11 @@ def log(msg):
         print(line)
 
 
-def git(*args, check=True, input=None, timeout=GIT_TIMEOUT_S):
+def git(*args, check=True, input=None, timeout=GIT_TIMEOUT_S, errors=None):
     try:
         r = subprocess.run(["git", "-c", "core.quotePath=false", "-C", REPO, *args],
-                           capture_output=True, text=True, input=input, timeout=timeout)
+                           capture_output=True, text=True, input=input, timeout=timeout,
+                           errors=errors)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"git {' '.join(args[:2])} timed out after {timeout}s")
     if check and r.returncode != 0:
@@ -146,24 +205,38 @@ def _discord_token():
     return env.get("DISCORD_BOT_TOKEN") or env.get("DISCORD_TOKEN")
 
 
-def post_discord(text):
-    """Post one message to the playground channel; True on success. Never raises."""
+def post_discord(content="", embeds=None):
+    """Post one message to #alerts. True on success, None if Discord refused this message
+    (so a simpler one is worth trying), False otherwise. Never raises."""
     token = _discord_token()
     if not token:
         log("no Discord token; message not posted")
         return False
-    body = json.dumps({"content": text[:1990], "allowed_mentions": {"parse": []},
-                       "flags": 4}).encode()  # 4 = SUPPRESS_EMBEDS: no link previews
+    msg = {"allowed_mentions": {"parse": []}}
+    if embeds:
+        msg["embeds"] = embeds  # no flags here: SUPPRESS_EMBEDS would hide the cards
+    else:
+        msg.update(content=content[:1990], flags=4)  # 4 = SUPPRESS_EMBEDS: no link previews
     req = urllib.request.Request(
-        f"https://discord.com/api/v10/channels/{ALERT_CHANNEL}/messages", data=body,
+        f"https://discord.com/api/v10/channels/{ALERT_CHANNEL}/messages",
+        data=json.dumps(msg).encode(),
         headers={"Authorization": f"Bot {token}", "Content-Type": "application/json",
                  "User-Agent": "DiscordBot (hermes-skills-sync, 1.0)"})
     try:
         urllib.request.urlopen(req, timeout=20).read()
         return True
+    except urllib.error.HTTPError as e:
+        log(f"Discord post failed: {e}")
+        return None if e.code in (400, 403) else False
     except Exception as e:  # never let Discord break the sync
         log(f"Discord post failed: {e}")
         return False
+
+
+def alert_card(key, text):
+    title = next((t for prefix, t in ALERT_TITLES if key.startswith(prefix)), "\u26a0\ufe0f Sync alert")
+    return {"title": title, "description": text[:3900], "color": RED,
+            "footer": {"text": "hermes-skills sync"}}
 
 
 def alert(state, key, text, enabled=True):
@@ -174,38 +247,227 @@ def alert(state, key, text, enabled=True):
     sent = state.setdefault("alerts", {})
     if time.time() - sent.get(key, 0) < ALERT_REPEAT_S:
         return
-    if post_discord("**hermes-skills sync** " + text):
+    posted = post_discord(embeds=[alert_card(key, text)])
+    if posted is None:
+        posted = post_discord("**hermes-skills sync** " + text)
+    if posted:
         sent[key] = time.time()
 
 
-def commit_lines(shas):
-    lines = []
-    for sha in shas:
-        subject = git("log", "-1", "--format=%s", sha).stdout.strip()
-        files = [f for f in git("show", "-z", "--name-only", "--format=", sha).stdout.split("\0") if f.strip()]
-        where = sorted({"/".join(f.strip().split("/")[:3]) if f.strip().startswith("skills/") else f.strip()
-                        for f in files})
-        lines.append(f"- `{sha[:7]}` {subject} — {', '.join(where[:4])}"
-                     + (f" (+{len(where) - 4})" if len(where) > 4 else "")
-                     + f" <{REPO_URL}/commit/{sha}>")
-    return lines
+# ---------------------------------------------------------------- commit cards
+
+def next_runs():
+    """{cron script: its next run} over the enabled Hermes jobs; None if unreadable."""
+    now = datetime.datetime.now().astimezone()
+    try:
+        with open(JOBS_FILE, encoding="utf-8", errors="replace") as f:
+            jobs = list(json.load(f, strict=False)["jobs"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    runs = {}
+    for job in jobs:
+        try:
+            script, due = os.path.basename(job.get("script") or ""), job.get("next_run_at")
+            if script and due and job.get("enabled"):
+                at = datetime.datetime.fromisoformat(due).astimezone()
+                if at > now and (script not in runs or at < runs[script]):
+                    runs[script] = at
+        except (ValueError, TypeError, AttributeError):
+            continue  # one odd job doesn't hide the others
+    return runs
+
+
+def is_code(path):
+    name = os.path.basename(path)
+    return (live_path(path) is not None and not name.startswith("test_")
+            and name.endswith((".py", ".sh", ".json", ".yaml", ".yml")))
+
+
+def owning_skill(path, skill_dirs, twins):
+    """Name of the skill a repo path belongs to, or None."""
+    if path.startswith("data/morning-brief/"):
+        return "morning-brief"
+    if path.startswith("scripts/"):
+        name = os.path.basename(path)
+        return twins.get(name) or next((k for p, k in SCRIPT_SKILLS if name.startswith(p)), None)
+    d = os.path.dirname(path)
+    while d.startswith("skills/"):
+        if d in skill_dirs:
+            return os.path.basename(d)
+        d = os.path.dirname(d)
+    return None
+
+
+def notify_text(lines):
+    """The first `Notify:` sentence in lines, including any wrapped continuation lines."""
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*(?:[-*]\s+)?\**Notify\**:\**\s*(.*)", line, re.I)
+        if not m:
+            continue
+        parts = [m.group(1).strip()]
+        for following in lines[i + 1:]:
+            following = following.strip()
+            if not following or re.match(r"#+\s|[-*]\s|[A-Za-z][\w-]*:\s|\U0001F916", following):
+                break
+            parts.append(following)
+        text = " ".join(parts).strip()
+        if text:
+            return text
+    return None
+
+
+def heading_title(lines):
+    """The wording of the first CHANGELOG entry heading in lines, minus version and date."""
+    for line in lines:
+        if line.startswith("## "):
+            h = re.sub(r"^## +(?:Version +)?v?\d+(?:\.\d+)+", "", line).replace("## ", "")
+            h = re.sub(r"\(?\d{4}-\d{2}-\d{2}\)?", "", h).strip(" \t\u2014\u2013-:")
+            if h.startswith("(") and h.endswith(")"):
+                h = h[1:-1]
+            return h or None
+    return None
+
+
+def live_line(files, owner_of, runs):
+    """When a change from GitHub is used. The files are already written; a cron job picks
+    them up at its next run. runs is None if the schedule couldn't be read."""
+    if not any(live_path(f) for f in files):
+        return "Live after its self-test" if "tools/pi_sync.py" in files else "Repo only, nothing to deploy"
+    times, waits, unknown = [], set(), False
+    for f in filter(is_code, files):
+        name = os.path.basename(f)
+        how = "plugin reinstall" if "/hermes-plugin/" in f else RUNS_BY.get(name)
+        if how is None:
+            scheduled = f.startswith("scripts/") and name in (runs or {})
+            how = name if scheduled else SKILL_CARDS.get(owner_of[f], (None, None))[1]
+        if how in (None, "now"):
+            continue
+        if not how.endswith(".py"):
+            waits.add(how)
+        elif runs is None:
+            unknown = True
+        elif how in runs:
+            times.append(runs[how])
+    when = "from the next run" if unknown else None
+    if times:
+        at = min(times)
+        soon = at - datetime.datetime.now().astimezone() < datetime.timedelta(days=6)
+        when = "from " + at.strftime("%a %H:%M" if soon else "%-d %b %H:%M")
+    if waits:
+        needs = " and a ".join(sorted(waits))
+        return f"Live {when} (needs a {needs})" if when else f"Live after a {needs}"
+    return f"Live {when or 'now'}"
+
+
+def commit_item(sha, from_pi, runs):
+    """Three lines for one commit: skill and version, what changed, when it is live."""
+    def read(*args, **kw):
+        return git(*args, errors="replace", **kw).stdout
+
+    parents, subject, body = read("log", "-1", "--format=%P%x00%s%x00%b", sha).split("\0", 2)
+    subject, body = subject.strip(), body.strip()
+    parent = parents.split()[0] if parents else None
+    if parent:  # for a merge: what it adds to its first parent
+        out = read("diff", "-z", "--name-only", "--no-renames", parent, sha)
+    else:
+        out = read("diff-tree", "-r", "-z", "--root", "--name-only", "--no-commit-id", sha)
+    files = [f for f in out.split("\0") if f.strip()]
+
+    listing = set()
+    for rev in filter(None, (sha, parent)):  # the parent too, so a deleted skill keeps its name
+        listing.update(read("ls-tree", "-r", "-z", "--name-only", rev, "--", "skills").split("\0"))
+    skill_dirs = {os.path.dirname(p) for p in listing if os.path.basename(p) == "SKILL.md"}
+    dir_of = {os.path.basename(d): d for d in skill_dirs}
+    twins = {}
+    for p in listing:
+        if os.path.basename(os.path.dirname(p)) == "scripts":
+            owner = owning_skill(p, skill_dirs, {})
+            if owner:
+                twins[os.path.basename(p)] = owner
+    owner_of = {f: owning_skill(f, skill_dirs, twins) for f in files}
+    counts = collections.Counter(k for k in owner_of.values() if k)
+
+    m = re.match(r"([a-z0-9][a-z0-9_-]*)(?: v?(\d+(?:\.\d+)+))?: (.+)", subject)
+    named, version, rest = m.groups() if m else (None, None, None)
+    skills = sorted(counts, key=lambda k: (k != named, -counts[k], k))
+    if named not in counts:
+        version = None
+    if not version and skills and skills[0] in dir_of and (len(skills) == 1 or skills[0] == named):
+        text = read("show", f"{sha}:{dir_of[skills[0]]}/SKILL.md", check=False)
+        front = re.match(r"---\n(.*?)\n---", text, re.S)
+        found = front and re.search(r"^\s*version:\s*[\"']?v?(\d[\w.\-]*)", front.group(1), re.M)
+        version = found.group(1) if found else None
+    if skills:
+        labels = [SKILL_CARDS[k][0] if k in SKILL_CARDS else k.replace("-", " ").capitalize()
+                  for k in skills]
+        if version:
+            labels[0] += f" {version}"
+        title = " + ".join(labels[:2]) + (f" +{len(labels) - 2} more" if len(labels) > 2 else "")
+    else:
+        title = "Skills sync" if "tools/pi_sync.py" in files else "Repo files"
+
+    logs = [f for f in files if os.path.basename(f).lower() == "changelog.md"]
+    added = []
+    if logs and parent:
+        diff = read("diff", "-U0", "--no-renames", parent, sha, "--", *logs).split("\n")
+        added = [d[1:] for d in diff if d.startswith("+") and not d.startswith("+++")]
+    line = notify_text(body.split("\n")) or notify_text(added)
+    if not line and not subject.startswith("pi: "):
+        line = rest if named and (named in counts or named == "pi_sync") else subject
+    if not line:
+        line = heading_title(added) or ("Code changed; no summary written" if any(map(is_code, files))
+                                        else "Notes updated; no code changed")
+    if len(line) > LINE_MAX:
+        line = line[:LINE_MAX - 1].rstrip() + "\u2026"
+    if line.count("`") % 2:  # an odd backtick would swallow the commit hash below
+        line = line.replace("`", "'")
+
+    when = "Live now" if from_pi else live_line(files, owner_of, runs)
+    return f"**{title}**\n\u2022 {line[:1].upper()}{line[1:]}\n\U0001F680 {when} \u00b7 `{sha[:7]}`"
+
+
+def commit_card(shas, from_pi, runs):
+    items, used = [], 0
+    for i, sha in enumerate(shas):
+        try:
+            item = commit_item(sha, from_pi, runs)
+        except Exception as e:  # one odd commit still gets its hash posted
+            log(f"card: {sha[:7]}: {e}")
+            item = f"`{sha[:7]}`"
+        used += len(item) + 3
+        if used > CARD_MAX - 10 * (len(shas) - i - 1):  # leave room to list the other hashes
+            items.append(f"+{len(shas) - i} more: " + " ".join(f"`{x[:7]}`" for x in shas[i:]))
+            break
+        items.append(item)
+    plural = "" if len(shas) == 1 else "s"
+    if from_pi:
+        title, footer, color = f"\U0001F916 {len(shas)} Pi edit{plural} saved to GitHub", "Pi \u2192 GitHub", ORANGE
+    else:
+        title, footer, color = f"\U0001F4E6 {len(shas)} update{plural} live on the Pi", "GitHub \u2192 Pi", GREEN
+    return {"title": title, "description": f"\n{BLANK}\n".join(items) + f"\n{BLANK}",
+            "color": color, "footer": {"text": footer}}
 
 
 def notify_commits(pi_side, github_side, enabled=True):
-    """One Discord message per run that moved commits: the Pi's own edits and the
-    GitHub commits now live on the Pi."""
-    parts = []
-    if pi_side:
-        parts.append(f"**Pi → GitHub** ({len(pi_side)}): live edits on the Pi")
-        parts += commit_lines(pi_side[:10])
-    if github_side:
-        parts.append(f"**GitHub → Pi** ({len(github_side)}): now live")
-        parts += commit_lines(github_side[:10])
-    if not parts:
+    """One message per run that moved commits: a card for the GitHub commits now live on
+    the Pi and one for the Pi's own edits. Never raises: the files are already applied,
+    and an error here would stop the run from recording that."""
+    if not (pi_side or github_side):
         return
-    log("NOTIFY " + " | ".join(parts))
-    if enabled:
-        post_discord("📦 **hermes-skills**\n" + "\n".join(parts))
+    shas = [x[:7] for x in github_side + pi_side]
+    log(f"NOTIFY github->pi: {' '.join(x[:7] for x in github_side) or '-'} | "
+        f"pi->github: {' '.join(x[:7] for x in pi_side) or '-'}")
+    if not enabled:
+        return
+    try:
+        runs = next_runs()
+        embeds = [commit_card(side, from_pi, runs)
+                  for side, from_pi in ((github_side, False), (pi_side, True)) if side]
+    except Exception as e:
+        log(f"card build failed: {e}")
+        embeds = None
+    if not embeds or post_discord(embeds=embeds) is None:
+        post_discord("\U0001F4E6 **hermes-skills** synced: " + " ".join(f"`{x}`" for x in shas))
 
 
 # ---------------------------------------------------------------- git trees & files
@@ -516,11 +778,12 @@ def run(args):
 
     # 3. push
     pushed = git("rev-list", "--reverse", f"origin/{BRANCH}..HEAD").stdout.split()
+    unpushed = []
     if pushed:
         p = git("push", "-q", "origin", f"HEAD:{BRANCH}", check=False, timeout=180)
         if p.returncode:
             alert(state, "push", f"push failed (will retry): {p.stderr.strip()[:300]}", alerts_on)
-            pushed = []
+            unpushed, pushed = pushed, []  # reported by the run that does push them
         else:
             log(f"pushed {len(pushed)} commit(s)")
             state.get("alerts", {}).pop("push", None)
@@ -583,7 +846,8 @@ def run(args):
     if backed_up:
         alert(state, f"overwrote-{new}", "applied GitHub changes over un-synced live edits; "
               "live copies kept as .bak-pisync-" + stamp + ": " + ", ".join(backed_up[:8]), alerts_on)
-    commits = [c for c in git("rev-list", "--reverse", f"{base}..{new}").stdout.split() if c not in pushed]
+    commits = [c for c in git("rev-list", "--reverse", f"{base}..{new}").stdout.split()
+               if c not in pushed and c not in unpushed]
     pi_side = pushed + [c for c in commits if git("log", "-1", "--format=%s", c).stdout.startswith("pi: ")]
     notify_commits(pi_side, [c for c in commits if c not in pi_side], alerts_on)
     mark_applied(state, new)
@@ -597,6 +861,10 @@ def self_test():
     cands = capture_candidates(t)
     assert all(live_path(c) for c in cands), "unmapped candidate"
     load_secrets()
+    runs = next_runs()
+    for sha in git("rev-list", "-n", "20", "HEAD").stdout.split():
+        commit_item(sha, False, runs)  # raises here rather than falling back, as a post would
+    alert_card("error", "self-test")
     print(f"self-test ok: {len(t)} tracked, {len(cands)} candidates")
     return 0
 
