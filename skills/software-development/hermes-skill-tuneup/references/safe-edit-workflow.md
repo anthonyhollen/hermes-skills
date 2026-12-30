@@ -6,14 +6,15 @@ Follow this for **every** change.
 The "Built by Ham" skills (Obsidian *Skills MOC*), their cron wrappers in `~/.hermes/scripts/` and `~/.hermes/morning-brief/interests.json` are mirrored in the private repo **github.com/anthonyhollen/hermes-skills**. On the Pi, cron runs the sync every 10 minutes from `~/hermes-skills-repo`; it runs a self-tested copy of `tools/pi_sync.py`. Each run:
 1. Commits live edits as `pi: live edits - ...`. It refuses (and alerts on) files over 1 MB, binary files, files containing secrets, and mass deletions.
 2. Rebases onto GitHub and pushes.
-3. Checks the incoming files it will write: `py_compile` (3.11), `bash -n`, SKILL.md frontmatter, JSON. A failure blocks the apply and alerts the playground channel.
+3. Checks the incoming files it will write: `py_compile` (3.11), `bash -n`, SKILL.md frontmatter, JSON. A failure blocks the apply and alerts Discord #alerts.
 4. Writes incoming changes into the live paths, keeping each file's existing mode (600 stays 600).
-5. Moves tag `pi-applied` to the commit it deployed, and posts a 📦 commit notice.
+5. Moves tag `pi-applied` to the commit it deployed, and posts a commit card to #alerts.
 
 The repo's README.md and CLAUDE.md have the details. Other skills (bundled, archived) are still outside git: for those, everything below about backups applies unchanged.
 
 - **Hermes, on the Pi:**
   - Edit the live files as you always have; the next sync commits them.
+  - With each edit, add a line `Notify: <what changes for Ham, one plain sentence>` to a new entry at the top of the skill's changelog (`CHANGELOG.md` or `references/changelog.md`; create `CHANGELOG.md` if there is neither). It is what the #alerts card says about your edit.
   - Never run git commands that change `~/hermes-skills-repo` (commit, checkout, reset, push…). Never edit anything under it, `tools/pi_sync.py` included. Read-only `git -C ~/hermes-skills-repo log -p -- <path>` / `show <sha>:<path>` is fine for looking at history.
   - To undo an edit, write the old content back to the live file.
   - Changes pushed from the Mac can land at any 10-minute mark, so re-read a file right before you overwrite it.

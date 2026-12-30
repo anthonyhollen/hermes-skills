@@ -2,7 +2,7 @@
 
 This repo is the editable mirror of Ham's Hermes skills, which run live on a Raspberry Pi. See README.md for the path mapping and sync mechanics. **Every push to `main` goes live on the Pi within ~10 minutes**, and cron jobs then run that code unattended. Treat a push as a deploy.
 
-The Pi sync posts a 📦 message to the Discord playground channel for every commit that moves (Pi → GitHub and GitHub → Pi), and alerts there when something goes wrong.
+The Pi sync posts a card to Discord #alerts for every commit that moves (Pi → GitHub and GitHub → Pi), and alerts there when something goes wrong.
 
 ## Workflow (from the Mac / Apple Claude Code)
 
@@ -14,7 +14,10 @@ The Pi sync posts a 📦 message to the Discord playground channel for every com
    - **Shell:** `bash -n <changed .sh files>`
    - **JSON** must parse. **SKILL.md** must start with a `---` frontmatter block.
    - Run the skill's tests if it has any (e.g. `scripts/test_*.py`) and they don't need Pi-only resources (Hermes home, `.env`, Discord, live APIs).
-5. Commit with a clear message and push to `main`. If the push is rejected, run `git pull --rebase` and push again (unless you have just made a merge commit; see *Conflicts*).
+5. Commit with a clear message and push to `main`. If the push is rejected, run `git pull --rebase` and push again (unless you have just made a merge commit; see *Conflicts*). The #alerts card is built from the commit:
+   - Subject `<skill-name> <version>: <summary>` gives the card its name and version.
+   - A body line `Notify: <what changes for Ham>` is the description Ham reads. Write one plain sentence about behaviour, with no file names or code identifiers, under about 150 characters. Without it the card shows the subject.
+   - Ham matches the card's 7-character hash against the one you report, so report the hash that was actually pushed (after any rebase).
 6. Confirm it went live:
    ```
    git fetch -q origin --tags --force && git merge-base --is-ancestor <your-sha> pi-applied && echo live
@@ -33,6 +36,7 @@ The Pi sync posts a 📦 message to the Discord playground channel for every com
 ## Constraints
 
 - **No secrets in the repo.** Tokens live in `~/.hermes/.env` on the Pi; scripts read them at runtime. Never hardcode one. The Pi refuses to capture files containing secrets, but a Mac push isn't scanned.
+- A new skill with a cron job needs an entry in `SKILL_CARDS` (`tools/pi_sync.py`), or its cards always say "Live now".
 - **Don't trigger paid LLM calls or post to real Discord channels** while testing locally. Live test messages go only to the playground channel.
 - Paths in code reference the Pi (`/home/amh/.hermes/...`, `~/.hermes/...`). Keep them; the code runs there, not on the Mac.
 - `scripts/` wrappers are cron entry points (`~/.hermes/cron/jobs.json` names the script). Renaming one breaks its cron job unless jobs.json changes too, and jobs.json is not in this repo.

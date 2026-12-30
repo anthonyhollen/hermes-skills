@@ -22,9 +22,9 @@ On the Pi, cron runs the sync every 10 minutes from `~/hermes-skills-repo`. Each
 4. **Apply** the files changed in git since the last apply, keeping each live file's mode. Runtime state (DBs, caches, logs, `.bak-*`) is gitignored and never touched. Finally, tag `pi-applied` moves to the commit now live.
 5. After a clean run, if `tools/pi_sync.py` has changed, the new version is promoted to the copy cron runs, but only if it passes `--self-test`.
 
-Every run that moves commits posts one 📦 message to the Discord playground channel. It lists the Pi's own edits (**Pi → GitHub**) and the GitHub commits it just deployed (**GitHub → Pi**), with links.
+Every run that moves commits posts one message to Discord #alerts: a green card for the GitHub commits it just deployed (**GitHub → Pi**) and an orange one for the Pi's own edits (**Pi → GitHub**). Each commit shows the skill and version, one line on what changed (a `Notify:` line from the commit body or a new CHANGELOG entry, else the commit title), when it goes live (the job's next run) and the short hash. Skill labels and their jobs are in `SKILL_CARDS` in `tools/pi_sync.py`.
 
-When something goes wrong, the job alerts the same channel:
+When something goes wrong, the job alerts the same channel with a red card:
 
 - **Check failed**: nothing is applied and the sync is *blocked* until a fixed commit lands. Capture keeps running.
 - **Rebase conflict**: nothing is applied. The Pi's commits are pushed to branch `pi-conflict`. Merge that branch into `main` (see CLAUDE.md); the next run applies it and deletes the branch.

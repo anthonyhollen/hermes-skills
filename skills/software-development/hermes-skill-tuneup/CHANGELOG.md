@@ -1,3 +1,7 @@
+## 1.10.1 — 2026-12-30 — sync posts are cards in #alerts
+
+- **`safe-edit-workflow.md` §0:** the sync now posts cards to Discord #alerts (was: a text list in playground). When Hermes edits a repo skill, it adds a `Notify:` line to that skill's CHANGELOG.
+
 ## 1.10.0 — 2026-10-28 — skills in git (hermes-skills repo)
 
 - **`safe-edit-workflow.md`**:

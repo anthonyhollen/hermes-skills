@@ -1,7 +1,7 @@
 ---
 name: hermes-skill-tuneup
 description: "Use to audit, debug, optimize, slim down, or harden an existing Hermes skill on the Pi — a four-pass tune-up: bug hunt, performance, token efficiency, delivery reliability. Not for authoring new skills."
-version: 1.10.0
+version: 1.10.1
 author: Hermes Agent
 license: MIT
 metadata:
