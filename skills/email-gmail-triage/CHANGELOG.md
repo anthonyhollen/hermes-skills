@@ -1,5 +1,21 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.3.0 (2026-12-30) — invoices are Read Later
+
+ham: a clinic "Invoice" was auto-filed and "shouldn't be"; after seeing what else would move, "Include
+CDG invoices too, those are for my EV charging bills."
+
+- New rule (`INVOICE_SUBJECT_RE`, gate 4b): an automated mail with invoice / invoices / e-invoice in
+  the **subject** → ReadLater. The body is not read for this (that would pull in shop receipts).
+- Unchanged: people's mail (→ Action as before), Gmail Promotions, gov-ad blasts,
+  `AUTO_FILED_SENDERS`, auto-replies.
+- "invoice" no longer counts as a junk signal for such mail, so security wording in a footer doesn't
+  turn it into an Unsure question, and a failed payment → Action.
+
+Backtest (read-only, all 47 invoice-subject mails of the last 365 days): 25 Auto-filed → ReadLater
+(17 CDG charging, 3 Fullerton Health, 3 Apple, Luce aircon, Pasir Ris clinic); 22 VIP forwards stay
+Action. The clinic mail of 28 Dec was moved back by hand; older ones were left where they are.
+
 ## Version 2.2.0 (2026-12-27) — complaint audit: partly-fixed items, silent failure, card digest
 
 ham asked whether past complaints were really addressed. Replaying the live rules over real mail

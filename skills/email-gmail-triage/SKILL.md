@@ -1,7 +1,7 @@
 ---
 name: email-gmail-triage
 description: Gmail triage system for ham — categorizes unread inbox emails into Action/ReadLater/VIP/Auto-filed buckets, applies Hermes/ labels, archives Auto-filed, and posts digests to Discord at 7:10 AM/1:10 PM/7:10 PM SGT.
-version: 2.2.0
+version: 2.3.0
 category: email
 ---
 
@@ -39,6 +39,8 @@ Monitors ham's Gmail inbox hourly (every hour, 24/7), categorizes emails into fo
 **Sender+subject Read Later** (`READ_LATER_SUBJECT_RULES`): `documents@ocbc.com` when the subject is about a **credit card e-Statement** → always ReadLater, never Auto-filed. Concept match (a card token AND a statement token in the normalized subject), not the exact sentence — OCBC rewords it. Other mail from that address still triages normally (2026-09-05).
 
 **Singapore Pools** (`singaporepools.com.sg`, 2026-12-27, ham's call): **draw results → ReadLater**; other bulk mail → **Auto-filed**, whatever Gmail tags it. Winnings/withdrawal/refund/statement/closure/renewal → ReadLater; security, failed payment, a reply or a thread ham is in → Action.
+
+**Invoices → ReadLater** (2026-12-30, ham's call): an automated mail whose subject says invoice / e-invoice, CDG EV charging invoices included. Not Gmail Promotions, gov-ad blasts or `AUTO_FILED_SENDERS`; a person's invoice still goes to Action, and a failed payment → Action.
 
 **Auto-reply subjects → Auto-filed** (2026-12-03, ham's call): a subject anchored at `Automatic reply` / `Auto-Reply` / `Autoreply` / `Automated response` / `Out of Office:` / `Vacation reply` / `OOO` is machine noise — **Auto-filed before the ambiguity gate**, even from a human-looking sender. Sits below the VIP/READ_LATER hard gates (a VIP auto-reply is still never Auto-filed). Details: `references/category-rules.md`.
 

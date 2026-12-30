@@ -522,5 +522,27 @@ for who, subj in [("orders@shop.com", "Your order confirmation"), ("hello@shop.c
 expect("Action", "amy@shop.com", "Tuesday", body="that would be ideal")
 gt.KNOWN_CORRESPONDENTS = set()
 
+# ── gate lap 8 (2026-12-30): automated invoices → ReadLater. ─────────────────
+for who, subj in [("no-reply@cdg-energy.com", "Your Charging Session Invoice 100245"),
+                  ("no-reply@cdgengie.com", "Your Charging Session Invoice 9912"),
+                  ("awc@fullertonhealth.com", "Invoice #AMKI1234 for ANTHONY M HOLLEN dated 02-10-2026"),
+                  ("Apple <no_reply@email.apple.com>", "Your invoice from Apple."),
+                  ("sg_cons_do_not_reply@asia.apple.com", "E-invoice for your order #AEV123"),
+                  ("no-reply@luce.com", "Invoice 55 for Aircon due Oct 06, 2026"),
+                  ("communechildhealth@noreply.platomedical.com", "Invoice")]:
+    for labels in ([], ["CATEGORY_UPDATES"]):
+        expect("ReadLater", who, subj, labels, "view your receipt. unsubscribe")
+expect("ReadLater", "billing@vendor.com", "Your eInvoices are ready", ())
+expect("Auto-filed", "no-reply@vendor.com", "Invoice financing for your business", ("CATEGORY_PROMOTIONS",))
+expect("Auto-filed", "marketing@edm.uob.com.sg", "Invoice payments made easy")
+expect("Auto-filed", "intouch@e.cpf.gov.sg", "Your invoice guide")
+expect("Auto-filed", "no-reply@vendor.com", "Automatic reply: Invoice 123")
+expect("Auto-filed", "no-reply@vendor.com", "Try our invoicing software", body="unsubscribe")
+expect("Auto-filed", "no_reply@email.apple.com", "Your receipt from Apple.")
+expect("Action", "no-reply@vendor.com", "Invoice 12", body="your payment failed")
+expect("ReadLater", "no-reply@vendor.com", "Invoice 13", body="report suspicious activity to us. reset your password here")
+expect("Action", "Hector Sim <hector90@gmail.com>", "Invoice for last month", ())
+expect("Action", "Penny <akanestar@hotmail.com>", "Fw: Invoice from Anson International Paediatric")
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

@@ -95,7 +95,8 @@ is asked in Discord (see "Unsure path" below). Categorization runs as an ordered
 4. **Ambiguity gate** → Unsure (two-tier; see below)
 4b. **Subject-level alerts**: security/billing subject (`is_security_subject()`) → Action; if not `CATEGORY_PROMOTIONS`,
     in this order: failed payment in the body → Action; renewal subject (`RENEWAL_SUBJECT_RE`, not promo-worded,
-    not `GOV_AD_SENDERS`, not a person's reply) → ReadLater; `is_ocbc_transaction()` → ReadLater
+    not `GOV_AD_SENDERS`, not a person's reply) → ReadLater; automated invoice subject (`INVOICE_SUBJECT_RE`)
+    → ReadLater; `is_ocbc_transaction()` → ReadLater
 5. Gmail `CATEGORY_PROMOTIONS`/`CATEGORY_UPDATES`, no-reply, promo/receipt subject → Auto-filed (the Updates branch spares `in_conversation()` and personal correspondents)
 6. Security/billing, reply prefix, **human** action-phrases → Action
 7. `GOV_AD_SENDERS` → Auto-filed (CPF InTouch blasts); then Toto/OCBC/travel → ReadLater

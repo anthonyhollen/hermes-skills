@@ -94,6 +94,10 @@ READ_LATER_SUBJECT_RULES = {
     ),
 }
 
+# Invoices are bills to look at, not receipts to archive (ham, 2026-12-30). Matched
+# on the normalize_subject() form: "invoice(s)", "e-invoice", "eInvoice".
+INVOICE_SUBJECT_RE = re.compile(r"\b(?:e ?)?invoices?\b")
+
 # Singapore Pools: only draw RESULTS are worth reading; its other bulk mail is
 # marketing and Auto-files whatever Gmail tags it (ham, 2026-12-27). Matched on
 # the normalize_subject() form. "TOTO $10 Million Cascade Draw" is an advert,
@@ -672,9 +676,13 @@ def categorize(msg, body: str) -> str:
     #     queue. Without this guard, a corporate dotted sender (e.g.
     #     sc.singapore@sc.com — `is_human_sender` true on the dot) plus "important"
     #     in <ADV> boilerplate produced a false-positive Unsure (2026-05-30 15:01).
+    # An automated invoice is kept (gate 4b), so "invoice" is not a junk signal for it.
+    # A person's mail is left to the rules below (Action); gov-ad blasts stay Auto-filed.
+    keep_invoice = bool(INVOICE_SUBJECT_RE.search(subject_norm) and "CATEGORY_PROMOTIONS" not in labels
+                        and sender not in GOV_AD_SENDERS and not is_human_sender(msg))
     strong_autofile = ("CATEGORY_PROMOTIONS" in labels
                        or any(k in subject for k in PROMO_KEYWORDS)
-                       or any(k in subject for k in RECEIPT_KEYWORDS))
+                       or (not keep_invoice and any(k in subject for k in RECEIPT_KEYWORDS)))
     critical_action = subject_security or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS)
     soft_action = (any(subject.startswith(p) for p in REPLY_PREFIXES)
                    or any(phrase in combined for phrase in ACTION_PHRASES))
@@ -703,6 +711,8 @@ def categorize(msg, body: str) -> str:
         if (RENEWAL_SUBJECT_RE.search(subject_norm) and sender not in GOV_AD_SENDERS
                 and not _PROMO_WORD_RE.search(subject_norm)
                 and not (subject.startswith(tuple(REPLY_PREFIXES)) and is_human_sender(msg))):
+            return "ReadLater"
+        if keep_invoice:
             return "ReadLater"
         if is_ocbc_transaction(msg, body):
             return "ReadLater"
