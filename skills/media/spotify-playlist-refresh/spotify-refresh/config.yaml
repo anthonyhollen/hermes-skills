@@ -259,7 +259,6 @@ post:
   cards: true
   channel_id: "1499972245437550602"   # where the refresh banner has always gone
   ask_songs: 3                 # buried favourites offered for approval per day (0 = don't ask)
-  ask_stop_after: 7            # stop offering after this many posts with no reply (/profiling ask resumes)
 
 playability:
   # v2.30 greyed-out songs (src/playability.py; read live). After the 03:00 write the playlist is read back

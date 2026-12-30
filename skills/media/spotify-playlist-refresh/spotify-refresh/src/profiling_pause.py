@@ -358,7 +358,7 @@ def inactive_text(info: dict | None, anchor_ms: int | None) -> str:
 HELP = ("Usage: /profiling off [3h | until 21:00] [since 17:40 | since 30m] [note <text>] · "
         "on [since 20m] · status · log · undo · ignore <playlist link> [label] · unignore <link or number> · "
         "slow [number | undo] (the song playing now, or one of the last played: never play it again) · "
-        "from the 03:00 post: ok <letters> (bring those songs back) · slow <letters> · ask (ask me again)")
+        "from the 03:00 post: ok <letters> (bring those songs back) · slow <letters>")
 
 
 # ── slow songs (v2.30, song_label.py) ────────────────────────────────────────
@@ -447,14 +447,8 @@ def cmd_ok(toks: list[str], now: int, origin: str) -> str:
                          f"(/profiling slow {' '.join(wrong)} stops it). Nothing changed.")
     for s in songs:
         song_label.mark_ok(s, now, origin)
-    post_call.answered()
     return (f"✅ Approved: {'; '.join(_title(s) for s in songs)}. From the next refresh they come back "
             "one a day, longest wait first.")
-
-
-def cmd_ask(now: int) -> str:
-    post_call.answered()
-    return "👍 I'll ask about old favourites again from the next post."
 
 
 def cmd_slow(toks: list[str], now: int, origin: str) -> str:
@@ -463,7 +457,6 @@ def cmd_slow(toks: list[str], now: int, origin: str) -> str:
         songs = _called(letters, now)
         # one stamp: 'slow undo' reverses this reply's songs together
         fresh = [s for s in songs if song_label.mark_slow([s], now, origin)]
-        post_call.answered()
         if not fresh:
             return f"🐢 Already marked slow: {'; '.join(_title(s) for s in songs)}. Nothing changed."
         return (f"🐢 Marked slow: {'; '.join(_title(s) for s in fresh)}. Not on a playlist again "
@@ -797,8 +790,6 @@ def run(argv: list[str], now_ms: int | None = None, origin: str = "cli") -> tupl
             return 0, cmd_slow(rest, now, origin)
         if verb == "ok":
             return 0, cmd_ok(rest, now, origin)
-        if verb == "ask":
-            return 0, cmd_ask(now)
         if verb == "ignore":
             return 0, cmd_ignore(rest, now)
         if verb in ("unignore", "unignore-playlist"):

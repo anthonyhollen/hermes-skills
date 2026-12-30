@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
 description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (18 current favourites + 6 throwbacks + 16 new songs: DeepSeek picks, liked artists' new releases, fan-playlist scout finds; front-loaded), sampler-based skip detection (cooldown / demotion / retirement after 3 skip days) and a nightly auto-tuner. Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.31.0
+version: 2.31.1
 platforms: [linux]
 prerequisites:
   python: "3.11+"
@@ -131,7 +131,7 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   → `references/skip-signals.md`.
 - **Profiling pause (v2.27, user 2026-12-10)** — `/profiling off [3h | until
   21:00] [since 30m]`, `on`, `status`, `log`, `undo`, `ignore <playlist link>`,
-  `slow [n | undo]` (v2.30: never play that song again), `ok|slow <letters>`, `ask`
+  `slow [n | undo]` (v2.30: never play that song again), `ok|slow <letters>`
   (Discord slash command, plugin `dj-profiling` → `~/.hermes/scripts/spotify_profiling.py`,
   no LLM). Plays in a pause window or from an ignored playlist are hidden from
   every taste reader (`profiled_play_events` view + the skip_signal rebuild

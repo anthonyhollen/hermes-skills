@@ -45,7 +45,7 @@ DESC_MAX = 2900                     # two cards stay under Discord's 6000 per me
 CONTENT_MAX = 2000
 
 _CFG_PATH = os.path.join(os.path.dirname(__file__), "..", "config.yaml")
-DEFAULTS = {"cards": True, "channel_id": "1499972245437550602", "ask_songs": 3, "ask_stop_after": 7}
+DEFAULTS = {"cards": True, "channel_id": "1499972245437550602", "ask_songs": 3}
 
 API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (https://github.com/NousResearch/hermes-agent, 1.0)"
@@ -70,13 +70,11 @@ def load_config() -> dict:
         cfg.update({k: v for k, v in live.items() if v is not None})
     cfg["cards"] = str(cfg["cards"]).strip().lower() not in ("false", "no", "off", "0")
     cfg["channel_id"] = str(cfg["channel_id"]).strip()
-    for k in ("ask_songs", "ask_stop_after"):
-        try:
-            v = int(cfg[k])
-            cfg[k] = v if v > 0 or (v == 0 and k == "ask_songs") else DEFAULTS[k]
-        except (TypeError, ValueError):
-            cfg[k] = DEFAULTS[k]
-    cfg["ask_songs"] = min(cfg["ask_songs"], 5)
+    try:
+        asks = int(cfg["ask_songs"])
+    except (TypeError, ValueError):
+        asks = -1
+    cfg["ask_songs"] = min(asks, 5) if asks >= 0 else DEFAULTS["ask_songs"]
     return cfg
 
 
@@ -468,7 +466,7 @@ def slow_card(songs: list[dict], letters: list[str], label: str, more: int = 0) 
 
 def build(result: dict | None = None, notes: list[str] | None = None, record: bool = False) -> dict:
     """The whole post for the newest playlist: {content, embeds, thread, replies,
-    asked, stop_told, applied_at}. record=True stores the letters it hands out.
+    asked, applied_at}. record=True stores the letters it hands out.
     A failing extra section is left out; a failing main post raises."""
     import skip_signals
     cfg = load_config()
@@ -508,7 +506,7 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
     skipped = [] if away else part("too slow", lambda: too_slow(y, lib, applied), [])
     slow = skipped[:SLOW_MAX]
     state = part("the last post's state", post_call.load, {})
-    bring, stop_told = [], False
+    bring = []
     if not away and lib and cfg["ask_songs"]:
         def asks():
             queue = bring_back(current, lib, applied)
@@ -516,8 +514,6 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
             queue.sort(key=lambda s: tuple(asked.get(s["track_id"]) or (0, 0)))   # stable: longest wait first
             return queue[:cfg["ask_songs"]]
         bring = part("bring these back", asks, [])
-        if bring and int(state.get("unanswered") or 0) >= cfg["ask_stop_after"]:
-            bring, stop_told = [], not state.get("stop_told")
 
     asked = [dict(s, kind="bring") for s in bring] + [dict(s, kind="slow") for s in slow]
     got = list(zip(asked, post_call.assign(state, asked, applied)))
@@ -566,9 +562,6 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
         done = sum(1 for s in y["songs"] if s["done"])
         lines.append(f"🧵 {y['label']}: {done} finished · {len(y['songs']) - done} skipped")
     extra = [n for n in (notes or []) if n]
-    if stop_told:
-        extra.append(f"ℹ️ No reply to the last {cfg['ask_stop_after']} asks, so I've stopped asking about old "
-                     "favourites. /profiling ask turns it back on.")
     if not embeds:
         extra.append(f"<{url}>")
     content = "\n".join(lines) + (SEP + "\n".join(extra) if extra else "")
@@ -578,7 +571,7 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
         kinds = [{"report": y["label"].lower() if y else "yesterday", "call": "your call"}[r["kind"]] for r in replies]
         thread = f"{datetime.fromtimestamp(applied / 1000, SGT).strftime('%-d %b')} · {' + '.join(kinds)}"
     return {"content": content[:CONTENT_MAX], "embeds": embeds, "thread": thread, "replies": replies,
-            "asked": [s["track_id"] for s in bring], "stop_told": stop_told, "applied_at": applied}
+            "asked": [s["track_id"] for s in bring], "applied_at": applied}
 
 
 # ── sending ──────────────────────────────────────────────────────────────────
@@ -712,7 +705,7 @@ def deliver(result: dict, notes: list[str], budget_s: float) -> str | None:
     if sent["main"] != "ok":
         return None
     try:
-        post_call.delivered(post["asked"] if sent["call"] else [], post["stop_told"], post["applied_at"])
+        post_call.delivered(post["asked"] if sent["call"] else [], post["applied_at"])
     except Exception as e:
         _warn(f"couldn't record what was asked: {type(e).__name__}: {e}")
     return f"posted the card; {sent['replies']} of {len(post['replies'])} thread messages confirmed"

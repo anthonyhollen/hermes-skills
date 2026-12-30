@@ -1,5 +1,12 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.31.1 — 2026-12-30 (keep asking)
+
+User, on being told asks stop after 7 unanswered posts: they reply only when they want to fine-tune,
+which can be weeks apart. The stop rule, `/profiling ask` and `post.ask_stop_after` are removed.
+*Bring these back?* appears every day and, unanswered, moves on through the queue (never-offered
+first, then least offered). A reply works on any post of the last 30 days.
+
 ## 2.31.0 — 2026-12-30 (the 03:00 post says something)
 
 Reported: the refresh post was a bare link (never clicked) and a throwback count.

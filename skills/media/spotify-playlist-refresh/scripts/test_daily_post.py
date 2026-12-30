@@ -6,8 +6,8 @@ User 2026-12-30: the bare link and throwback count told them nothing. Covers:
   1. main post: groups, positions, headline (first listens only), back after a break
   2. yesterday: finished / skipped / probably, finished on a later go, nothing heard
   3. the thread: report card, then "your call"; what is left out when empty
-  4. which favourites are offered, rotation of asks, stop after 7 unanswered
-  5. /profiling ok | slow <letters> | ask, and the older slow forms still work
+  4. which favourites are offered, rotation of asks
+  5. /profiling ok | slow <letters>, and the older slow forms still work
   6. sending: thread fallbacks, retries, nothing confirmed → plain banner
   7. the wrapper: [SILENT] after a card, the plain banner otherwise
   8. names from the read-back, post_meta, config
@@ -267,18 +267,15 @@ check("a broken section is left out, the rest stays",
 
 # ── 4. asks ──────────────────────────────────────────────────────────────────
 print("4. asks")
-post_call.delivered(post["asked"], False, AT)
+post_call.delivered(post["asked"], AT)
 second = daily_post.build(RESULT)
 check("unasked songs come first, then the oldest asks", second["asked"] == [old[3], old[4], old[0]], second["asked"])
-for _ in range(6):
-    post_call.delivered([old[0]], False, AT)
-stopped = daily_post.build(RESULT)
-check("after 7 unanswered: no asking, said once",
-      not stopped["asked"] and stopped["stop_told"] and "/profiling ask" in stopped["content"], stopped["content"])
-check("too slow still shows", card(stopped, "Too slow") is not None)
-post_call.delivered([], True, AT)
-again = daily_post.build(RESULT)
-check("the note is not repeated", not again["stop_told"] and "/profiling ask" not in again["content"])
+for day in range(1, 31):
+    nth = daily_post.build(RESULT)
+    post_call.delivered(nth["asked"], AT + day * DAY)
+times = [post_call.load()["asked"][t][0] for t in old]
+check("a month without a reply: still asking, taking turns through the queue",
+      len(nth["asked"]) == 3 and max(times) - min(times) <= 1, times)
 
 # ── 5. replies ───────────────────────────────────────────────────────────────
 print("5. /profiling replies")
@@ -288,20 +285,17 @@ def say(text, now=AT + HOUR):
     return profiling.run(text.split(), now_ms=now, origin="discord")
 
 
-rc, out = say("ask")
-check("ask starts it again", rc == 0 and len(daily_post.build(RESULT)["asked"]) == 3, out)
 daily_post.build(RESULT, record=True)
 letters = post_call.load()["letters"]
 by_name = {v["name"]: k for k, v in letters.items()}
 current = daily_post.build(RESULT, record=True)
 first = [ln.split("`")[1] for ln in card(current, "Bring these")["description"].split("\n") if ln.startswith("`") and "/" not in ln]
 songs, _ = post_call.lookup(first, AT)
-post_call.delivered(current["asked"], False, AT)
+post_call.delivered(current["asked"], AT)
 rc, out = say(f"ok {first[0]} {first[2].lower()}")
 marks = {r["track_id"]: r["label"] for r in song_label.rows()}
 check("ok marks exactly those", rc == 0 and marks.get(songs[0]["track_id"]) == "ok"
       and marks.get(songs[2]["track_id"]) == "ok" and songs[1]["track_id"] not in marks, out)
-check("a reply resets the unanswered count", post_call.load()["unanswered"] == 0)
 check("approved songs are not offered again",
       not {songs[0]["track_id"], songs[2]["track_id"]} & set(daily_post.build(RESULT)["asked"]))
 n = len(song_label.rows())
@@ -456,7 +450,7 @@ daily_post.load_config = lambda: dict(base, channel_id="1")
 
 
 def deliver(plan=None, budget=40):
-    say("ask")
+    post_call.save({})
     d = Discord(plan)
     urllib.request.urlopen = d
     out = quiet(daily_post.deliver, RESULT, [], budget)
@@ -471,11 +465,11 @@ check("message, thread, two replies",
                 "/channels/102/messages", "/channels/102/messages"] and out == "posted the card; 2 of 2 thread messages confirmed", paths)
 check("no pings; nonce on every message",
       all(b["allowed_mentions"] == {"parse": []} and b["enforce_nonce"] for p, b in d.calls if p.endswith("messages")))
-check("what was asked is recorded", post_call.load()["unanswered"] == 1)
+check("what was asked is recorded", len(post_call.load()["asked"]) == 3)
 check("Discord's size limits", all(sum(len(e["title"]) + len(e["description"]) for e in b.get("embeds", [])) <= 6000
                                    and len(b.get("content") or "") <= 2000 for _, b in d.calls))
 d, out = deliver({1: refused(403)})
-check("refused → plain banner", out is None and len(d.calls) == 1 and post_call.load()["unanswered"] == 0)
+check("refused → plain banner", out is None and len(d.calls) == 1 and "asked" not in post_call.load())
 d, out = deliver({i: urllib.error.URLError(socket.gaierror("x")) for i in (1, 2, 3)})
 check("never reached Discord → plain banner", out is None and len(d.calls) == 3)
 d, out = deliver({1: TimeoutError()})
@@ -488,7 +482,7 @@ check("thread already there → reply into it", d.calls[2][0] == "/channels/101/
 d, out = deliver({2: refused(403)})
 check("no thread → replies in the channel", [p for p, _ in d.calls[2:]] == ["/channels/1/messages"] * 2)
 d, out = deliver({4: refused(403), 5: refused(403)})
-check("the ask that never arrived is not counted", out and post_call.load()["unanswered"] == 0)
+check("the ask that never arrived is not counted", out and "asked" not in post_call.load())
 d, out = deliver({i: urllib.error.URLError(socket.gaierror("x")) for i in range(2, 20)})
 check("lost thread messages are not claimed", out == "posted the card; 0 of 2 thread messages confirmed", out)
 d, out = deliver(budget=10)
@@ -576,9 +570,9 @@ spec.loader.exec_module(fresh)
 check("shipped config", fresh.load_config() == fresh.DEFAULTS, fresh.load_config())
 fresh._CFG_PATH = os.path.join(tmpdir, "c.yaml")
 with open(fresh._CFG_PATH, "w") as f:
-    f.write("post:\n  cards: 'off'\n  ask_songs: 99\n  ask_stop_after: nope\n")
+    f.write("post:\n  cards: 'off'\n  ask_songs: 99\n")
 cfg = fresh.load_config()
-check("bad values fall back", cfg["cards"] is False and cfg["ask_songs"] == 5 and cfg["ask_stop_after"] == 7, cfg)
+check("bad values fall back", cfg["cards"] is False and cfg["ask_songs"] == 5, cfg)
 with open(fresh._CFG_PATH, "w") as f:
     f.write("post: [1, 2\n")
 check("unreadable config → defaults", quiet(fresh.load_config) == fresh.DEFAULTS)

@@ -10,8 +10,7 @@ runs under the system Python.
 
 State (sampler_state 'post_call'):
   {"next": n, "letters": {"A": {track_id, name, artist_ids, artist_names, kind, at}},
-   "asked": {track_id: [times, last_ms]},   # "bring these back?" rotation
-   "unanswered": n, "stop_told": bool}      # delivered asks since the last reply
+   "asked": {track_id: [times, last_ms]}}   # "bring these back?" rotation
 """
 import string
 
@@ -82,22 +81,13 @@ def lookup(letters: list[str], now_ms: int) -> tuple[list[dict], list[str]]:
     return songs, missing
 
 
-def answered():
-    """The listener replied (or asked to be asked again): start counting afresh."""
+def delivered(track_ids: list[str], now_ms: int):
+    """A post went out: count its "bring these back?" songs, so the next one
+    offers others first."""
+    if not track_ids:
+        return
     state = load()
-    state["unanswered"], state["stop_told"] = 0, False
-    save(state)
-
-
-def delivered(track_ids: list[str], stop_told: bool, now_ms: int):
-    """A post went out: count its "bring these back?" songs, or remember that the
-    "stopped asking" note has been shown."""
-    state = load()
-    if track_ids:
-        asked = state.setdefault("asked", {})
-        for tid in track_ids:
-            asked[tid] = [(asked.get(tid) or [0, 0])[0] + 1, now_ms]
-        state["unanswered"] = int(state.get("unanswered") or 0) + 1
-    if stop_told:
-        state["stop_told"] = True
+    asked = state.setdefault("asked", {})
+    for tid in track_ids:
+        asked[tid] = [(asked.get(tid) or [0, 0])[0] + 1, now_ms]
     save(state)

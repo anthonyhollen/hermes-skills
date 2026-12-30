@@ -26,7 +26,8 @@ Thread on that message (`30 Dec · yesterday + your call`):
 2. **Your call**
    - 🕰️ *Bring these back?* — `post.ask_songs` buried favourites from `rotation.due_queue` that an
      `ok` would really place (not on today's list, blocked, retired, marked, unplayable or filtered).
-     Never-asked first, then least asked. Nothing when the reserved slot is off.
+     Never-asked first, then least asked, so unanswered posts walk through the queue; it never stops
+     asking (the user replies only when they want to fine-tune). Nothing when the reserved slot is off.
    - 🐢 *Too slow for the car?* — up to 5 favourites skipped in that day, with what the skip does
      (a throwback also rests `rest_days`). A guessed skip says *(probably)* and promises nothing. A
      song since played to the end, from anywhere, isn't listed.
@@ -41,13 +42,11 @@ Each asked song gets a letter: A … Z, then AA … ZZ, so none is reused until 
 |---|---|
 | `/profiling ok A C` | `song_label` `ok`: they can take the reserved slot, one a day (`rotation.md`); refused for a *Too slow* letter |
 | `/profiling slow B D` | `slow` mark: never composed; `slow undo` reverses the whole reply |
-| `/profiling ask` | start asking about buried favourites again |
 
-All or nothing: one unknown letter and nothing changes. No reply changes nothing. After
-`post.ask_stop_after` (7) posts that asked about buried favourites with no `ok` / `slow <letters>` /
-`ask`, it says so once and stops asking; *Too slow* still shows.
+All or nothing: one unknown letter and nothing changes. No reply changes nothing. One reply can mix
+letters from different days' posts.
 
-State: `sampler_state` key `post_call` = `{next, letters, asked, unanswered, stop_told}`.
+State: `sampler_state` key `post_call` = `{next, letters, asked}`.
 
 ## Delivery
 `spotify_refresh_wrapper.py` calls `daily_post.deliver()` after an ok refresh, in a thread with a
@@ -63,7 +62,7 @@ write (`playability.py`).
 
 ## Config, preview, rollback
 ```yaml
-post: {cards: true, channel_id: "1499972245437550602", ask_songs: 3, ask_stop_after: 7}
+post: {cards: true, channel_id: "1499972245437550602", ask_songs: 3}
 ```
 From `src/`: `python3 daily_post.py` prints the post for the current playlist (writes nothing);
 `python3 daily_post.py --send 1501742338639401071` sends it to the playground (letters not recorded,
