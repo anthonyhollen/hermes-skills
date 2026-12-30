@@ -1,5 +1,11 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.31.2 — 2026-12-30
+
+A dry run on a copy of the live database said "out for at least 14 days" for skipped throwbacks that
+return after 13: a refresh ends a minute past 03:00, and the post didn't subtract the 6 h slack
+`rotation.throwback_order` allows. It does now.
+
 ## 2.31.1 — 2026-12-30 (keep asking)
 
 User, on being told asks stop after 7 unanswered posts: they reply only when they want to fine-tune,

@@ -421,7 +421,8 @@ def too_slow(y: dict | None, lib: dict, now: int) -> list[dict]:
         if tid in state["cooldown"]:
             days = math.ceil((state["cooldown"][tid] - now) / DAY_MS)
         if s["source"] == "throwback" and rotation.enabled(rot):      # a skipped throwback also rests
-            days = max(days, math.ceil((s["served"] + float(rot["rest_days"]) * DAY_MS - now) / DAY_MS))
+            until = s["served"] + float(rot["rest_days"]) * DAY_MS - rotation.SLACK_MS     # as throwback_order counts
+            days = max(days, math.ceil((until - now) / DAY_MS))
         if tid in retired:
             when = "retired until you finish it"
         elif not s["sure"]:

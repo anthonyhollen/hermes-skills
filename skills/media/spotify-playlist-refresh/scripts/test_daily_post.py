@@ -393,6 +393,9 @@ since = {fav_skip: {"last_full_ms": PREV + 12 * HOUR}}
 check("a favourite played to the end since isn't offered for a ban",
       fav_skip not in [x["track_id"] for x in daily_post.too_slow(y, since, AT)]
       and fav_skip in [x["track_id"] for x in daily_post.too_slow(y, {}, AT)])
+late = dict(y, songs=[dict(x, served=x["served"] + 64_000) for x in y["songs"]])   # a refresh ends past 03:00
+when = {x["track_id"]: x["when"] for x in daily_post.too_slow(late, {}, AT)}
+check("a minute past 03:00 doesn't add a day to the rest", when[fav_skip] == "out for at least 13 days", when[fav_skip])
 card9 = daily_post.report_card(y, set(), None, 9)["description"]
 check("the pointer counts every skipped favourite", "+ 9 favourites skipped: see next message" in card9, card9)
 
