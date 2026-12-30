@@ -1,7 +1,7 @@
 ---
 name: morning-brief
 description: "Use for questions or changes about the 7:30am morning news brief — a missing or duplicate story, a feed down, adding feeds/topics, feed_doctor, format or model changes, or the reader's 👍/👎 article ratings (feedback.py)."
-version: 1.14.0
+version: 1.14.1
 author: Nous Research
 license: MIT
 metadata:

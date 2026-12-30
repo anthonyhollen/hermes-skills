@@ -73,7 +73,7 @@ FEEDS = [
     # source (avg 0 chars), i.e. 26% of everything fetched for zero contribution. It was
     # A-tier, so it looked like a strong AI source while supplying nothing. feed_doctor
     # found only one FULL-content candidate for this slot — Simon Willison, already
-    # subscribed below. OpenAI news (147 chars), Google AI (98), DeepMind (21) are teasers.
+    # subscribed then (removed 2026-12-30). OpenAI news (147 chars), Google AI (98), DeepMind (21) are teasers.
     ("Ars Technica AI",     "https://arstechnica.com/ai/feed/",                     "ai",    "A"),
     # Added 2026-09-05: AI-only cut of The Verge — same-day on major model launches.
     ("The Verge AI",        "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", "ai", "A"),
@@ -81,7 +81,8 @@ FEEDS = [
     # (last ok 2026-09-02). Was recovered once before via the /category/ai/feed/ URL.
     # B-tier
     ("OpenAI Blog",         "https://openai.com/blog/rss.xml",                     "ai",    "B"),
-    ("Simon Willison",      "https://simonwillison.net/atom/everything/",          "ai",    "B"),
+    # Simon Willison REMOVED 2026-12-30 (reader's call): all 6 downvotes were quote posts or
+    # tool release notes, and none of the last month's 5 shown items was upvoted. Don't re-add.
     ("SemiAnalysis",        "https://www.semianalysis.com/feed",                    "ai",    "B"),
     ("Import AI",           "https://importai.substack.com/feed",                   "ai",    "B"),
     ("The Decoder",         "https://the-decoder.com/feed/",                        "ai",    "B"),

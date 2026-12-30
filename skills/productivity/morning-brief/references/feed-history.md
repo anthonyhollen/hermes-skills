@@ -117,4 +117,6 @@ flagged as roundups), so it contributes fast signal to the maybe pool without cr
 first-party coverage — which is why it is C, not B. The podcast/interview episodes in the same
 feed are title-demoted as roundups, so they cost nothing.
 
-
+**Removed 2026-12-30: Simon Willison** (ai, B), at the reader's request: quote posts, tool release
+notes and personal project posts were not of interest. Don't re-add it from a `feed_doctor`
+suggestion.

@@ -3,6 +3,12 @@
 Per-tune-up provenance. Older per-bug history lives in `references/pitfalls-log.md`
 (31 entries relocated from SKILL.md) and `references/session-fixes.md`.
 
+## 1.14.1 — 2026-12-30 (Simon Willison removed)
+
+The reader asked for the feed to go. Ratings to 26 Dec: 14 rated, 8 👍 (posts about new
+models, which other AI feeds also carry) and 6 👎 (4 "Quoting …", 2 tool release notes). In the
+last month: 5 shown, none upvoted. Past ratings stay in `feedback.json`.
+
 ## 1.14.0 — 2026-12-26 (repeats, missing summaries, deals, interest match)
 
 A review of 30 days of briefs (228 articles) found five things still wrong. The reader: "I
