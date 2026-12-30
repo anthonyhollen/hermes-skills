@@ -188,7 +188,7 @@ def _group(source: str, meta: dict) -> str | None:
     if source == "llm":
         return "more" if meta.get("mf") else "never"
     if source == "wildcard":
-        return "fan" if meta.get("sc") else "released"
+        return "more" if meta.get("mf") else "fan" if meta.get("sc") else "released"
     return "graph" if source == "discovery" else None
 
 

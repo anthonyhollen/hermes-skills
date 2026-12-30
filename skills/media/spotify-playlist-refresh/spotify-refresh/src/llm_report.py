@@ -217,7 +217,7 @@ def build_report(now_ms: int | None = None) -> str:
         else f"Last {skip_signals.REBUILD_DAYS - 1} days"
     out.append(f"**{label}**")
     out.append(f"Skipped **{_pct(k, f + k)}** of new songs ({k} of {f + k}) · finished {_pct(f, f + k)}")
-    for src, name in (("llm", "Picks"), ("wildcard", "New releases")):
+    for src, name in (("llm", "Picks"), ("wildcard", "New releases + your artists")):
         sf, sk = _sum(tallies, (src,))
         if sf + sk:
             out.append(f"• {name}: {sk} of {sf + sk} skipped ({_pct(sk, sf + sk)})")
@@ -288,6 +288,7 @@ def supply_and_tuner_lines(now: int) -> list[str]:
                    f"DeepSeek {sup['picks_usable']} usable picks"
                    + (f" ({round(100 * share)}% were artists you know)" if isinstance(share, (int, float)) else "")
                    + f", {sup['releases']} new releases"
+                   + (f", {sup['artist']} by artists you finish" if sup.get("artist") else "")
                    + (f", {sup['scouted']} from fan playlists." if sup["scouted"] else "."))
     out += tuner.report_lines(now)
     return out

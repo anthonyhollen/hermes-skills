@@ -190,6 +190,12 @@ CREATE TABLE IF NOT EXISTS llm_pick (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_pick_track ON llm_pick(track_id);
 CREATE INDEX IF NOT EXISTS idx_llm_pick_key   ON llm_pick(norm_key);
+-- v2.33 a finished artist's releases (llm_discovery.artist_songs), read every artist_rescan_days
+CREATE TABLE IF NOT EXISTS artist_catalogue (
+    artist_id  TEXT PRIMARY KEY,
+    scanned_at INTEGER NOT NULL,     -- unix ms
+    albums     TEXT                  -- JSON [{id, name, release_date, album_type}], newest first
+);
 -- Release-scan cache (v2.20.1): an artist's album list is re-fetched at most every
 -- release_rescan_hours; album track lists never change, so they are kept.
 CREATE TABLE IF NOT EXISTS release_scan (

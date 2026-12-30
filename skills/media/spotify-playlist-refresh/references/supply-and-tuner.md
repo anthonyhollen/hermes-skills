@@ -46,6 +46,23 @@ first).
   - When `prompt_chars_max` bites, the longest of DO_NOT_SUGGEST / LIBRARY_ARTISTS / ALREADY_HEARD loses its
     oldest name first (none below 20).
   - Preview (12-10): 136 names, 10.2k prompt chars.
+- **Songs by artists you finish** (2.33.0, `finished_artists` / `artist_songs`, nightly before the release
+  scan; 0 tokens). User, 2026-12-30: in place of the fan playlists.
+  - **Who:** primary artists with ≥ 10 finished plays of ≥ 2 different songs, ≥ 90% of finished + skipped
+    plays finished, over 90 days of all profiled listening. Blocklisted songs don't count. The 31 artists the
+    user approved by name (`artist_approved`) need only 80% (they were 85–95%+ that day).
+  - **What:** unheard songs from their singles / albums (10 newest of each), one per release, title track
+    first; primary artist only; 2018+, no J-pop / version / slow-word / soundtrack titles. **No tempo
+    check** (no audio features), so slower songs can get through.
+  - **Calls:** ≤ 30 a night, spread over artists; release lists kept 14 days (`artist_catalogue`), track
+    lists for good. Covering everyone takes several nights. Stored as `llm_pick` kind `artist`.
+  - **Playlist:** ≤ 5 a day, one per artist, picked before the favourites (artist cap), longest-waiting
+    artist first. Source `wildcard` with "more from", so the post lists them under *More from artists you
+    finished*; new releases keep their wildcard slots, the overflow comes from DeepSeek's.
+  - A quick skip counts even when the song never reached `track_cache`; wrap-around replay skips don't.
+  - A failure here is recorded in `detail.artist_songs`, never a `partial` batch (its retry pays DeepSeek).
+  - A song whose main artist has finished recommended songs is no longer rejected as `known_artist`
+    because of a featured guest.
 - **Fan-playlist scout** (`scout_find_playlists` / `scout_new_songs`, nightly BEFORE the release scan —
   that scan runs until ~30 s are left; 0 tokens)
   - **OFF since 2.32.0** (`scout_enabled: false`, user, 2026-12-30): skipped 61% over 10–30 Dec, 93% over
@@ -143,6 +160,7 @@ no new songs by design). The tuner never fixes supply by itself.
 | Composition | `composition.core` 14 / `throwback` 10 |
 | Layout | `new_music_layout: mix` |
 | Scout | `scout_enabled: false` |
+| Songs by finished artists | `artist_songs_enabled: false` |
 | Already-heard list | `known_suggested_max: 0` |
 | Liked releases | `liked_release_max: 0` (the cool-off exemption also needs `liked_min_full_plays` very high) |
 | More-from | `more_from_max_slots: 3` |

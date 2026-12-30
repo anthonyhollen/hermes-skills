@@ -111,10 +111,14 @@ def substitute(track: dict) -> dict | None:
     """A spare for a track of the last compose that turned out greyed out: same
     section first, under the same guardrails, never a song already on the
     playlist or handed out before. None = nothing left."""
-    for section in _SPARE_ORDER.get(track.get("source"), ("core", "throwback")):
+    order = _SPARE_ORDER.get(track.get("source"), ("core", "throwback"))
+    if track.get("origin") == "artist":       # v2.33: only an artist song is replaced by one (daily maximum)
+        order = ("artist",) + order
+    for section in order:
         if section in _SPARES:
             picker, candidates, cap, counts = _SPARES[section]
-            got = picker.fill(candidates(), 1, section_cap=cap, source=section, counts=counts)
+            got = picker.fill(candidates(), 1, section_cap=cap,
+                              source="wildcard" if section == "artist" else section, counts=counts)
             if got:
                 return got[0]
     return None
@@ -126,9 +130,11 @@ def recount(info: dict, tracks: list[dict]) -> dict:
     counts = {src: len(of(src)) for src in ("core", "throwback", "llm", "encore", "wildcard")}
     counts["more_from"] = sum(1 for t in of("llm") if t.get("_more_from"))
     counts["scouted"] = sum(1 for t in of("wildcard") if t.get("origin") == "scout")
+    counts["artist_songs"] = sum(1 for t in of("wildcard") if t.get("origin") == "artist")
     info.update({k: v for k, v in counts.items() if k in info})
     if "llm_target" in info:        # a DeepSeek compose: the note follows the final list
-        info["note"] = _llm_note(info["llm"], info["wildcard"], _NOTE_STATUS, info["encore"])
+        info["note"] = _llm_note(info["llm"], info["wildcard"], _NOTE_STATUS, info["encore"],
+                                 info.get("artist_songs", 0))
     return info
 
 
@@ -447,9 +453,10 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
             # a release by a known artist is OK once they have been unheard for the cool-off
             blocked_artist = (lambda a: ld.release_blocked_artist(a, rctx)) if release else \
                              (lambda a: a in known and a not in positive)
+            own = _primary_artist(c) in positive        # their own song: a featured guest doesn't block it
             return not (_is_heard(c, heard_ids, heard_sigs) or ld.base_sig(c) in heard_base
                         or (skipped and c["track_id"] in skipped)
-                        or any(blocked_artist(a) for a in (c.get("artist_ids") or []))
+                        or (not own and any(blocked_artist(a) for a in (c.get("artist_ids") or [])))
                         or ld.is_japanese(c.get("name", ""), c.get("artist_names") or [],
                                           c.get("album_name", ""), blocked_names)
                         or ld.bad_version(c.get("name", ""), c.get("duration_ms"), cfg["min_duration_s"]))
@@ -493,7 +500,7 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
         return dict(empty, status={"status": "error", "age_h": None, "error": f"{type(e).__name__}: {e}"})
 
 
-def _llm_note(n_llm: int, n_wild: int, status: dict, n_encore: int = 0) -> str | None:
+def _llm_note(n_llm: int, n_wild: int, status: dict, n_encore: int = 0, n_artist: int = 0) -> str | None:
     """One honest banner line when favourites filled new-song slots, or when the
     DeepSeek picks are short because the batch failed or went stale (never any
     model text). Only first listens (picks, releases) count as new; repeats
@@ -504,7 +511,8 @@ def _llm_note(n_llm: int, n_wild: int, status: dict, n_encore: int = 0) -> str |
     healthy = st == "ok" and age is not None and age <= 30
     if not filled and (healthy or n_llm + n_encore >= LLM_COUNT):
         return None
-    note = (f"DeepSeek picks {n_llm}, new releases {n_wild}"
+    note = (f"DeepSeek picks {n_llm}, new releases {n_wild - n_artist}"
+            + (f", from artists you finish {n_artist}" if n_artist else "")
             + (f", repeats {n_encore}" if n_encore else "") + " today")
     if not healthy:
         reason = {"none": "no DeepSeek run yet", "error": "the last DeepSeek run crashed",
@@ -518,6 +526,44 @@ def _llm_note(n_llm: int, n_wild: int, status: dict, n_encore: int = 0) -> str |
         note += f" ({reason})"
     tail = f"favourites filled {filled} of {slots} new-song slots" if filled else "topped up with other new songs"
     return f"{note}; {tail}"
+
+
+def _artist_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | None) -> list[dict]:
+    """v2.33: stored unheard songs by artists the listener nearly always finishes
+    (llm_discovery.finished_artists, re-checked today), one per artist in turn —
+    the artist who has waited longest first. DB only; any failure → none."""
+    try:
+        import llm_discovery as ld
+        cfg = ld.load_config()
+        if not ld._truthy(cfg.get("artist_songs_enabled")):
+            return []
+        eligible = ld.finished_artists(cfg, int(datetime.now(timezone.utc).timestamp() * 1000))
+        if not eligible:
+            return []
+        heard_base, blocked_names = ld.heard_base_sigs(heard_ids), ld._blocked_names(cfg)
+        by_artist: dict[str, list] = {}
+        for c in _dedupe_tracks(ld.load_candidates("artist", cfg["artist_songs_max_age_days"])):
+            if (c.get("_artist_id") != _primary_artist(c) or _is_heard(c, heard_ids, heard_sigs)
+                    or ld.base_sig(c) in heard_base or (skipped and c["track_id"] in skipped)
+                    or ld.is_japanese(c.get("name", ""), c.get("artist_names") or [], c.get("album_name", ""),
+                                      blocked_names)
+                    or ld.bad_version(c.get("name", ""), c.get("duration_ms"), cfg["min_duration_s"])):
+                continue
+            c["_more_from"] = True
+            by_artist.setdefault(c["_artist_id"], []).append(c)
+        turns = ld.artist_turns([a for a in eligible if a in by_artist])
+        return _round_robin([c for a in turns for c in by_artist[a]], _primary_artist)
+    except Exception as e:
+        print(f"⚠️  songs by finished artists unavailable ({type(e).__name__}: {e})", file=sys.stderr)
+        return []
+
+
+def _artist_songs_max() -> int:
+    try:
+        import llm_discovery as ld
+        return max(0, int(ld.load_config()["artist_songs_max"]))
+    except Exception:
+        return 0
 
 
 def _history_fill(pool: list, picker, hist_ids: list, history_filled: int):
@@ -632,6 +678,15 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
             except Exception as e:  # never cost the refresh: the lottery takes the slot
                 print(f"⚠️  buried favourite unavailable ({type(e).__name__}: {e})", file=sys.stderr)
 
+        # ── 1a2. v2.33 unheard songs by artists the listener nearly always finishes,
+        #        also before core, so their favourites can't use up the artist cap.
+        #        They fill new-song slots: the wildcard ones first ────────────────
+        artist_cands, more = [], []
+        if use_llm:
+            artist_cands = _artist_candidates(heard_ids, heard_sigs, skipped)
+            more = picker.fill(artist_cands, min(_artist_songs_max(), WILDCARD_COUNT + LLM_COUNT),
+                               section_cap=1, source="wildcard", counts=new_artists)
+
         core = picker.fill(core_order, core_n, source="core", counts=core_counts)
 
         # ── 1b. Throwbacks (v2.26): loved songs that are not current favourites,
@@ -668,22 +723,26 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
         #       appended last they always lost the combined per-artist cap) ───
         if use_llm:
             # new_artists: one song per new artist across wildcard + llm
-            wildcard = picker.fill(wild_cands, WILDCARD_COUNT, section_cap=1, source="wildcard", counts=new_artists)
+            wildcard = picker.fill(wild_cands, min(WILDCARD_COUNT, WILDCARD_COUNT + LLM_COUNT - len(more)),
+                                   section_cap=1, source="wildcard", counts=new_artists)
+            over = max(0, len(more) + len(wildcard) - WILDCARD_COUNT)    # from DeepSeek's slots
             # Encores (finished DeepSeek songs coming back) take up to encore_slots of
             # the llm slots; their artist may also get a new pick (a liked new artist).
-            encore = picker.fill(enc_cands, enc_slots, section_cap=1, source="encore", counts=enc_counts)
+            encore = picker.fill(enc_cands, min(enc_slots, LLM_COUNT - over), section_cap=1, source="encore",
+                                 counts=enc_counts)
             # At most more_from_max_slots go to more songs by artists already finished;
             # the rest are artists the listener has never heard (interleaved for the layout).
-            n_slots = LLM_COUNT - len(encore)
+            n_slots = LLM_COUNT - len(encore) - over
             llm_mf = picker.fill([c for c in llm_cands if c.get("_more_from")], min(mf_slots, n_slots),
                                  section_cap=1, source="llm", counts=new_artists)
             llm_new = picker.fill([c for c in llm_cands if not c.get("_more_from")], n_slots - len(llm_mf),
                                   section_cap=1, source="llm", counts=new_artists)
             llm = _spread(llm_new, llm_mf)
             # v2.30: encores stay within encore_slots — a short night goes to releases, then favourites
-            if len(encore) + len(llm) < LLM_COUNT:      # v2.28: more new releases / scouted songs
-                wildcard += picker.fill(wild_cands, LLM_COUNT - len(encore) - len(llm), section_cap=1,
-                                        source="wildcard", counts=new_artists)
+            short = LLM_COUNT - len(encore) - len(llm) - over
+            if short > 0:                                # v2.28: more new releases / scouted songs
+                wildcard += picker.fill(wild_cands, short, section_cap=1, source="wildcard", counts=new_artists)
+            wildcard = more + wildcard
         else:
             wildcard = picker.fill(wild_cands, WILDCARD_COUNT, source="wildcard")
             encore, llm = [], []
@@ -756,6 +815,7 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
     if use_llm and not inactive:
         _SPARES.update(llm=(picker, lambda: llm_cands, 1, new_artists),
                        wildcard=(picker, lambda: wild_cands, 1, new_artists),
+                       artist=(picker, lambda: artist_cands, 1, new_artists),
                        encore=(picker, lambda: enc_cands, 1, enc_counts))
     elif not inactive:
         _SPARES.update(discovery=(picker, lambda: disc_cands, MAX_PER_ARTIST, None),
@@ -776,8 +836,9 @@ def compose_playlist(affinity_scores: dict[str, float], dry_run: bool = False,
                      "scouted": sum(1 for t in wildcard if t.get("origin") == "scout"),
                      "levers": dict(LEVERS), "throwback_target": THROWBACK_COUNT, "front_window": FRONT_WINDOW,
                      "release_pool": len(wild_cands), "batch_status": llm_status.get("status"),
+                     "artist_songs": len(more), "artist_pool": len(artist_cands),
                      "batch_age_h": llm_status.get("age_h"), "layout": NEW_MUSIC_LAYOUT,
-                     "note": _llm_note(len(llm), len(wildcard), llm_status, len(encore))}
+                     "note": _llm_note(len(llm), len(wildcard), llm_status, len(encore), len(more))}
     LAST_INFO.update(rot_info)
     return _apply_layout(pool, inactive=inactive, use_llm=use_llm)
 

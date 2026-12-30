@@ -227,6 +227,7 @@ def supply(now: int, cfg: dict) -> dict:
             "picks_usable": (f.get("pick") or {}).get("resolved", 0),
             "releases": (f.get("new_release") or {}).get("resolved", 0),
             "scouted": f.get("scout", 0) if isinstance(f.get("scout"), int) else 0,
+            "artist": f.get("artist", 0) if isinstance(f.get("artist"), int) else 0,
             "known_artist_share": d.get("known_artist_share")}
 
 
@@ -354,6 +355,7 @@ def run_nightly(now_ms: int | None = None, dry: bool = False) -> dict | None:
         alarm = (f"Only {sup['avg_new']:g} new songs per playlist lately (target {cur['new']}, repeats not "
                  f"counted): last night "
                  f"DeepSeek {sup['picks_usable']} usable picks, {sup['releases']} new releases"
+                 + (f", {sup['artist']} by artists you finish" if sup.get("artist") else "")
                  + (f", {sup['scouted']} scouted." if sup["scouted"] else "."))
     totals = {g: list(_sum(recs, g)) for g in ("new", "throwback", "fav", "encore")}
     out = {"at": now, "mode": cfg["mode"], "decision": dec, "current": cur, "alarm": alarm,

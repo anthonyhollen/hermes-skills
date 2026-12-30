@@ -172,6 +172,45 @@ llm_discovery:
   liked_artist_days: 90        # liked artists = ≥ liked_min_full_plays full plays in this window: their NEW
   liked_min_full_plays: 3      # releases are new songs (no known-artist cool-off) …
   liked_release_max: 20        # … the top this-many scanned for releases after the positive artists
+  artist_songs_enabled: true   # unheard songs by artists you nearly always finish, in place of the fan playlists
+  artist_songs_max: 5          # … per playlist, one per artist, in the wildcard slots first
+  artist_min_finished: 10      # … an artist qualifies with ≥ this many finished plays of ≥ 2 songs, ≥ 90% finished,
+  artist_window_days: 90       #     in this window (all your listening, not only new songs)
+  artist_approved_finish_share: 0.8   # … but only ≥ this for the artists you approved (2026-12-30), listed here
+  artist_approved:
+    - "5dCvSnVduaFleCnyy98JMo"   # Heize
+    - "5deOsjuFTKrNMJW3rKuL8S"   # RESCENE
+    - "1SIocsqdEefUTE6XKGUiVS"   # BABYMONSTER
+    - "2GQxKDojobwBjZMPf7aoh0"   # Billlie
+    - "7nScMbyBG94XsSpe7yrImS"   # Gyubin
+    - "6EB5QC7lGAu7bSuWQ416d4"   # izna
+    - "5dEBuZjTtE68uDgCs23Kuv"   # BVNDIT
+    - "28ot3wh4oNmoFOdVajibBl"   # NMIXX
+    - "24nUVBIlCGi4twz4nYxJum"   # fromis_9
+    - "0XATRDCYuuGhk0oE7C0o5G"   # MAMAMOO
+    - "0dXoF2Q2WnVrhRT26SJNvs"   # Baby DONT Cry
+    - "15JWJu72hLPUmB0L2RMusu"   # HEART OF WOMAN
+    - "5V1qsQHdXNm4ZEZHWvFnqQ"   # Dreamcatcher
+    - "7mgY992t7YTx6UELsoIMRa"   # WOOAH
+    - "73KMbnxZVe8VaUzS5yYTyg"   # Spica
+    - "5LWkv2hDbDwZL3zNwZYNPx"   # Weki Meki
+    - "1mDDvUPSs2dSr4QKAQmOql"   # LIMELIGHT
+    - "4GJ6xDCF5jaUqD6avOuQT6"   # FIFTY FIFTY
+    - "3FvFhUWP00xtwBrHtby3v8"   # ILY:1
+    - "48xyu8QHo1IhsQZGlgNGYZ"   # UNIS
+    - "1OjJhleIzE5CS1BGmVQplW"   # Queenz Eye
+    - "2uGx10VkBrI3GBvnQl81du"   # MAMAMOO+
+    - "4hozqATxbpy9TwKWRT8QVO"   # Rocket Punch
+    - "1YPfjEiECyLURKu09GfilS"   # SAY MY NAME
+    - "64XtE3KrOhSYaS3dX04kI1"   # LUNARSOLAR
+    - "0ON7aUm308hzonzZGpZUvB"   # AtHeart
+    - "3ILvL0HM0cST4iR8RzQh2V"   # DreamNote
+    - "6QyO41KctzGc70mVaVnXQO"   # CLC
+    - "1HiZjIv6iLp9cs5vX0AJKo"   # BESTie
+    - "2019zR22qK2RBvCqtudBaI"   # OH MY GIRL
+    - "2ujaWf015QoP7x1u20Yq5G"   # BLACKSWAN
+  artist_calls_per_night: 30   # Spotify catalogue calls the 01:20 job may spend on it (guard: 120 an hour).
+                               #     Songs with a scout_exclude_title_words word (ballad, soundtrack …) are skipped.
   scout_enabled: false         # OFF 2026-12-30 (user): fan-playlist songs were skipped 61% (93% over 26-30 Dec).
                                # false = no nightly search AND stored finds are not composed. The scout reads
                                # 2025+ songs by unheard artists from public girl-group fan playlists.

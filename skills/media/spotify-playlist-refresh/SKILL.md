@@ -1,7 +1,7 @@
 ---
 name: spotify-playlist-refresh
-description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (18 current favourites + 6 throwbacks + 16 new songs: DeepSeek picks, liked artists' new releases; front-loaded), sampler-based skip detection (cooldown / demotion / retirement after 3 skip days) and a nightly auto-tuner. Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
-version: 2.32.0
+description: "Spotify playlist refresh: affinity-based scoring → 40-track daily playlist (18 current favourites + 6 throwbacks + 16 new songs: DeepSeek picks, finished artists' songs; front-loaded), sampler-based skip detection (cooldown / demotion / retirement after 3 skip days) and a nightly auto-tuner. Implementation in ~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/"
+version: 2.33.0
 platforms: [linux]
 prerequisites:
   python: "3.11+"
@@ -86,9 +86,9 @@ Skill root: `scripts/test_*.py` (+ `fixtures/`), `references/`, and
   category exclusions are dropped before scoring (`references/filters.md`).
 - **Compose (03:00, DB only — no API calls)** — 40 tracks:
   - **18 favourites** (`core`) + **6 throwbacks** + 16 new songs: **12 DeepSeek
-    picks** (`llm`; ≤ 3 `encore` repeats, ≤ 6 "more from") + **4 wildcards** (similar /
-    liked artists' ≤ 30-day releases; fan-playlist scout off), which also fill
-    empty DeepSeek slots;
+    picks** (`llm`; ≤ 3 `encore` repeats, ≤ 6 "more from") + **4 wildcards**: ≤ 5
+    songs by artists you finish (`artist_songs_*`), then similar / liked artists'
+    ≤ 30-day releases, which also fill empty DeepSeek slots;
   - `front` layout (v2.28): 1–2 favourites, then new + favourite to position 22,
     strongest new songs first;
   - every guardrail applied while picking (`_Picker`).

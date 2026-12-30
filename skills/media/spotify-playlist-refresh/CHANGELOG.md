@@ -1,5 +1,21 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.33.0 — 2026-12-30 (more from artists you finish)
+
+The user, after the fan playlists went: give that share to songs by artists they finish, e.g. more Heize.
+There was a per-artist signal, but it counted only recommended songs, nothing fetched an artist's other
+songs, and DeepSeek's one new Heize pick ("Jenga", 29 Dec) was rejected because its featured guest was a
+"known artist". The user approved the artists with 10+ finished plays (31 of them), not those below.
+
+- **Who:** ≥ 10 finished plays of ≥ 2 songs, ≥ 90% finished, 90 days, all listening. The 31 approved
+  artists (`artist_approved`) need only 80%: counting quick skips, some sit at 85–89%.
+- **What:** up to 5 unheard songs a day, one per artist, under *More from artists you finished*. The 01:20
+  job reads their releases (≤ 30 Spotify calls a night, cached; 0 DeepSeek tokens); 03:00 reads only the
+  database. Coverage grows over the first nights.
+- **Guest fix:** a pick whose main artist has finished recommended songs is not blocked by a featured guest.
+- New releases keep their slots; artist songs beyond the four wildcard slots come from DeepSeek's.
+- Off: `artist_songs_enabled: false`.
+
 ## 2.32.0 — 2026-12-30 (fan playlists off)
 
 Reported: today's fan-playlist songs were terrible. All three the Pi saw played on 30 Dec were skipped.

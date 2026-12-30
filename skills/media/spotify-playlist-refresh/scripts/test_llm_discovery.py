@@ -438,6 +438,18 @@ check("late-stage crash → partial (02:20 retries), not error", st5[0] == "part
 check("late-stage crash recorded", "releases" in json.loads(st5[1]).get("stage_errors", {}), st5[1][:200])
 check("late-stage crash → picks loadable", len(L.load_candidates("pick", 7)) > 0)
 L.fetch_new_releases = orig_rel
+# v2.33: the artist-song stage is free and optional — its failure must not cost a paid retry
+orig_art = L.artist_songs
+L.artist_songs = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("artist boom"))
+L._chat = fake_chat_factory([{"content": json.dumps(reply2), "finish_reason": "stop", "usage": {}}])
+r5b = L.run("tok", force=True, daytime=True)
+with db.get_conn() as conn:
+    st5b = conn.execute("SELECT status, detail FROM llm_batch ORDER BY batch_id DESC LIMIT 1").fetchone()
+d5b = json.loads(st5b[1])
+check("artist stage crash → still ok, recorded, said in the summary",
+      st5b[0] == "ok" and "artist boom" in d5b["artist_songs"]["error"] and not d5b.get("stage_errors")
+      and "songs by artists you finish failed" in r5b["summary"], (st5b[0], r5b["summary"]))
+L.artist_songs = orig_art
 items_with_null = _dicts_test = L._dicts([None, {"a": 1}, "x"])
 check("_dicts drops nulls", items_with_null == [{"a": 1}])
 check("_sane_track cleans artists", L._sane_track({"artists": [None, {"id": "x"}], "album": None})
@@ -1255,7 +1267,7 @@ rep9 = R.build_report(_sgt9(12, "23:30"))
 for want in ("## 🎧 DeepSeek skip report — Mon 12 Oct\n\n**Today**\n",
              "Skipped **1 of 3** new DeepSeek songs (33%) · finished 2\nRepeats of songs you'd finished: skipped 1 of 1\n\n",
              "**Since DeepSeek started (6 Oct)**\nSkipped **29%** of new songs (4 of 14) · finished 71%",
-             "• Picks: 3 of 12 skipped (25%)\n• New releases: 1 of 2 skipped (50%)\n• Repeats: 1 of 2 skipped",
+             "• Picks: 3 of 12 skipped (25%)\n• New releases + your artists: 1 of 2 skipped (50%)\n• Repeats: 1 of 2 skipped",
              "**Before DeepSeek** (artist-graph discovery, 1–6 Oct)\nSkipped **74%** (17 of 23) · finished 26%\n\n",
              "✅ **Better than before:** 45 points fewer skips (29% vs 74% skipped)\n-# 95% range: ",
              "**Skipped per day** (new songs)\n```\nSat 10 Oct    1 of 6    17%  ██\nSun 11 Oct    2 of 5    40%  ████\n"
