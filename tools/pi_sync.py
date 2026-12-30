@@ -125,6 +125,9 @@ RUNS_BY = {
     "profiling_pause.py": "now", "spotify_profiling.py": "now", "nearest_carpark.py": "now",
     "reminder.py": "cc_payment_reminder.py", "payments.py": "cc_payment_reminder.py",
 }
+SYNC_TITLE = "Hermes Skills sync"
+# commit subject prefixes for work on the sync itself, whichever skill's notes it also touches
+SYNC_NAMES = ("pi_sync", "hermes-skills", "hermes-skills-sync")
 ALERT_TITLES = (  # alert key prefix -> card title
     ("conflict", "\U0001F6D1 Sync conflict: nothing applied"),
     ("blocked-", "\U0001F6D1 Not applied: checks failed"),
@@ -236,7 +239,7 @@ def post_discord(content="", embeds=None):
 def alert_card(key, text):
     title = next((t for prefix, t in ALERT_TITLES if key.startswith(prefix)), "\u26a0\ufe0f Sync alert")
     return {"title": title, "description": text[:3900], "color": RED,
-            "footer": {"text": "hermes-skills sync"}}
+            "footer": {"text": SYNC_TITLE}}
 
 
 def alert(state, key, text, enabled=True):
@@ -331,8 +334,10 @@ def heading_title(lines):
 def live_line(files, owner_of, runs):
     """When a change from GitHub is used. The files are already written; a cron job picks
     them up at its next run. runs is None if the schedule couldn't be read."""
+    if "tools/pi_sync.py" in files and not any(map(is_code, files)):  # docs alongside don't count
+        return "Live after its self-test"
     if not any(live_path(f) for f in files):
-        return "Live after its self-test" if "tools/pi_sync.py" in files else "Repo only, nothing to deploy"
+        return "Repo only, nothing to deploy"
     times, waits, unknown = [], set(), False
     for f in filter(is_code, files):
         name = os.path.basename(f)
@@ -390,21 +395,25 @@ def commit_item(sha, from_pi, runs):
     m = re.match(r"([a-z0-9][a-z0-9_-]*)(?: v?(\d+(?:\.\d+)+))?: (.+)", subject)
     named, version, rest = m.groups() if m else (None, None, None)
     skills = sorted(counts, key=lambda k: (k != named, -counts[k], k))
-    if named not in counts:
-        version = None
-    if not version and skills and skills[0] in dir_of and (len(skills) == 1 or skills[0] == named):
-        text = read("show", f"{sha}:{dir_of[skills[0]]}/SKILL.md", check=False)
-        front = re.match(r"---\n(.*?)\n---", text, re.S)
-        found = front and re.search(r"^\s*version:\s*[\"']?v?(\d[\w.\-]*)", front.group(1), re.M)
-        version = found.group(1) if found else None
-    if skills:
+    about_sync = named in SYNC_NAMES or (not skills and "tools/pi_sync.py" in files)
+    if not about_sync:
+        if named not in counts:
+            version = None
+        if not version and skills and skills[0] in dir_of and (len(skills) == 1 or skills[0] == named):
+            text = read("show", f"{sha}:{dir_of[skills[0]]}/SKILL.md", check=False)
+            front = re.match(r"---\n(.*?)\n---", text, re.S)
+            found = front and re.search(r"^\s*version:\s*[\"']?v?(\d[\w.\-]*)", front.group(1), re.M)
+            version = found.group(1) if found else None
+    if about_sync:
+        title = f"{SYNC_TITLE} {version}" if version else SYNC_TITLE
+    elif skills:
         labels = [SKILL_CARDS[k][0] if k in SKILL_CARDS else k.replace("-", " ").capitalize()
                   for k in skills]
         if version:
             labels[0] += f" {version}"
         title = " + ".join(labels[:2]) + (f" +{len(labels) - 2} more" if len(labels) > 2 else "")
     else:
-        title = "Skills sync" if "tools/pi_sync.py" in files else "Repo files"
+        title = "Repo files"
 
     logs = [f for f in files if os.path.basename(f).lower() == "changelog.md"]
     added = []
@@ -413,7 +422,7 @@ def commit_item(sha, from_pi, runs):
         added = [d[1:] for d in diff if d.startswith("+") and not d.startswith("+++")]
     line = notify_text(body.split("\n")) or notify_text(added)
     if not line and not subject.startswith("pi: "):
-        line = rest if named and (named in counts or named == "pi_sync") else subject
+        line = rest if named and (named in counts or named in SYNC_NAMES) else subject
     if not line:
         line = heading_title(added) or ("Code changed; no summary written" if any(map(is_code, files))
                                         else "Notes updated; no code changed")
