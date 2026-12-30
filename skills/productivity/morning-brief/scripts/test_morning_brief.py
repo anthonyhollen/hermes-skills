@@ -1452,9 +1452,22 @@ r_ = [judged(art("low score two outlets", "p " * 40, "R1", score=1.0, n=2), fit=
       judged(art("one outlet fit two", "s " * 40, "R4", score=500.0, n=1), fit=2)]
 check("1.15 editor: ranked by outlets covering, then fit, then score",
       [a["source"] for a in E.eligible(r_, {})] == ["R3", "R1", "R2", "R4"], [a["source"] for a in E.eligible(r_, {})])
+def _tie(word, sec, score, fit=2, n=1):
+    return judged(art(f"{word}one {word}two {word}three", f"{word}four {word}five " * 40, f"Src{word}",
+                      score=score, n=n), section=sec, fit=fit)
+tied_ = [_tie(w, "industry", 90 - i) for i, w in enumerate(["ind", "dus", "ust", "stry"])] \
+    + [_tie("cam", "cameras", 1), _tie("sec", "security", 2)]
+got_ = [a["source"] for a in E.select(E.eligible(tied_, {}), 4)]
+check("1.15.1 editor: in a tie every section's best goes in before any section's second",
+      got_ == ["Srcind", "Srcsec", "Srccam", "Srcdus"], got_)
+tiers_ = tied_ + [_tie("big", "industry", 1, fit=3), _tie("two", "industry", 1, n=2)]
+got_ = [a["source"] for a in E.eligible(tiers_, {})]
+check("1.15.1 editor: outlets and fit still come before the section turns",
+      got_[:3] == ["Srctwo", "Srcbig", "Srcind"], got_)
 many_ = [judged(art(f"{WORDS[i]} {WORDS[(i + 7) % len(WORDS)]} {WORDS[(i + 14) % len(WORDS)]} n{i}", f"own{i} words{i} " * 40,
                     f"M{i}", score=40 - i),
-                section=C.SECTION_KEYS[0] if i < 12 else C.SECTION_KEYS[1 + i % 6]) for i in range(30)]
+                section=C.SECTION_KEYS[0] if i < 12 else C.SECTION_KEYS[1 + i % 6],
+                fit=3 if i < 12 else 2) for i in range(30)]
 sel_ = picks(many_)
 per_ = {k: sum(a["_section"] == k for a in sel_) for k in C.SECTION_KEYS}
 check("1.15 editor: at most 15 stories and 5 per section",

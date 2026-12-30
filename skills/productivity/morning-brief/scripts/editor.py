@@ -242,12 +242,26 @@ def rank_key(art: dict) -> tuple:
     return (art.get("_num_sources", 1), fit_of(art), fetch_rss._rank_key(art))
 
 
+def order(arts: list) -> list:
+    """Best first: outlets covering it, then fit. Among stories equal on both, every section's
+    best comes before any section's second, then rank_key. Left to the score alone, the camera,
+    EV and PC feeds' stories, often without a keyword, lost every such tie at the cap."""
+    ranked = sorted(arts, key=rank_key, reverse=True)
+    turn, taken = {}, Counter()
+    for a in ranked:                    # how many equal stories of its section are ahead of it
+        key = (a.get("_num_sources", 1), fit_of(a), a.get("_section"))
+        turn[id(a)] = taken[key]
+        taken[key] += 1
+    # A stable sort: stories with the same outlets, fit and turn keep their rank_key order.
+    return sorted(ranked, key=lambda a: (a.get("_num_sources", 1), fit_of(a), -turn[id(a)]),
+                  reverse=True)
+
+
 def eligible(candidates: list, reader: dict) -> list:
     """The stories that may be shown, best first."""
     skip = skip_types(reader)
-    return sorted((a for a in candidates
-                   if a.get("_type") not in skip and fit_of(a) >= MIN_FIT),
-                  key=rank_key, reverse=True)
+    return order([a for a in candidates
+                  if a.get("_type") not in skip and fit_of(a) >= MIN_FIT])
 
 
 def select(ranked: list, max_stories: int = MAX_STORIES, per_section: int = MAX_PER_SECTION,
@@ -294,7 +308,7 @@ def merge_events(stories: list) -> list:
                 + [a.get("_num_sources", 1) for a in members])
         for a in members:
             a["_num_sources"] = n
-    return sorted(stories, key=rank_key, reverse=True)
+    return order(stories)
 
 
 def brief_order(stories: list) -> list:

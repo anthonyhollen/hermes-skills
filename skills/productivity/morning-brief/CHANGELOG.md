@@ -3,6 +3,14 @@
 Per-tune-up provenance. Older per-bug history lives in `references/pitfalls-log.md`
 (31 entries relocated from SKILL.md) and `references/session-fixes.md`.
 
+## 1.15.1 — 2026-12-30 (ties go section by section)
+
+On the first run with the real model, no camera or security story made the 15 although some
+qualified: at equal outlets and fit the keyword score decided, and specialist-feed stories
+often have none. Among equals, each section's best now goes in before any section's second.
+Replayed on that run: an Ivanti security story and a camera lens launch replace two
+industry stories.
+
 ## 1.15.0 — 2026-12-30 (story cards, and a model picks the stories)
 
 The reader: summaries were spent on uninteresting articles, busy mornings were capped at 8,

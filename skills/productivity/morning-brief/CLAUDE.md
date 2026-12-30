@@ -120,7 +120,8 @@ REPL-only copy).
   most `FAILED_MAX` 8 and no repeat call).
 - **`eligible`:** type not in `skip_types`, and `fit_of ≥ MIN_FIT` (2). `fit_of` takes a point
   off a `_roundup` and off `_pref < PREF_STRONG_DISLIKE` (0.7).
-- **Ranking:** `(outlets, fit_of, _rank_key)`.
+- **Ranking (`order`):** outlets, then `fit_of`; among equals every section's best before any
+  section's second, then `_rank_key`. Without that, specialist-feed stories lost every tie.
 - **Repeat check, then pick:** `check_pool` (up to 60: every story that could be shown, with 3
   spares per section and outlet) goes to `same_event.find_repeats`. When the check succeeds
   only its survivors can be shown, and `merge_events` pools the outlet counts of tellings of

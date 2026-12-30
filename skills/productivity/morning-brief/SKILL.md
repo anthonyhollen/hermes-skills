@@ -1,7 +1,7 @@
 ---
 name: morning-brief
 description: "Use for questions or changes about the 7:30am morning news brief — a missing or duplicate story, a feed down, adding feeds/topics, feed_doctor, format or model changes, or the reader's 👍/👎 article ratings (feedback.py)."
-version: 1.15.0
+version: 1.15.1
 author: Nous Research
 license: MIT
 metadata:
@@ -56,7 +56,8 @@ writes each story card → one Discord message per card.
    fit, section, shown). Out if its type is in `skip_types`, or its fit is under 2. A roundup
    or a clear 👎 pattern (`_pref` < 0.7) costs one point of fit.
 9. **Didn't fit** — eligible, but below the cut: ≤15 stories, ≤5 per section, ≤4 per outlet,
-   ranked by outlets covering it (tellings of one event pooled), then fit, then score (topic families, max 3 × tier × recency
+   ranked by outlets covering it (tellings of one event pooled), then fit, then one story per
+   section in turn, then score (topic families, max 3 × tier × recency
    × outlet bonus; roundups, "Quoting …" posts and bare tool releases ×0.5).
 10. **Judged a repeat** — the model call said it retells a story already in the last 7 days
    of briefs, or a better-ranked one today: `[SAME-EVENT]` lines in the run log name the
