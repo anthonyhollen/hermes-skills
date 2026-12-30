@@ -94,9 +94,20 @@ READ_LATER_SUBJECT_RULES = {
     ),
 }
 
-# Invoices are bills to look at, not receipts to archive (ham, 2026-12-30). Matched
-# on the normalize_subject() form: "invoice(s)", "e-invoice", "eInvoice".
-INVOICE_SUBJECT_RE = re.compile(r"\b(?:e ?)?invoices?\b")
+# Automated mail to keep, never archive (ham, 2026-12-30): invoices, bills, and
+# appointment / booking notices. Matched on the normalize_subject() form.
+KEEP_SUBJECT_RE = re.compile(
+    r"\b(?:e ?)?invoices?\b"
+    # bills: "E-Bill", "eBill", "utilities bill", "bill is ready" (not "... to pay a bill")
+    r"|\be ?bills?\b|\b(?:utility|utilities|electricity|water|gas|phone|mobile|broadband) bill\b"
+    r"|\bbill is (?:now )?(?:ready|available)\b"
+    # appointments
+    r"|\bappointments? (?:(?:is|has been|was) )?(?:reminder|confirm\w*|booked|booking|scheduled"
+    r"|rescheduled|changed|cancell?ed)\b"
+    r"|\b(?:new|upcoming) (?:\w+ )?appointment\b"
+    r"|\b(?:confirmation|reminder|rescheduled|cancell?ed)\b(?: \w+){0,3} appointment\b"
+    # bookings and reservations, once confirmed
+    r"|\b(?:booking|reservation) (?:(?:is|has been) )?(?:confirmation|confirmed|reminder)\b")
 
 # Singapore Pools: only draw RESULTS are worth reading; its other bulk mail is
 # marketing and Auto-files whatever Gmail tags it (ham, 2026-12-27). Matched on
@@ -676,13 +687,14 @@ def categorize(msg, body: str) -> str:
     #     queue. Without this guard, a corporate dotted sender (e.g.
     #     sc.singapore@sc.com — `is_human_sender` true on the dot) plus "important"
     #     in <ADV> boilerplate produced a false-positive Unsure (2026-05-30 15:01).
-    # An automated invoice is kept (gate 4b), so "invoice" is not a junk signal for it.
+    # Automated invoices, bills and appointments are kept (gate 4b), so a receipt word is
+    # not a junk signal for them.
     # A person's mail is left to the rules below (Action); gov-ad blasts stay Auto-filed.
-    keep_invoice = bool(INVOICE_SUBJECT_RE.search(subject_norm) and "CATEGORY_PROMOTIONS" not in labels
+    keep_notice = bool(KEEP_SUBJECT_RE.search(subject_norm) and "CATEGORY_PROMOTIONS" not in labels
                         and sender not in GOV_AD_SENDERS and not is_human_sender(msg))
     strong_autofile = ("CATEGORY_PROMOTIONS" in labels
                        or any(k in subject for k in PROMO_KEYWORDS)
-                       or (not keep_invoice and any(k in subject for k in RECEIPT_KEYWORDS)))
+                       or (not keep_notice and any(k in subject for k in RECEIPT_KEYWORDS)))
     critical_action = subject_security or any(k in combined for k in SECURITY_KEYWORDS + BILLING_KEYWORDS)
     soft_action = (any(subject.startswith(p) for p in REPLY_PREFIXES)
                    or any(phrase in combined for phrase in ACTION_PHRASES))
@@ -712,7 +724,7 @@ def categorize(msg, body: str) -> str:
                 and not _PROMO_WORD_RE.search(subject_norm)
                 and not (subject.startswith(tuple(REPLY_PREFIXES)) and is_human_sender(msg))):
             return "ReadLater"
-        if keep_invoice:
+        if keep_notice:
             return "ReadLater"
         if is_ocbc_transaction(msg, body):
             return "ReadLater"

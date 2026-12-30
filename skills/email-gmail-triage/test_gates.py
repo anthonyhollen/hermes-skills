@@ -544,5 +544,28 @@ expect("ReadLater", "no-reply@vendor.com", "Invoice 13", body="report suspicious
 expect("Action", "Hector Sim <hector90@gmail.com>", "Invoice for last month", ())
 expect("Action", "Penny <akanestar@hotmail.com>", "Fw: Invoice from Anson International Paediatric")
 
+# ── gate lap 9 (2026-12-30): automated bills and appointments → ReadLater. ────
+U = ("CATEGORY_UPDATES",)
+for who, subj in [("noreply@keppelelectric.com", "Your Keppel Electric E-Bill is now available!  – BN2612047569"),
+                  ("ebillsummary@spgroup.com.sg", "Your NOV 2026 utilities bill is ready"),
+                  ("no_reply@engage.m1.com.sg", "M1: Your Dec 2026 eBill for Account #123"),
+                  ("byd@info.vantageauto.com.sg", "Your Service Appointment is Confirmed"),
+                  ("bydcare_vantage@sime.com", "Your service appointment has been confirmed (Appointment Number 55)"),
+                  ("scheduling@acuityscheduling.com", "Appointment Reminder: Task / E2 is on Monday, September 7"),
+                  ("scheduling@acuityscheduling-mail.com", "New Appointment: Task / E2 (Anthony Hollen) on Monday"),
+                  ("no-reply@mg.icondo.asia", "Facility Booking - Confirmed"),
+                  ("no-reply@airline.com", "Your flight booking confirmation ABC123"),
+                  ("no-reply@clinic.com", "Reminder: your dental appointment")]:
+    expect("ReadLater", who, subj, U, "your order details. unsubscribe")
+for who, subj in [("notifications@ocbc.com", "We have withdrawn funds from your account to pay a bill"),
+                  ("welcome@openrouter.ai", "Three June updates to lower your inference bill"),
+                  ("no-reply@mg.icondo.asia", "Facility Booking - Deposit Released"),
+                  ("no-reply@clinic.com", "Book your appointment today"),
+                  ("no-reply@hotel.com", "Get More Value on Every Booking with Credits"),
+                  ("no-reply@clinic.com", "Automatic reply: Health Screening Appointment booking")]:
+    expect("Auto-filed", who, subj, U, "unsubscribe")
+expect("Auto-filed", "no-reply@hotel.com", "Booking confirmation deals inside", ("CATEGORY_PROMOTIONS",))
+expect("Action", "no-reply@telco.com", "Your mobile bill is ready", U, "your payment failed")
+
 print(f"\n{'ALL PASS' if fail==0 else f'{fail} FAILURE(S)'}")
 sys.exit(1 if fail else 0)

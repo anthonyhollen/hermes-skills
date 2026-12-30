@@ -1,5 +1,21 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.4.0 (2026-12-30) — bills and appointments are Read Later
+
+ham, after the suggestions that followed the invoice fix: "Fix 1 and 2 first" (utility bills,
+appointments).
+
+- `INVOICE_SUBJECT_RE` is now `KEEP_SUBJECT_RE`: invoices, plus e-bills / utility and phone bills /
+  "bill is ready", appointment confirmations, reminders and bookings, and confirmed bookings or
+  reservations. Same gate and same exceptions as 2.3.0.
+- Deliberately not matched: "we have withdrawn funds … to pay a bill" (a payment confirmation),
+  "lower your inference bill", "book your appointment today", "deposit released".
+
+Backtest (read-only, 138 mails of the last 365 days whose subject mentions invoice, bill,
+appointment, booking or reservation): 44 Auto-filed → ReadLater (12 SP, 12 M1, 12 Keppel bills,
+3 BYD/Sime service appointments, 4 Acuity appointment notices, 1 condo facility booking), nothing
+else moved. Older mail was left where it is.
+
 ## Version 2.3.0 (2026-12-30) — invoices are Read Later
 
 ham: a clinic "Invoice" was auto-filed and "shouldn't be"; after seeing what else would move, "Include

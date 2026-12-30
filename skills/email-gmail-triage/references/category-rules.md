@@ -61,7 +61,7 @@ Matched on `normalize_subject()` (lowercase, punctuation → space, so `sign-in`
 - Then, only when not `CATEGORY_PROMOTIONS`:
   - **Failed payment in the body** (`BILLING_KEYWORDS` or `BILLING_BODY_RE`, not for one-time codes) → Action (2026-12-27: before this an unsubscribe footer or no-reply address archived it).
   - **Renewal subject → ReadLater**: `RENEWAL_SUBJECT_RE` = `renew…`, or a service noun (contract, subscription, plan, membership, domain, policy, certificate, warranty, coverage, licence) followed by "expir" (a name and "is/will/about to" may sit between). Not for `GOV_AD_SENDERS`, promo-worded subjects, or a person's reply. A bare "expiring" is not enough (game/points promos).
-  - **Invoice subject → ReadLater** (2026-12-30): `INVOICE_SUBJECT_RE` (invoice, invoices, e-invoice) from a sender that is not a person and not in `GOV_AD_SENDERS`. For such mail the receipt keywords are not a junk signal in the ambiguity gate. Subject only.
+  - **Invoice / bill / appointment subject → ReadLater** (2026-12-30): `KEEP_SUBJECT_RE` (invoices; e-bills, utility/phone bills, "bill is ready"; appointment confirmations/reminders/bookings; confirmed bookings and reservations) from a sender that is not a person and not in `GOV_AD_SENDERS`. For such mail the receipt keywords are not a junk signal in the ambiguity gate. Subject only.
   - **OCBC transaction alert → ReadLater** (see Read Later above).
 
 Backtest over 1,406 real (from, subject) rows: 17 flips, all intended — 12 security alerts (Google, Yahoo, Reddit, Dropbox, Hilton, Ticketmaster) → Action, 5 renewals (GOMO "plan has renewed", Xiaomi "Token Plan Expiry") → ReadLater.

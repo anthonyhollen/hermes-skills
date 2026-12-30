@@ -1,7 +1,7 @@
 ---
 name: email-gmail-triage
 description: Gmail triage system for ham — categorizes unread inbox emails into Action/ReadLater/VIP/Auto-filed buckets, applies Hermes/ labels, archives Auto-filed, and posts digests to Discord at 7:10 AM/1:10 PM/7:10 PM SGT.
-version: 2.3.0
+version: 2.4.0
 category: email
 ---
 
@@ -40,7 +40,7 @@ Monitors ham's Gmail inbox hourly (every hour, 24/7), categorizes emails into fo
 
 **Singapore Pools** (`singaporepools.com.sg`, 2026-12-27, ham's call): **draw results → ReadLater**; other bulk mail → **Auto-filed**, whatever Gmail tags it. Winnings/withdrawal/refund/statement/closure/renewal → ReadLater; security, failed payment, a reply or a thread ham is in → Action.
 
-**Invoices → ReadLater** (2026-12-30, ham's call): an automated mail whose subject says invoice / e-invoice, CDG EV charging invoices included. Not Gmail Promotions, gov-ad blasts or `AUTO_FILED_SENDERS`; a person's invoice still goes to Action, and a failed payment → Action.
+**Invoices, bills, appointments → ReadLater** (2026-12-30, ham's calls): an automated mail whose subject is an invoice / e-invoice (CDG EV charging included), an e-bill or "bill is ready", an appointment confirmation/reminder, or a confirmed booking/reservation (`KEEP_SUBJECT_RE`). Payment confirmations ("…to pay a bill") and adverts stay Auto-filed. Not Gmail Promotions, gov-ad blasts or `AUTO_FILED_SENDERS`; a person's mail still goes to Action, and a failed payment → Action.
 
 **Auto-reply subjects → Auto-filed** (2026-12-03, ham's call): a subject anchored at `Automatic reply` / `Auto-Reply` / `Autoreply` / `Automated response` / `Out of Office:` / `Vacation reply` / `OOO` is machine noise — **Auto-filed before the ambiguity gate**, even from a human-looking sender. Sits below the VIP/READ_LATER hard gates (a VIP auto-reply is still never Auto-filed). Details: `references/category-rules.md`.
 
