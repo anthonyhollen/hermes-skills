@@ -122,12 +122,29 @@ def _is(row: tuple, t: dict) -> bool:
     return bool(row[0]) and (_tid(t) in row[0] or bool(row[3] & song_label._sigs(t)))
 
 
-def _read(token: str, playlist_id: str) -> list | None:
+def _collect_names(x, names: dict):
+    """{track_id: [artist, artist]} from one row — the 03:00 post shows them, and
+    track_cache stores only artist IDs (v2.31)."""
+    x = x if isinstance(x, dict) else {}
+    obj = x.get("item") if isinstance(x.get("item"), dict) else x.get("track")
+    if not isinstance(obj, dict):
+        return
+    got = [a.get("name") for a in (obj.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+    linked = obj.get("linked_from")
+    for tid in (obj.get("id"), linked.get("id") if isinstance(linked, dict) else None):
+        if tid and got:
+            names[tid] = got[:2]
+
+
+def _read(token: str, playlist_id: str, names: dict | None = None) -> list | None:
     """The playlist's rows, or None when the read failed."""
     try:
         q = urllib.parse.urlencode({"market": client.get_user_market(token), "limit": 50})
         resp = client.get(f"playlists/{playlist_id}/items?{q}", token=token)
         if isinstance(resp, dict) and "error" not in resp and isinstance(resp.get("items"), list):
+            if names is not None:
+                for x in resp["items"]:
+                    _collect_names(x, names)
             return [_row(x) for x in resp["items"]]
         _warn(f"read failed: {str(resp)[:200]}")
     except Exception as e:
@@ -192,7 +209,7 @@ def verify_and_replace(token: str, playlist_id: str, tracks: list[dict], substit
     its own confirm_s, so a timed-out PUT is still checked."""
     current = list(tracks)
     info = {"enabled": True, "checked": False, "found": [], "replaced": [], "left": [],
-            "unconfirmed": [], "error": None, "snapshot_id": None}
+            "unconfirmed": [], "error": None, "snapshot_id": None, "artists": {}}
     try:
         cfg = load_config()
         info["enabled"] = cfg["enabled"]
@@ -214,7 +231,7 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
         return
     end = time.monotonic() + budget_s
     client.set_deadline(budget_s)
-    rows = _read(token, playlist_id)
+    rows = _read(token, playlist_id, info["artists"])
     dead, why = _judge(rows, current, cfg["max_bad"])
     if dead is None:
         info["error"] = why
@@ -253,7 +270,7 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
         accepted, snapshot = _write(token, playlist_id, new)
         if not accepted:
             client.set_deadline(confirm_s)
-            rows = _read(token, playlist_id)
+            rows = _read(token, playlist_id, info["artists"])
             shown = _shows(rows, current, new, swapped)
             if shown != "new":
                 if shown == "old":
@@ -277,7 +294,7 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
 
         if accepted:
             client.set_deadline(confirm_s)
-            rows = _read(token, playlist_id)
+            rows = _read(token, playlist_id, info["artists"])
         # a stale re-read (judging it could hold a good song out for two weeks): the rows
         # just swapped look exactly as before the write, or a row swapped in any round
         # shows a song that should no longer be there

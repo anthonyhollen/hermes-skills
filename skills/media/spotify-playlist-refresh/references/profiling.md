@@ -63,6 +63,7 @@ on | on since 20m          end now / in the past (a pause that began after that 
 status | log [n] | undo    undo = delete the newest window
 ignore <playlist|album|artist link> [label]   unignore <link | number from log>
 slow | slow <number> | slow undo               never play a song again (below)
+ok <letters> | slow <letters> | ask            reply to the 03:00 post (daily-post.md)
 ```
 - **Strict parser:** unknown words get a usage reply, so `2hr` never silently starts an open-ended
   pause.

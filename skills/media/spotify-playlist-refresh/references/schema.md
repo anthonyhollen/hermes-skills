@@ -98,7 +98,8 @@ call it every run.
 - **song_label** (v2.30) — `track_id` PK, `label` `'slow'` | `'ok'`, `prev_label` (what
   `slow undo` restores), `name, artist_ids, artist_names` (JSON; the same song on another
   release), `marked_at, origin`. Written only by the user's commands (`song_label.py`:
-  `/profiling slow`, `rotation.py ok`). `sampler_state` key `slow_list` = the plays last listed
+  `/profiling ok` / `slow`, `rotation.py ok`). `sampler_state` key `post_call` = what the
+  03:00 post asked (`daily-post.md`). `sampler_state` key `slow_list` = the plays last listed
   by `/profiling slow`.
 - **profiling_pause** (v2.27) — `pause_id, start_ms, end_ms` (NULL = until turned on;
   a future value = automatic resume, no job), `created_at, origin, note`. Written only
@@ -124,6 +125,7 @@ by the resident sampler (on file mtime change); defaults in `skipsig.DEFAULTS`.
 | `playlist` | `composer.py` at import | target_size 40; composition core 24 / llm 12 / discovery 0 / wildcard 4 (v2.19; disabled → discovery 12); `new_music_layout` mix\|block; `max_tracks_per_artist` 3 (per section), `max_tracks_per_artist_combined` 4, `wildcard_release_window_days` 30 |
 | `llm_discovery` | `llm_discovery.load_config()` every call; `enabled` also by `composer.py` at import | DeepSeek job + composer switch — keys and meaning: `references/llm-discovery.md` |
 | `playability` | `playability.load_config()` every call | `enabled`, `retry_days` 14, `max_rounds` 2, `max_bad` 8 (`scoring-and-composition.md` → Greyed-out songs) |
+| `post` | `daily_post.load_config()` every call | `cards`, `channel_id`, `ask_songs` 3, `ask_stop_after` 7 (`daily-post.md`) |
 | `exclude` | `exclusions.py` at import | `artist_ids` (pre-scoring + output), `albums[].track_ids` (output-only), `album_name_contains` (output-only) |
 | `scoring` | `scorer.py` (+ `snapshot` by `refresher.py`) | window 7d, half-life 7d, thresholds ±1.0, bracket weights, `snapshot.retention_days` 90, `snapshot.vacuum_weekday` 6 |
 | `spotify` | **nothing** | `client_id` / `redirect_uri` are hardcoded in `auth.py` (client_id overridable via `SPOTIFY_CLIENT_ID`; secret via `SPOTIFY_CLIENT_SECRET`); `playlist_id` is hardcoded as `refresher.PLAYLIST_ID` (and in the refresh wrapper's `PLAYLIST_URL`) |

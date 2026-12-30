@@ -99,8 +99,9 @@ Both `~/.hermes/scripts/spotify_refresh_wrapper.py` and
 4. Output contract (stdout = the delivered message):
    - **poll**: prints the poll summary dict; on any exception prints the traceback
      to stderr and one clean line `spotify poll failed: <Type>: <msg>`, exit 1.
-   - **refresh**: on `status == "ok"` prints the banner
-     `## 🎵 DJ Hermes - Hot Hits Updated!` + playlist link, appending
+   - **refresh**: on `status == "ok"` posts the card and thread itself
+     (`daily-post.md`) and prints `[SILENT]`; if that isn't confirmed, prints the
+     banner `## 🎵 DJ Hermes - Hot Hits Updated!` + playlist link, appending
      `⚠️ n/40 tracks — not enough eligible tracks to fill the playlist` when
      short; on a handled error (`composer_empty`, `no_uris`) prints
      `## ⚠️ DJ Hermes - playlist refresh did not complete (reason: …)` (exit 0 so

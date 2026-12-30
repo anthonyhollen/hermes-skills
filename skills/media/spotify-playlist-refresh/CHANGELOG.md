@@ -1,5 +1,25 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.31.0 — 2026-12-30 (the 03:00 post says something)
+
+Reported: the refresh post was a bare link (never clicked) and a throwback count.
+
+- **Card in the channel (`src/daily_post.py`):** today's new songs with positions, grouped by why
+  they are there; throwbacks back after a break; the banner's warnings. The headline counts first
+  listens only.
+- **Thread on it:** the last listening day (finished / skipped, week's new-song finish rate), then
+  buried favourites to approve and skipped favourites to mark slow.
+- **Replies:** `/profiling ok <letters>`, `slow <letters>`, `ask` (`src/post_call.py`). This is how a
+  buried favourite now gets approved; until v2.31 only `rotation.py ok <track id>` could.
+- **Wrapper:** posts the card itself and prints `[SILENT]`; anything unconfirmed falls back to the
+  plain banner.
+- **Also:** artist names for favourites and throwbacks are filled from the read-back into
+  `playlist_version`; refresh `run_log.detail.post_meta`.
+- **Off switch:** `post.cards: false`.
+- **Not verified:** the first real 03:00 run (tested against a copy of the database with Spotify and
+  Discord faked).
+- New suite `scripts/test_daily_post.py`. Detail: `references/daily-post.md`.
+
 ## 2.30.0 — 2026-12-26 (greyed-out songs, repeats, slow marks, buried favourites)
 
 Reported: songs shown greyed out in Spotify kept landing on the playlist. Five were

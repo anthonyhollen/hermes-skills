@@ -34,6 +34,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 import db
+import post_call
 import song_label
 
 SGT = timezone(timedelta(hours=8))
@@ -356,7 +357,8 @@ def inactive_text(info: dict | None, anchor_ms: int | None) -> str:
 
 HELP = ("Usage: /profiling off [3h | until 21:00] [since 17:40 | since 30m] [note <text>] · "
         "on [since 20m] · status · log · undo · ignore <playlist link> [label] · unignore <link or number> · "
-        "slow [number | undo] (the song playing now, or one of the last played: never play it again)")
+        "slow [number | undo] (the song playing now, or one of the last played: never play it again) · "
+        "from the 03:00 post: ok <letters> (bring those songs back) · slow <letters> · ask (ask me again)")
 
 
 # ── slow songs (v2.30, song_label.py) ────────────────────────────────────────
@@ -426,7 +428,46 @@ def _mark_slow(p: dict, now: int, origin: str) -> str:
             "/profiling slow undo to reverse.")
 
 
+def _called(letters: list[str], now: int) -> list[dict]:
+    """The songs the 03:00 post lettered; all or nothing."""
+    songs, missing = post_call.lookup(letters, now)
+    if missing:
+        raise UsageError(f"No song {', '.join(missing)} in the recent posts. Nothing changed.")
+    return songs
+
+
+def cmd_ok(toks: list[str], now: int, origin: str) -> str:
+    letters = post_call.parse_letters(toks)
+    if not letters:
+        raise UsageError("Use '/profiling ok A C' with the letters from the 03:00 post.")
+    songs = _called(letters, now)
+    wrong = [letter for letter, s in zip(letters, songs) if s.get("kind") == "slow"]
+    if wrong:           # skipped yesterday, not waiting: an ok would place nothing for a month
+        raise UsageError(f"{', '.join(wrong)} is under 'Too slow for the car?', so there is nothing to approve "
+                         f"(/profiling slow {' '.join(wrong)} stops it). Nothing changed.")
+    for s in songs:
+        song_label.mark_ok(s, now, origin)
+    post_call.answered()
+    return (f"✅ Approved: {'; '.join(_title(s) for s in songs)}. From the next refresh they come back "
+            "one a day, longest wait first.")
+
+
+def cmd_ask(now: int) -> str:
+    post_call.answered()
+    return "👍 I'll ask about old favourites again from the next post."
+
+
 def cmd_slow(toks: list[str], now: int, origin: str) -> str:
+    letters = post_call.parse_letters(toks)
+    if letters:                                     # songs lettered in the 03:00 post
+        songs = _called(letters, now)
+        # one stamp: 'slow undo' reverses this reply's songs together
+        fresh = [s for s in songs if song_label.mark_slow([s], now, origin)]
+        post_call.answered()
+        if not fresh:
+            return f"🐢 Already marked slow: {'; '.join(_title(s) for s in songs)}. Nothing changed."
+        return (f"🐢 Marked slow: {'; '.join(_title(s) for s in fresh)}. Not on a playlist again "
+                "(from the next refresh). /profiling slow undo to reverse.")
     word = toks[0].lower() if toks else ""
     if len(toks) > 1 or not (word in ("", "undo") or re.fullmatch(r"\d{1,2}", word)):
         raise UsageError("Use '/profiling slow', '/profiling slow 3' or '/profiling slow undo'.")
@@ -435,7 +476,8 @@ def cmd_slow(toks: list[str], now: int, origin: str) -> str:
         if not undone:
             return "Nothing to undo — no song is marked slow."
         back = " (approved again)" if undone[0]["prev_label"] == song_label.OK else ""
-        return f"↩️ No longer marked slow: {_title(undone[0])}{back}."
+        titles = "; ".join(dict.fromkeys(_title(u) for u in undone))
+        return f"↩️ No longer marked slow: {titles}{back}."
     if not word:
         playing = now_playing(now)
         if playing:
@@ -753,6 +795,10 @@ def run(argv: list[str], now_ms: int | None = None, origin: str = "cli") -> tupl
             return 0, cmd_undo(now)
         if verb == "slow":
             return 0, cmd_slow(rest, now, origin)
+        if verb == "ok":
+            return 0, cmd_ok(rest, now, origin)
+        if verb == "ask":
+            return 0, cmd_ask(now)
         if verb == "ignore":
             return 0, cmd_ignore(rest, now)
         if verb in ("unignore", "unignore-playlist"):

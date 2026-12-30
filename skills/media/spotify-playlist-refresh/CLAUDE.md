@@ -1,9 +1,9 @@
 # CLAUDE.md — spotify-playlist-refresh
 
-Attached to every agent command run in this directory, so it stays short
-(≤ 4,000 characters; `scripts/test_llm_discovery.py` checks it). Read `SKILL.md`
+Attached to every agent command here, so it stays short (≤ 4,000 characters,
+tested). Read `SKILL.md`
 first for the summary, cron jobs and operations; the detail is in `references/`
-(`SKILL.md` → References table). History is in `CHANGELOG.md`.
+(`SKILL.md` → References table). History: `CHANGELOG.md`.
 
 ## Where things are
 - Live code: `~/.hermes/skills/media/spotify-playlist-refresh/spotify-refresh/`.
@@ -11,9 +11,8 @@ first for the summary, cron jobs and operations; the detail is in `references/`
   - `spotify.db` (SQLite WAL) is the only store.
   - `src/` modules run from `src/` with `sys.path.insert(0, '.')`.
   - Set `db.DB_PATH` before `db.init_db()` unless a wrapper does it.
-- Cron wrappers live in `~/.hermes/scripts/`, not here: refresh, poll, DeepSeek
-  discovery, DeepSeek skip report. A cron `script` field is a filename, never
-  inline code.
+- Cron wrappers live in `~/.hermes/scripts/` (refresh, poll, DeepSeek discovery
+  and report). A cron `script` field is a filename, never inline code.
 
 ## Invariants
 - **Spotify calls go through `client.py` (curl).**
@@ -56,6 +55,7 @@ first for the summary, cron jobs and operations; the detail is in `references/`
 - **Auto-tuner (v2.28, `tuner.py`, `references/supply-and-tuner.md`):** state in
   spotify.db, not config. Only the user switches `tuner.mode` (shadow → auto); it
   never touches taste rules or the DeepSeek budget. Undo: `python3 tuner.py revert`.
+- **03:00 post (`daily_post.py`):** any failure must leave the plain banner.
 - Test posts go to the Discord playground `1501742338639401071` only.
 
 ## Before deploying

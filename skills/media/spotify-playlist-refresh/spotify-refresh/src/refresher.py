@@ -160,6 +160,9 @@ def _refresh_playlist():
 
     # v2.30: swap greyed-out songs for spares; `tracks` = what is on the playlist now
     tracks, playable = _check_playable(token, written, version_id, started_at)
+    # v2.31: core / throwback songs come from track_cache without artist names;
+    # the read-back above saw them
+    named = _fill_artists(tracks, playable.pop("artists", None))
     swapped = [t["uri"] for t in tracks] != uris
     if swapped:
         uris = [t["uri"] for t in tracks]
@@ -201,6 +204,7 @@ def _refresh_playlist():
         "retired_cleared": rot_changes.get("cleared", []),
         "profiling": prof,
         "playability": playable,
+        "post_meta": _post_meta(tracks),
     }
     if llm_info:
         detail["llm"] = llm_info
@@ -217,7 +221,7 @@ def _refresh_playlist():
             db.save_playlist_version(_version_rows(tracks), applied_at=finished_at,
                                      snapshot_id=snapshot_after, run_id=run_id)
         else:
-            db.update_playlist_version(version_id, _version_rows(tracks) if swapped else None,
+            db.update_playlist_version(version_id, _version_rows(tracks) if swapped or named else None,
                                        snapshot_id=snapshot_after, run_id=run_id)
     except Exception as e:
         print(f"⚠️  playlist_version write failed (playlist already updated): {e}", file=sys.stderr)
@@ -248,6 +252,7 @@ def _refresh_playlist():
             "throwbacks": llm_info.get("throwback", 0),
             "throwback_names": [t.get("name") for t in tracks if t.get("source") == "throwback" and t.get("name")][:2],
             "changed": changed, "newly_retired": retired_names,
+            "applied_at": finished_at, "post_meta": detail["post_meta"], "reserved": llm_info.get("reserved") or [],
             "retire_skip_days": _retire_days(), "profiling": prof, "playability": playable}
 
 
@@ -264,6 +269,37 @@ def _retire_days():
 def _version_rows(tracks: list[dict]) -> list[tuple]:
     return [(t["uri"].split(":")[-1], t.get("source"), t.get("name"),
              ", ".join(a for a in (t.get("artist_names") or [])[:2] if a)) for t in tracks]
+
+
+def _fill_artists(tracks: list[dict], seen: dict | None) -> bool:
+    """Give tracks without artist names the ones the read-back saw; True if any."""
+    filled = False
+    for t in tracks:
+        got = (seen or {}).get(t["uri"].split(":")[-1])
+        if got and not any(t.get("artist_names") or []):
+            t["artist_names"] = list(got)
+            filled = True
+    return filled
+
+
+def _post_meta(tracks: list[dict]) -> dict:
+    """Per new song, what the stored playlist doesn't keep and the 03:00 post
+    groups by (daily_post.py): mf = more from a finished artist, sc = fan-playlist
+    scout, rd = release date."""
+    out = {}
+    for t in tracks:
+        if t.get("source") not in ("encore", "llm", "wildcard", "discovery"):
+            continue
+        m = {}
+        if t.get("_more_from"):
+            m["mf"] = 1
+        if t.get("origin") == "scout":
+            m["sc"] = 1
+        if t.get("release_date"):
+            m["rd"] = str(t["release_date"])
+        if m:
+            out[t["uri"].split(":")[-1]] = m
+    return out
 
 
 def _check_playable(token: str, tracks: list[dict], version_id: int | None, started_at: int):

@@ -113,7 +113,8 @@ One of the throwback slots (`reserved_slots` 1) goes to the favourite that has w
   carrying it was played at least as far as its position (`last_passed_ms`; only listening with
   the playlist as context counts). A song placed but never reached keeps its place in the queue.
   The same song on another release shares the clock.
-- **Approved:** only a song the user marked `ok` can take the slot (`rotation.reserved_pass`).
+- **Approved:** only a song the user marked `ok` can take the slot (`rotation.reserved_pass`):
+  `/profiling ok <letters>` from the 03:00 post (`daily-post.md`), or `rotation.py ok`.
   There is no slow-song screen; one would plug in there. **Until something is approved the slot
   goes to the throwback lottery as before.**
 - **Leaves the queue:** skipped on 2 different days since last finished. It stays in the lottery,
