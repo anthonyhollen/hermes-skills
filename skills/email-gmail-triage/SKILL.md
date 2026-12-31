@@ -1,7 +1,7 @@
 ---
 name: email-gmail-triage
 description: Gmail triage system for ham — categorizes unread inbox emails into Action/ReadLater/VIP/Auto-filed buckets, applies Hermes/ labels, archives Auto-filed, and posts digests to Discord at 7:10 AM/1:10 PM/7:10 PM SGT.
-version: 2.4.0
+version: 2.5.0
 category: email
 ---
 
@@ -121,12 +121,12 @@ Selects `triaged_at > last_report_ts` (plus a same-second tie-break, `reported_a
 
 ## Digest Report Format
 
-Read `references/discord-rendering.md` before changing any digest string. One embed card (ham, 2026-12-27):
+Read `references/discord-rendering.md` before changing any digest string. Counts in the message text, lists in one embed card (ham, 2026-12-27 / 12-31):
 
 ```
 ## 📬 Gmail Triage Digest — 7:10 AM SGT          ← message content
-┌ 🔴 0 action    🟡 0 later    ⚪ 4 filed         ← description (⚠️ warnings above it)
-│ 🔴 Action — Needs Attention Today
+🔴 0 action    🟡 0 later    ⚪ 4 filed           ← message content (⚠️ warnings under it)
+┌ 🔴 Action — Needs Attention Today
 │ No urgent emails.
 │ 🟡 Read Later
 │ No important emails.
@@ -135,7 +135,7 @@ Read `references/discord-rendering.md` before changing any digest string. One em
 └ Triage last ran 07:00 · 0 failed
 ```
 
-**Format rules:** numbered `sender`: subject lines per section; every section (and the counts line) ends with `\n\u2800`; empty fallbacks "No urgent/important/junk emails."; Unsure appears on the counts line only. Nothing new → one line, "No new emails since last digest.". Red card when there is Action mail, amber for a warning, else green.
+**Format rules:** counts (or "No new emails since last digest.") and warnings are message text directly under the title, plain (no bold), because ham reads that in the notification on Even G2 glasses, which does not show the card. Numbered `sender`: subject lines per section; every section ends with `\n\u2800`; empty fallbacks "No urgent/important/junk emails."; Unsure appears on the counts line only. Red card when there is Action mail, amber for a warning, else green.
 
 ## User Preferences (ham)
 - Direct channel responses only — never threads unless asked

@@ -257,12 +257,14 @@ def _chunks(lines: list) -> list:
     return out
 
 
-def card_messages(slot: str, description: str, colour: int, sections: list, footer: str) -> list:
-    """Discord payloads for one digest: one card, continued on further messages
-    only when it would not fit — nothing is ever cut from the lists."""
+def card_messages(slot: str, summary: list, colour: int, sections: list, footer: str) -> list:
+    """Discord payloads for one digest. The summary (counts, warnings) is message
+    text under the title, outside the card: a notification, and so ham's glasses,
+    shows only that. The card holds the lists, continued on further messages only
+    when they would not fit — nothing is ever cut."""
     title = f"## 📬 Gmail Triage Digest — {slot}"
-    pages = [{"description": description, "color": colour, "fields": []}]
-    size = discord_len(description) + discord_len(footer)
+    pages = [{"color": colour, "fields": []}]
+    size = discord_len(footer)
     for name, lines in sections:
         for n, value in enumerate(_chunks(lines)):
             page = pages[-1]
@@ -278,7 +280,9 @@ def card_messages(slot: str, description: str, colour: int, sections: list, foot
             size += need
     if footer:
         pages[-1]["footer"] = {"text": footer}
-    return [{"content": title if i == 0 else f"{title} (page {i + 1})", "embeds": [page]}
+    head = "\n".join([title] + summary)
+    return [{"content": head if i == 0 else f"{title} (page {i + 1})",
+             "embeds": [page] if page["fields"] or "footer" in page else []}
             for i, page in enumerate(pages)]
 
 
@@ -316,11 +320,11 @@ def health_warnings(state: dict, now: datetime) -> list:
         last = None
     if last and now - last > STALE_AFTER:
         hours = int((now - last).total_seconds() // 3600)
-        out.append(f"⚠️ **Triage has not finished a run since {last:%d %b %H:%M}** "
+        out.append(f"⚠️ Triage has not finished a run since {last:%d %b %H:%M} "
                    f"({hours}h ago), so new mail is not being filed.")
     failed = state.get("last_run_failed") or 0
     if failed:
-        out.append(f"⚠️ **{failed} email(s) could not be filed** on the last triage run.")
+        out.append(f"⚠️ {failed} email(s) could not be filed on the last triage run.")
     return out
 
 
@@ -365,9 +369,9 @@ def build_report(report_slot_label: str, state: dict, report_log: dict, now: dat
     warnings = health_warnings(state, now)
     footer = triage_footer(state, now)
     if not new_entries:
-        description = "\n".join(warnings + ["No new emails since last digest."]) + GAP
         colour = AMBER if warnings else GREEN
-        return (card_messages(report_slot_label, description, colour, [], footer),
+        summary = ["No new emails since last digest."] + warnings
+        return (card_messages(report_slot_label, summary, colour, [], footer),
                 [], last_report_ts, 0)
 
     # Heal any selected entry missing sender/subject (rare header-strip race at
@@ -408,18 +412,17 @@ def build_report(report_slot_label: str, state: dict, report_log: dict, now: dat
     # Unsure/empty and never matched the section counts).
     total = len(action_msgs) + len(readlater_msgs) + len(autofiled_msgs)
 
-    counts = (f"🔴 **{len(action_msgs)}** action    🟡 **{len(readlater_msgs)}** later    "
-              f"⚪ **{len(autofiled_msgs)}** filed")
+    counts = (f"🔴 {len(action_msgs)} action    🟡 {len(readlater_msgs)} later    "
+              f"⚪ {len(autofiled_msgs)} filed")
     if unsure_count:
-        counts += f"    ❓ **{unsure_count}** unsure"
-    description = "\n".join(warnings + [counts]) + GAP
+        counts += f"    ❓ {unsure_count} unsure"
     colour = RED if action_msgs else AMBER if warnings else GREEN
     sections = [(name, [_line(i, m) for i, m in enumerate(msgs, 1)] or [empty])
                 for name, msgs, empty in (
                     ("🔴 Action — Needs Attention Today", action_msgs, "No urgent emails."),
                     ("🟡 Read Later", readlater_msgs, "No important emails."),
                     ("⚪ Auto-filed", autofiled_msgs, "No junk emails."))]
-    report = card_messages(report_slot_label, description, colour, sections, footer)
+    report = card_messages(report_slot_label, [counts] + warnings, colour, sections, footer)
 
     # New watermark = the max stamp actually included, so a triage run racing
     # this digest (a later stamp not yet read) is picked up next time, never

@@ -1,5 +1,13 @@
 # CHANGELOG — email-gmail-triage
 
+## Version 2.5.0 (2026-12-31) — counts above the card
+
+ham: "move the action/readlater/autofiled count just below the title and out of the tile, so I can
+read the summary on my Even G2 glasses."
+
+The counts line, the "No new emails" line and the health warnings are now message text under the
+title, without bold. The card holds only the three lists and the footer.
+
 ## Version 2.4.0 (2026-12-30) — bills and appointments are Read Later
 
 ham, after the suggestions that followed the invoice fix: "Fix 1 and 2 first" (utility bills,

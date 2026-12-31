@@ -48,9 +48,9 @@ def run_digest(state, report_log):
 def within_limits(messages):
     """Discord's embed limits, per message."""
     for m in messages:
-        if gr.discord_len(m.get("content", "")) > 2000 or len(m["embeds"]) != 1:
+        if gr.discord_len(m.get("content", "")) > 2000 or len(m["embeds"]) > 1:
             return False
-        e = m["embeds"][0]
+        e = (m["embeds"] or [{}])[0]
         fields = e.get("fields", [])
         size = gr.discord_len(e.get("description", "")) + gr.discord_len(e.get("footer", {}).get("text", ""))
         size += sum(gr.discord_len(f["name"]) + gr.discord_len(f["value"]) for f in fields)
@@ -128,9 +128,9 @@ report, new_entries, total, _ = run_digest(state, rlog)
 check("footer total = Action+ReadLater+Auto-filed (excludes Unsure/empty)",
       total == 4, f"total={total}")
 check("counts line reconciles: 2 Action / 1 ReadLater / 1 Auto-filed",
-      "🔴 **2** action" in report and "🟡 **1** later" in report and "⚪ **1** filed" in report,
+      "🔴 2 action" in report and "🟡 1 later" in report and "⚪ 1 filed" in report,
       report)
-check("Unsure surfaced as its own count", "❓ **1** unsure" in report, report)
+check("Unsure surfaced as its own count", "❓ 1 unsure" in report, report)
 check("numbered 'sender: subject' lines", "1. `sender1@\u200bexample.com`: Subject 1" in report
       and "2. `sender2@\u200bexample.com`: Subject 2" in report, report)
 
@@ -144,7 +144,7 @@ check("empty-category subject NOT rendered", "Subject 6" not in report)
 # VIP category (re-encountered already-labeled VIP) surfaces under Action.
 state = {"processed_ids": [entry(7, "VIP", ts(10))]}
 report, new_entries, total, _ = run_digest(state, {"last_report_ts": ts(0)})
-check("VIP category surfaces under Action", "🔴 **1** action" in report and "Subject 7" in report, report)
+check("VIP category surfaces under Action", "🔴 1 action" in report and "Subject 7" in report, report)
 
 # ── 6) Empty selection leaves the watermark unchanged. ───────────────────────
 state = {"processed_ids": [entry(1, "Action", ts(10))]}
@@ -163,8 +163,15 @@ check("an ordinary digest is ONE message", len(msgs) == 1 and within_limits(msgs
 fields = msgs[0]["embeds"][0]["fields"]
 # A section split over two fields gets its blank row on the LAST one only.
 ends = [f for i, f in enumerate(fields) if i + 1 == len(fields) or fields[i + 1]["name"] != "\u200b"]
-check("every section ends with the blank row (iOS)", len(ends) == 3 and all(f["value"].endswith("\n\u2800") for f in ends)
-      and msgs[0]["embeds"][0]["description"].endswith("\n\u2800"), str([f["value"][-3:] for f in fields]))
+check("every section ends with the blank row (iOS)", len(ends) == 3 and all(f["value"].endswith("\n\u2800") for f in ends),
+      str([f["value"][-3:] for f in fields]))
+head = msgs[0]["content"].split("\n")
+check("counts sit right under the title, outside the card (readable in a notification)",
+      head[1:] == ["🔴 0 action    🟡 0 later    ⚪ 13 filed"] and head[0].startswith("## 📬")
+      and "description" not in msgs[0]["embeds"][0], str(head))
+quiet = gr.build_report("S", {"processed_ids": []}, {"last_report_ts": ts(0)})[0]
+check("nothing new: said under the title too",
+      quiet[0]["content"].split("\n")[1] == "No new emails since last digest.", quiet[0]["content"])
 check("empty sections keep their wording", "No urgent emails." in gr.message_text(msgs)
       and "No important emails." in gr.message_text(msgs))
 msgs = gr.build_report("S", many(150), {"last_report_ts": ts(0)})[0]
@@ -260,6 +267,8 @@ def warned(state):
     return gr.message_text(gr.build_report("S", state, log, now=NOW)[0])
 txt = warned({"processed_ids": [], "last_finished_run": hb(10)})
 check("healthy triage: no warning, footer shows the last run", "⚠️" not in txt and "Triage last ran 07:00 · 0 failed" in txt, txt)
+dead = gr.build_report("S", {"processed_ids": [], "last_finished_run": hb(3 * 24 * 60)}, log, now=NOW)[0]
+check("the warning is message text, not hidden in the card", "not finished a run" in dead[0]["content"], dead[0]["content"])
 txt = warned({"processed_ids": [], "last_finished_run": hb(3 * 24 * 60)})
 check("dead triage: the empty digest warns", "not finished a run" in txt and "72h ago" in txt, txt)
 txt = warned({"processed_ids": [], "last_run": hb(200)})
