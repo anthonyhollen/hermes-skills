@@ -1,8 +1,8 @@
 ---
 name: hermes-upgrade-monitor
 category: software-development
-version: 1.1.2
-description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted, and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
+version: 1.2.0
+description: Post-upgrade watch for the Hermes agent on this Pi. After every Hermes core version change a crontab sentinel arms two paused no-agent cron jobs — an hourly check that is silent unless a cron job failed, went silent, was missed or slowed down, a new error shows in the Hermes logs, a service restarted or gateway memory/CPU/LLM spend drifted (an odd output that your own skill update accounts for is not reported), and a 23:30 daily summary — until every job that runs at least weekly has had a clean run (8 days at most), then pauses them. Zero LLM tokens.
 author: ham
 triggers:
   - "post-upgrade monitor"
@@ -32,7 +32,8 @@ everything is fine, and switches itself off once every scheduled job has proven 
 | `Post-upgrade monitor (hourly)` | Hermes no-agent job, `0 * * * *`, script `upgrade_monitor_check.py` | only while armed | evaluates everything since the last check; posts alerts to #alerts, or nothing |
 | `Post-upgrade monitor (23:30 summary)` | Hermes no-agent job, `30 23 * * *`, script `upgrade_monitor_eod.py` | only while armed | posts the day's observations as one embed in #alerts |
 
-Engine: `scripts/upgrade_monitor.py` (the two cron wrappers in `~/.hermes/scripts/` import it).
+Engine: `scripts/upgrade_monitor.py` (the two cron wrappers in `~/.hermes/scripts/` import it) and
+`scripts/update_check.py` (the check against your own updates).
 State: `~/.hermes/upgrade-monitor/` (state.json, baseline.json, samples.jsonl, config_snapshot.json,
 monitor.log, sentinel.log). Not mirrored to git.
 
@@ -90,6 +91,40 @@ monitor.log, sentinel.log). Not mirrored to git.
 
 Monthly jobs (SG Economy Barometer, Food Expense reminder) don't hold the watch open: they are
 import-checked on day 1 and daily, and watched normally if they fire inside the window.
+
+## Your own updates are checked first
+These skills change often, so the pre-upgrade baseline goes stale. Before a **missing usual line,
+short output, unexpected silence or slow run** is reported, the engine asks whether your own update
+to that job accounts for it. Evidence is the skills repo on the Pi (`code_repo`, default
+`~/hermes-skills-repo`): its reflog says what code was live at the last normal run and at the odd one.
+
+| Verdict | When | What you see |
+|---|---|---|
+| Proven | the diff explains it: a line that vanished carries text the update removed, or a new line carries text it added | one line in the next 23:30 summary |
+| Timed | the job ran normally on this Hermes, then a file it actually runs changed, but the text doesn't show why (never for silence) | the same, worded "worth a glance" |
+| Not explained | anything else | the alert, saying the job was updated if it was |
+
+- **Never excused:** a failed, missed, stuck or undelivered run; a new error-looking line; a new line
+  that is one of the job's own fallback messages ("… unavailable", "did not complete", "⚠️ …"); a
+  slow run over half the script timeout. A failure or new error after an update says so
+  (`since your update: …`).
+- **Already odd before the update:** an update pushed after a job went wrong (a fix that didn't
+  work, or something unrelated) doesn't clear it. This lasts until the job looks normal again, or
+  shows new text that an update added (a redesign).
+- **Slow runs** are only excused by timing (text says nothing about speed), and need a normal run on
+  this Hermes first.
+- **Job code** = its cron script, sibling scripts it imports, and the code files of every skill
+  folder it names (not docs or tests). "A file it runs" = what the script imports or names, followed
+  on from there. Only repo-tracked files count, so nothing the Hermes upgrade rewrites (bundled
+  skills, plugins) can excuse itself. Edits on the Pi count before they are committed.
+- **New normal:** an accepted run is what later runs are compared with, also across a second upgrade
+  during a watch. A run much shorter, silent or far slower than that is checked afresh. A run from
+  before the upgrade is only taken as the new normal when it shows text that an update added.
+- **Limits:** text proof accepts the whole run, so a second, unrelated change in that same run is
+  covered too (the summary line still names the job). The old "usual line" can't be checked for a
+  reformatted job until the next upgrade builds a new baseline; failures, errors and delivery are
+  still watched.
+- If the check itself breaks, findings are reported as before, plus one "your updates" monitor line.
 
 ## What it flags
 
@@ -173,6 +208,9 @@ never carries over: a real upgrade during it starts a real watch.
   `cmd_eod` only marks what is in that list as reported, else the next hourly check re-alerts
   the same finding. The "errors above the usual day" line reuses `log_rate_min` /
   `log_rate_ratio` so the config overrides still tune it.
+- A skill that keeps code outside the repo can't be checked: its changes are never excused.
+- The update check runs only when a run looks odd; it reads git, costs no tokens and never writes to
+  the repo.
 - Release-specific notes (e.g. the v1.0 `hermes cron run` blocking change) belong in the
   hermes-upgrade-analysis records, not here.
 

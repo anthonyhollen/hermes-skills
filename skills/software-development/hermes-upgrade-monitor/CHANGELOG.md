@@ -1,5 +1,22 @@
 # Changelog — hermes-upgrade-monitor
 
+## 1.2.0 — 2026-12-31
+Notify: the post-upgrade watch now checks your own skill updates before calling a changed output a problem.
+- New `scripts/update_check.py`: before a missing-line, short, silent or slow finding, compare the
+  job's code at its last normal run with its code at the odd one (skills repo reflog + live files).
+  Set aside when the diff's own text explains the difference, or when the job had run normally on
+  this Hermes before a file it runs changed; one line in the next summary. Failures, new errors, the
+  job's own fallback messages and anything already odd before the update are never excused; silence
+  is never excused on timing, slowness never by text.
+- Findings already open when this ships get the same test once.
+- Trigger: two false alarms in the v1.1.1 watch, both after deliberate updates (the Spotify 03:00
+  post became a card, 2.31.0; the commute report got a short layout, sg-commute 1.15.0).
+- Two independent reviews before release found, and these are fixed: an unrelated push cleared an
+  already-alerted breakage; a quiet run before an upgrade could make silence normal; script failure
+  messages printed with exit 0 passed; task-tracker's path style was invisible; a check error stayed
+  open for the whole watch.
+- Tests: `OwnUpdates` cases on a throwaway skills repo.
+
 ## 1.1.2 — 2026-12-30
 Notify: the 23:30 post-upgrade summary keeps the Hermes-logs and other-observations sections short — only what deserves a look gets a line.
 - 23:30 summary: the 📜 Hermes logs field is a digest, not a log dump. One `Quiet — …` line (counts

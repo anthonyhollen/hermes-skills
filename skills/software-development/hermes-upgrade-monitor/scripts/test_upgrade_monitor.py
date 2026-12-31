@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -19,6 +20,7 @@ import upgrade_monitor as um  # noqa: E402
 
 NOW = time.time()
 CFG = um.load_config()
+CFG["code_repo"] = ""    # no skills repo unless a test builds one
 
 
 def mk_exec(jid, t, dur=10.0, status="completed", error=None, delivery="delivered", sched=True, eid=None):
@@ -99,7 +101,8 @@ def offline(test):
     test.posts = []
     test.triggered = []
     test._saved = {k: getattr(um, k) for k in ("unit_props", "gateway_info", "hermes", "discord_post", "run_cmd",
-                                                 "env_python", "update_markers", "read_ticker", "trigger_run")}
+                                                 "env_python", "update_markers", "read_ticker", "trigger_run",
+                                                 "collect_smoke")}
     um.trigger_run = lambda cfg, jid: test.triggered.append(jid)
     um.unit_props = lambda unit: None
     um.gateway_info = lambda cfg: {"pid": 0, "active": True}
@@ -629,6 +632,415 @@ class WatchFlow(unittest.TestCase):
         finally:
             um.collect_tokens = orig
         self.assertIn("Monitor check “tokens” failed", out)
+
+
+class Skills(object):
+    """A throwaway skills repo; commit() writes the repo and the live copy, as the Pi sync does."""
+
+    def __init__(self, home):
+        self.dir = tempfile.mkdtemp(prefix="um-repo-")
+        self.home = home
+        self.git("init", "-q")
+
+    def git(self, *args, **kw):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
+                   GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        if "at" in kw:
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "@%d +0800" % kw["at"]
+        subprocess.run(["git", "-C", self.dir] + list(args), check=True, capture_output=True, env=env)
+
+    def write(self, root, rel, text, t):
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        os.utime(path, (t, t))
+
+    def commit(self, t, msg, files):
+        for rel, text in files.items():
+            self.write(self.dir, rel, text, t)
+            self.write(self.home, rel, text, t)
+        self.git("add", "-A")
+        self.git("commit", "-qm", msg, at=t)
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+STORIES = ["  story %s: %s camera news today" % (WORDS[i], WORDS[(i * 7) % 16]) for i in range(10)]
+OLD = ["## Hot Hits Updated!", "Playlist link: https://example.invalid/p"] + STORIES
+NEW = ["[SILENT]", "posted the card; 2 thread messages confirmed"]
+WRAPPER = 'SRC = "/home/x/.hermes/skills/media/demo/src"\nfrom post import report\n'
+V1 = ('def report(stories):\n    print("## Hot Hits Updated!")\n    print("Playlist link: https://example.invalid/p")\n'
+      '    for s, w in stories:\n        print("  story %s: %s camera news today" % (s, w))\n')
+V2 = ('FALLBACK = "## Hot Hits Updated!"\ndef report(n, card):\n    if card:\n'
+      '        print("[SILENT]\\nposted the card; %d thread messages confirmed" % n)\n'
+      '    else:\n        print("The card post failed, plain banner follows")\n        print(FALLBACK)\n')
+POST = "skills/media/demo/src/post.py"
+
+
+class OwnUpdates(unittest.TestCase):
+    """An odd output that Ham's own update accounts for is not upgrade breakage."""
+
+    def setUp(self):
+        self.h = Home()
+        offline(self)
+        um.collect_smoke = lambda *a: None
+        self.ws = NOW - 6 * 86400
+        self.repo = Skills(self.h.dir)
+        self.cfg = dict(CFG, code_repo=self.repo.dir)
+        self.h.job("sp", "Playlist refresh", "0 3 * * *")
+        self.h.job("other", "Another daily job", "0 4 * * *")    # never runs here: keeps the watch open
+        self.h.job("mchk", "Post-upgrade monitor (hourly)", script=CFG["check_script"], enabled=False, state="paused")
+        self.h.job("meod", "Post-upgrade monitor (23:30 summary)", "30 23 * * *", script=CFG["eod_script"],
+                   enabled=False, state="paused")
+        self.repo.commit(self.ws - 30 * 86400, "demo 1.0.0: first", {
+            "scripts/sp.py": WRAPPER, "skills/media/demo/SKILL.md": "---\nname: demo\n---\n", POST: V1})
+        for d in range(1, 10):
+            self.h.run("sp", self.ws - d * 86400, OLD)
+
+    def tearDown(self):
+        restore(self)
+        self.repo.close()
+        self.h.close()
+
+    def arm(self):
+        self.h.flush()
+        st = um.new_state()
+        st["last_seen"] = {"commit": "a" * 40, "version": "v1.0.0", "head_moved_at": self.ws}
+        um.do_arm(st, self.cfg, {"commit": "b" * 40, "version": "v1.1.0", "head_moved_at": self.ws}, self.ws, "upgrade")
+        um.save_state(st)
+        self.check()
+
+    def check(self, cfg=None):
+        n = len(self.posts)
+        with redirect_stdout(io.StringIO()):
+            um.cmd_check(cfg or self.cfg)
+        return "\n".join((p[1] or "") + (um.embed_to_text(p[2], limit=6000) if p[2] else "") for p in self.posts[n:])
+
+    def eod(self):
+        n = len(self.posts)
+        with redirect_stdout(io.StringIO()):
+            um.cmd_eod(self.cfg, force=True)
+        return "\n".join(um.embed_to_text(p[2], limit=6000) for p in self.posts[n:] if p[2])
+
+    def day(self, n, body, **kw):
+        self.h.run("sp", self.ws + n * 86400, body, **kw)
+        self.h.flush()
+        return self.check()
+
+    def update(self, n, msg="demo 2.0.0: post a card", files=None):
+        self.repo.commit(self.ws + n * 86400, msg, files or {POST: V2})
+
+    def watch(self):
+        st = um.load_state()
+        return st["watch"] or st["last_watch"]
+
+    def note(self, start=""):
+        found = [n for k, n in self.watch().get("updates", {}).items() if k.startswith("sp|" + start)]
+        return found[-1] if found else None
+
+    def open_issues(self):
+        return [f for f in self.watch()["findings"].values() if not f.get("resolved_at") and f["sev"] != "info"]
+
+    def test_without_an_update_it_still_alerts(self):
+        self.arm()
+        self.day(1, OLD)
+        out = self.day(2, NEW)
+        self.assertIn("usual line missing", out)
+        self.assertNotIn("updated it", out)
+
+    def test_update_text_proves_the_change(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        out = self.day(2, NEW)
+        self.assertNotIn("usual line missing", out)
+        self.assertNotIn("much shorter", out)
+        self.assertEqual(self.open_issues(), [])
+        self.assertTrue(self.note()["proven"])
+        w = self.watch()
+        self.assertTrue(w["jobs"]["sp"]["last_clean"] > (w["jobs"]["sp"]["last_bad"] or 0))
+
+    def test_summary_names_the_update_once(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.day(2, NEW)
+        first = self.eod()
+        self.assertIn("✏️ Changed by your updates", first)
+        self.assertIn("new output comes from your update (demo 2.0.0", first)
+        self.assertIn("Nothing needs your attention", first)
+        self.assertNotIn("Changed by your updates", self.eod())
+
+    def test_names_the_update_that_changed_the_output(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.update(1.7, "demo 2.1.0: unrelated", {POST: V2 + "LIMIT = 5\n"})
+        self.day(2, NEW)
+        self.assertTrue(self.note()["label"].startswith("demo 2.0.0 ("))
+
+    def test_proven_without_any_clean_run_since_the_upgrade(self):
+        self.arm()
+        self.update(0.5)
+        self.assertNotIn("usual line missing", self.day(1, NEW))
+        self.assertEqual(self.open_issues(), [])
+
+    def test_unproven_after_a_clean_run_is_a_note_not_an_alert(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        self.assertNotIn("usual line missing", self.day(2, OLD[1:]))
+        self.assertFalse(self.note()["proven"])
+
+    def test_unproven_with_no_clean_run_still_alerts(self):
+        self.arm()
+        self.update(0.5, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        out = self.day(1, OLD[1:])
+        self.assertIn("usual line missing", out)
+        self.assertIn("you updated it (demo 1.0.1", out)
+
+    def test_fallback_line_is_never_excused(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        out = self.day(2, ["The card post failed, plain banner follows"])
+        self.assertIn("much shorter", out)
+
+    def test_failed_run_after_an_update_still_alerts(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        out = self.day(2, None, status="failed", error="Script exited with code 1")
+        self.assertIn("run failed", out)
+        self.assertIn("since your update: demo 2.0.0", out)
+
+    def test_new_error_output_after_an_update_still_alerts(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        out = self.day(2, NEW + ["Traceback (most recent call last):"])
+        self.assertIn("new error-looking output", out)
+        self.assertIn("usual line missing", out)
+
+    def test_new_format_stays_accepted(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.day(2, NEW)
+        self.assertNotIn("usual line", self.day(3, NEW))
+        self.day(4, OLD)                              # e.g. the fallback path once
+        self.assertNotIn("usual line", self.day(5, NEW))
+
+    def test_breakage_of_the_new_format_alerts(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.day(2, NEW)
+        self.assertIn("much shorter", self.day(3, ["ok"]))
+
+    def test_open_finding_from_before_is_judged_again(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.h.run("sp", self.ws + 2 * 86400, NEW)
+        self.h.flush()
+        blind = dict(self.cfg, code_repo="")          # the monitor as it was before this check
+        self.assertIn("usual line missing", self.check(blind))
+        st = um.load_state()
+        for f in st["watch"]["findings"].values():
+            f.pop("judged", None)
+        st["watch"].pop("ref", None)
+        um.save_state(st)
+        self.assertEqual(self.check().strip(), "")
+        self.assertEqual(self.open_issues(), [])
+        w = self.watch()
+        self.assertGreater(w["jobs"]["sp"]["last_clean"], w["jobs"]["sp"]["last_bad"] or 0)
+        self.assertNotIn("cleared", self.eod())
+
+    def test_uncommitted_edit_on_the_pi_counts(self):
+        self.arm()
+        self.day(1, OLD)
+        self.repo.write(self.h.dir, POST, V2, self.ws + 1.5 * 86400)
+        self.assertNotIn("usual line missing", self.day(2, NEW))
+        self.assertIn("edit to post.py", self.note()["label"])
+
+    def test_docs_only_commit_does_not_count(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5, "demo 1.0.1: docs", {"skills/media/demo/CHANGELOG.md": "posted the card\n"})
+        self.assertIn("usual line missing", self.day(2, NEW))
+
+    def test_files_the_repo_does_not_track_do_not_count(self):
+        self.arm()
+        self.day(1, OLD)
+        self.repo.write(self.h.dir, "skills/media/demo/src/vendor.py", 'X = "posted the card; "\n', self.ws + 1.5 * 86400)
+        self.assertIn("usual line missing", self.day(2, NEW))
+
+    def test_baseline_older_than_an_update(self):
+        self.repo.commit(self.ws - 1.5 * 86400, "demo 2.0.0: post a card", {POST: V2})
+        self.h.run("sp", self.ws - 3600, NEW)
+        self.arm()
+        self.assertEqual(self.day(1, NEW).strip(), "")
+        self.assertEqual(self.open_issues(), [])
+
+    def test_an_update_never_clears_what_was_already_odd(self):
+        self.arm()
+        self.day(1, OLD)
+        self.assertIn("usual line missing", self.day(2, OLD[1:]))
+        self.update(2.5, "demo 1.0.1: a fix that does not work", {POST: V1 + "LIMIT = 5\n"})
+        self.day(3, OLD[1:])
+        self.day(4, OLD[1:])
+        self.assertEqual([f["sig"] for f in self.open_issues()], ["marker:sp"])
+        self.assertIsNone(self.note())
+
+    def test_scripts_own_failure_messages_are_never_excused(self):
+        for text in ("playlist refresh did not complete (reason: %s)", "## \u26a0\ufe0f DJ Hermes: %s",
+                     "chore nudge skipped: %s", "DeepSeek hasn't run since %s", "not enough eligible tracks %s"):
+            sample = text.replace("%s", "x")
+            code = {"scripts/sp.py": "def f(x):\n    print(%r %% x)\n" % text}
+            import update_check
+            self.assertTrue(update_check.degraded(code, OLD, [sample], um.norm_line), text)
+
+    def test_silence_needs_more_than_timing(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        self.h.run("sp", self.ws + 2 * 86400, silent=True)
+        self.h.flush()
+        self.assertIn("posted nothing", self.check())
+
+    def test_code_the_job_never_runs_does_not_excuse_it(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5, "demo 1.0.1: another tool", {"skills/media/demo/scripts/carpark.py": "LIMIT = 5\n"})
+        self.assertIn("usual line missing", self.day(2, OLD[1:]))
+
+    def test_quiet_run_before_the_upgrade_is_not_a_new_normal(self):
+        self.repo.commit(self.ws - 5 * 86400, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        self.h.run("sp", self.ws - 3600, ["No new songs to process."])
+        self.arm()
+        self.assertIn("much shorter", self.day(1, ["No new songs to process.", "extra line " * 3]))
+
+    def test_second_upgrade_keeps_what_was_odd_and_what_was_accepted(self):
+        self.arm()
+        self.day(1, OLD)
+        self.assertIn("usual line missing", self.day(2, OLD[1:]))
+        self.update(2.5, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        st = um.load_state()
+        um.do_arm(st, self.cfg, {"commit": "c" * 40, "version": "v1.2.0", "head_moved_at": self.ws + 2.6 * 86400},
+                  self.ws + 2.6 * 86400, "upgrade")
+        um.save_state(st)
+        self.check()
+        self.day(3, OLD[1:])
+        self.assertEqual([f["sig"] for f in self.open_issues()], ["marker:sp"])
+
+    def test_unrelated_reworded_line_does_not_make_a_quiet_run_normal(self):
+        for quiet in (["No new songs to process."], []):
+            self.tearDown()
+            self.setUp()
+            self.repo.commit(self.ws - 5 * 86400, "demo 1.0.1: reword", {
+                POST: V1.replace("Playlist link: https://example.invalid/p", "Open the playlist here")})
+            self.h.run("sp", self.ws - 3600, quiet, silent=not quiet)
+            self.arm()
+            self.h.run("sp", self.ws + 86400, ["No new songs to process."])
+            self.h.flush()
+            self.check()
+            self.assertIsNone(self.note(), quiet)
+
+    def test_redesign_after_one_odd_run_is_accepted(self):
+        self.arm()
+        self.day(1, OLD)
+        self.assertIn("usual line missing", self.day(2, OLD[1:]))
+        self.update(2.5)
+        self.day(3, NEW)
+        self.assertEqual(self.open_issues(), [])
+        self.assertTrue(self.note()["proven"])
+
+    def test_recheck_lets_healthy_runs_reset_the_memory(self):
+        self.arm()
+        self.day(1, OLD[1:])
+        self.day(2, OLD)
+        self.update(2.5, "demo 1.0.1: tweak", {POST: V1 + "LIMIT = 5\n"})
+        self.h.run("sp", self.ws + 3 * 86400, OLD[1:])
+        self.h.flush()
+        self.check(dict(self.cfg, code_repo=""))
+        st = um.load_state()
+        for f in st["watch"]["findings"].values():
+            f.pop("judged", None)
+        st["watch"].pop("ref", None)
+        um.save_state(st)
+        self.check()
+        self.assertEqual(self.open_issues(), [])
+
+    def test_deliberately_slower_job_stays_accepted(self):
+        self.arm()
+        self.day(1, OLD, dur=10.0)
+        self.update(1.5, "demo 1.1.0: more work", {POST: V1 + "LIMIT = 5\n"})
+        self.assertNotIn("took", self.day(2, OLD, dur=120.0))
+        self.assertNotIn("took", self.day(3, OLD, dur=125.0))
+        self.assertIn("slower since your update (demo 1.1.0", self.eod())
+        self.assertIn("took", self.day(4, OLD, dur=290.0))
+
+    def test_text_does_not_prove_a_slow_run(self):
+        self.arm()
+        self.update(0.5)                      # no normal run on the new Hermes to time it against
+        out = self.day(1, NEW, dur=200.0)
+        self.assertIn("took", out)
+        self.assertNotIn("usual line missing", out)
+
+    def test_rechecking_open_findings_waits_for_the_repo(self):
+        self.arm()
+        self.day(1, OLD)
+        self.update(1.5)
+        self.h.run("sp", self.ws + 2 * 86400, NEW)
+        self.h.flush()
+        blind = dict(self.cfg, code_repo="")
+        self.check(blind)
+        st = um.load_state()
+        for f in st["watch"]["findings"].values():
+            f.pop("judged", None)
+        um.save_state(st)
+        self.check(blind)
+        self.assertNotIn("judged", self.watch()["findings"]["marker:sp"])
+        self.check()
+        self.assertEqual(self.open_issues(), [])
+
+    def test_skill_paths_built_with_slashes_are_seen(self):
+        self.repo.commit(self.ws - 20 * 86400, "demo 1.0.1: nudge", {
+            "scripts/nudge.py": 'P = HOME / "skills" / "media" / "demo" / "src" / "post.py"\n'})
+        import update_check
+        code = update_check.JobCode(self.repo.dir, self.h.dir)
+        self.assertIn(POST, code.paths({"script": "nudge.py"}, ("HEAD",)))
+
+    def test_update_check_finding_clears_once_it_works_again(self):
+        self.arm()
+        import update_check
+        real = update_check.JobCode.compare
+        update_check.JobCode.compare = lambda *a: 1 / 0
+        try:
+            self.day(1, OLD)
+            self.day(2, NEW)
+        finally:
+            update_check.JobCode.compare = real
+        self.day(3, OLD)
+        self.assertNotIn("monitor:update_check", [f["sig"] for f in self.open_issues()])
+
+    def test_broken_check_fails_open_and_says_so_once(self):
+        self.arm()
+        import update_check
+        real = update_check.JobCode.compare
+        update_check.JobCode.compare = lambda *a: 1 / 0
+        try:
+            self.day(1, OLD)
+            out = self.day(2, NEW)
+            again = self.day(3, NEW)
+        finally:
+            update_check.JobCode.compare = real
+        self.assertIn("usual line missing", out)
+        self.assertIn("your updates", out)
+        self.assertNotIn("your updates", again)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-VERSION = "1.1.2"
+VERSION = "1.2.0"
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_FILE = os.path.join(SKILL_DIR, "config.json")
 
@@ -75,6 +75,10 @@ COLORS = {"green": 0x2ECC71, "amber": 0xF1C40F, "red": 0xE74C3C, "blue": 0x3498D
 # loud failure) and keep the job from counting as covered; slow/late are performance only.
 EVENT_KINDS = ("fail", "missed", "delivery", "silent", "short", "marker", "newerr", "slow", "late")
 FAILURE_KINDS = ("fail", "missed", "delivery", "silent", "short", "marker", "newerr")
+# What Ham's own update to a job can account for (see update_check.py), and what rules that out.
+SHAPE_KINDS = ("marker", "short", "silent")
+EXPLAINABLE_KINDS = SHAPE_KINDS + ("slow",)
+BLOCKER_KINDS = ("fail", "missed", "delivery", "newerr")
 KIND_WORDS = {"fail": "failed", "missed": "skipped", "delivery": "not delivered",
               "silent": "posted nothing", "short": "short output", "marker": "usual line missing",
               "newerr": "new error output", "slow": "slow", "late": "late start"}
@@ -93,6 +97,7 @@ DEFAULT_CONFIG = {
     "job_interpreter": "/usr/bin/python3",
     "hermes_bin": "~/.local/bin/hermes",
     "hermes_repo": "~/.hermes/hermes-agent",
+    "code_repo": "~/hermes-skills-repo",
     "gateway_unit": "hermes-gateway",
     "units": ["hermes-gateway", "spotify-sampler", "restartgw-bot"],
     "cap_days": 8,
@@ -1246,10 +1251,217 @@ def eval_run(e, bl, out, cfg, name, skip=()):
     return [r for r in res if r[0] not in skip], dur
 
 
-def collect_runs(w, bl, cfg, now, jmap, mon, execs):
+# ---------------------------------------------------------------- Ham's own updates
+
+def job_ref(w, bl, jid):
+    """A job's baseline, with the error lines learned since."""
+    jb = ((bl or {}).get("jobs") or {}).get(jid)
+    learned = (w.get("learned_err") or {}).get(jid)
+    if learned:
+        jb = dict(jb or {}, err_lines=list((jb or {}).get("err_lines") or []) + learned)
+    return jb
+
+
+def job_skip(cfg, jid):
+    return ((cfg.get("job_overrides") or {}).get(jid) or {}).get("skip", [])
+
+
+def run_record(start, out, dur, post):
+    """What a later run is compared with."""
+    return {"t": start, "lines": [x[:300] for x in out["lines"][-200:]], "size": out["size"],
+            "silent": out["silent"], "dur": dur, "post": post}
+
+
+def output_of(e, jid, since):
+    p = find_output(e, list_outputs(jid, since))
+    return parse_output(p) if p else None
+
+
+def first_refs(w, cfg, job, jid, start, code):
+    """The runs to compare with when none is remembered. "last": the newest earlier run that looked
+    normal, on the new Hermes if there is one. "upd": the newest run before the upgrade, when it
+    shows text that one of Ham's updates added, so the baseline predates the job's new output."""
+    for r in reversed(w["runs"]):
+        if r["job"] != jid or r["status"] != "completed" or r["end"] > start or set(r["kinds"]) & set(FAILURE_KINDS):
+            continue
+        out = output_of({"started": r["t"], "finished": r["end"], "t": r["t"]}, jid, w["watch_start"] - 300)
+        if out:
+            return {"last": run_record(r["t"], out, r.get("dur"), True), "upd": None}
+    lo = w["watch_start"] - cfg["baseline_days"] * 86400
+    prior = [(ts, parse_output(p)) for ts, p in list_outputs(jid, lo, w["watch_start"])]
+    prior = [(ts, out) for ts, out in prior if out and not out["failed"]]
+    if not prior:
+        return {"last": None, "upd": None}
+    (first_t, first), (ts, out) = prior[0], prior[-1]
+    rec, upd = run_record(ts, out, None, False), None
+    change = code.compare(job, first_t, ts) if first_t < ts else None
+    if change:
+        import update_check
+        had = set(map(norm_line, first["lines"]))
+        came = [x for x in out["lines"] if norm_line(x) not in had]
+        # lines the old run had and this one lacks prove nothing: a broken run lacks them too
+        text = (came or not out["lines"]) and update_check.accounts_for(change, [], came, norm_line)
+        if text:
+            upd = dict(rec, label=code.label(change["revs"], change["changed"], text), proven=True)
+    return {"last": rec, "upd": upd}
+
+
+def same_shape(kind, run, ref, markers, th):
+    """Does run look like ref in the respect that was flagged?"""
+    if kind == "marker":
+        have, had = set(map(norm_line, run["lines"])), set(map(norm_line, ref["lines"]))
+        return not any(m in had for m in markers if m not in have)
+    if kind == "short":
+        return run["size"] >= th["size_ratio_of_p10"] * ref["size"]
+    if kind == "silent":
+        return ref["silent"]
+    return bool(ref["dur"]) and run["dur"] <= max(th["duration_ratio"] * ref["dur"], ref["dur"] + th["duration_min_extra_s"])
+
+
+def note_update(w, jid, name, label, proven, kind):
+    """Remember what was set aside, for one line in the next summary."""
+    n = w.setdefault("updates", {}).setdefault(
+        "%s|%s" % (jid, label), {"name": name, "label": label, "proven": False, "kinds": [], "announced": False})
+    n["proven"] = n["proven"] or proven
+    n["kinds"] = sorted(set(n["kinds"]) | {kind})
+
+
+def explain_run(w, cfg, job, e, out, res, dur, jb, code):
+    """Ham changes these skills often. Before an odd output or a slow run counts against the
+    upgrade, ask whether his own update to that job accounts for it. Returns (results still to
+    report, the kinds accounted for)."""
+    if code is None:    # evaluate() already reports that as a failed monitor check
+        return res, set()
+    import update_check
+    jid = e["job"]
+    name = (job or {}).get("name") or jid
+    start = e.get("started") or e["t"]
+    post = (e.get("finished") or e["t"]) >= (w.get("coverage_start") or w["watch_start"])
+    rec = run_record(start, out, dur, post) if out and e["status"] == "completed" else None
+    refs = (w.get("ref") or {}).get(jid) or {}
+    odd = dict(refs.get("odd") or {})    # kind -> the run where it first went unexplained
+    kinds = set(k for k, _, _ in res)
+    accepted, fresh = set(), {}
+    if job and kinds & set(EXPLAINABLE_KINDS + ("fail", "newerr")):
+        if not refs.get("last"):
+            found = first_refs(w, cfg, job, jid, start, code)
+            refs = dict(refs, last=found["last"], upd=refs.get("upd") or found["upd"])
+        last = refs["last"]
+        change = code.compare(job, last["t"], start) if last else None
+        if rec and not kinds & set(BLOCKER_KINDS):
+            for k in sorted(kinds & set(EXPLAINABLE_KINDS)):
+                if k == "slow" and dur > 0.5 * cfg["script_timeout_s"]:
+                    continue    # close to being killed: say so whatever changed
+                new_normal = refs.get("slow" if k == "slow" else "upd")
+                if (new_normal and same_shape(k, rec, new_normal, (jb or {}).get("markers") or [], cfg["thresholds"])
+                        and not update_check.degraded(code.snapshot(job, start), new_normal["lines"], rec["lines"], norm_line)):
+                    accepted.add(k)
+                    note_update(w, jid, name, new_normal["label"], new_normal["proven"], k)
+                    continue
+                # an output that was already odd before an update can't be that update's doing
+                before = change
+                if k in odd:
+                    before = code.compare(job, last["t"], odd[k]) if last and odd[k] > last["t"] else None
+                    if not before and change and k != "slow":    # unless it now shows text the update added
+                        had = set(map(norm_line, last["lines"]))
+                        came = [x for x in rec["lines"] if norm_line(x) not in had]
+                        if came and update_check.accounts_for(change, [], came, norm_line):
+                            before = change
+                if not before or update_check.degraded(before["new"], last["lines"], rec["lines"], norm_line):
+                    continue
+                # text says nothing about speed; silence on timing alone is how real breakage looks
+                text = None if k == "slow" else update_check.accounts_for(before, last["lines"], rec["lines"], norm_line)
+                if text or (k != "silent" and last["post"] and before["runs"]):
+                    accepted.add(k)
+                    fresh[k] = {"label": code.label(before["revs"], before["changed"], text), "proven": bool(text)}
+                    note_update(w, jid, name, fresh[k]["label"], fresh[k]["proven"], k)
+        res = [x for x in res if x[0] not in accepted]
+        if change:
+            why = dict((k, " · you updated it (%s), but that doesn't explain this") for k in EXPLAINABLE_KINDS)
+            why["fail"] = why["newerr"] = " · since your update: %s"
+            res = [(k, sev, title + why[k] % change["label"]) if k in why else (k, sev, title) for k, sev, title in res]
+    refs = dict(refs)
+    refs.setdefault("last", None)
+    if rec:
+        left = set(k for k, _, _ in res)
+        refs["odd"] = dict((k, odd.get(k, start)) for k in left & set(EXPLAINABLE_KINDS))
+        if not left & set(FAILURE_KINDS):
+            refs["last"] = rec
+            shape = [fresh[k] for k in SHAPE_KINDS if k in fresh]
+            if shape:
+                refs["upd"] = dict(rec, **shape[0])
+            if "slow" in fresh:
+                refs["slow"] = dict(rec, **fresh["slow"])
+    w.setdefault("ref", {})[jid] = refs
+    return res, accepted
+
+
+def checked_run(w, cfg, job, e, out, res, dur, jb, code, now):
+    """explain_run, failing open: if the update check breaks, report as before and say so."""
+    try:
+        return explain_run(w, cfg, job, e, out, res, dur, jb, code)
+    except Exception as ex:
+        log("update check failed for %s:\n%s" % (e["job"], traceback.format_exc()))
+        w["update_check_failed_at"] = now
+        upsert(w, "monitor:update_check", "amber", "monitor", "Monitor check “your updates” failed (%s) — a change of "
+               "yours may show up as a problem" % redact("%s: %s" % (ex.__class__.__name__, ex), 90), now)
+        return res, set()
+
+
+def set_aside(w, sig, now):
+    """A finding Ham's update accounts for stops being an issue."""
+    f = w["findings"].get(sig)
+    if f and (not f.get("resolved_at") or needs_alert(f)):
+        f["sev"], f["resolved_at"] = "info", now
+
+
+def recount(w, jid):
+    """A job's coverage, rebuilt from its run records."""
+    runs = [r for r in w["runs"] if r["job"] == jid]
+    start = w.get("coverage_start") or w["watch_start"]
+    clean = [r["end"] for r in runs if r["clean"] and r["end"] >= start]
+    bad = [r["end"] for r in runs if not r["clean"]]
+    js = w["jobs"].setdefault(jid, {"runs": len(runs), "clean": 0, "last_clean": None, "last_bad": None})
+    js.update(clean=len(clean), last_clean=max(clean) if clean else None, last_bad=max(bad) if bad else None)
+
+
+def rejudge_open(w, bl, cfg, now, jmap, execs, code):
+    """Open findings raised before this check existed get the same test, once."""
+    if code is None or not code.rev_at(now):
+        return    # no skills repo to ask: try again next time rather than use up the one test
+    todo = {}
+    for f in w["findings"].values():
+        if f.get("judged") or f.get("kind") not in EXPLAINABLE_KINDS or not f.get("job"):
+            continue
+        if f.get("resolved_at") and not needs_alert(f):
+            continue
+        f["judged"] = True
+        todo.setdefault(f["job"], []).append(f)
+    byid = dict((e["id"], e) for e in execs) if todo else {}
+    for jid, found in todo.items():
+        (w.get("ref") or {}).pop(jid, None)
+        kinds, verdict = set(f["kind"] for f in found), {}
+        for r in [r for r in w["runs"] if r["job"] == jid]:    # healthy runs too: they reset "odd"
+            flagged = kinds & set(r["kinds"])
+            e = byid.get(r["id"])
+            out = output_of(e, jid, w["watch_start"] - 300) if e else None
+            accepted = set()
+            if out is not None:
+                jb = job_ref(w, bl, jid)
+                res, dur = eval_run(e, jb, out, cfg, jname(jmap, jid), job_skip(cfg, jid))
+                _, accepted = checked_run(w, cfg, jmap.get(jid), e, out, res, dur, jb, code, now)
+                r["kinds"] = sorted(set(r["kinds"]) - accepted)
+                r["clean"] = r["status"] == "completed" and not set(r["kinds"]) & set(FAILURE_KINDS)
+            verdict.update((k, k in accepted) for k in flagged)    # the latest run decides
+        for f in found:
+            if verdict.get(f["kind"]):
+                set_aside(w, f["sig"], now)
+        recount(w, jid)
+
+
+def collect_runs(w, bl, cfg, now, jmap, mon, execs, code):
     ws = w["watch_start"]
     seen = set(w.get("seen_exec") or [])
-    jbl = (bl or {}).get("jobs", {})
     outs_cache = {}
     for e in execs:
         if e["job"] in mon or e["t"] < ws - 60 or e["id"] in seen or e["status"] in ("claimed", "running"):
@@ -1262,12 +1474,9 @@ def collect_runs(w, bl, cfg, now, jmap, mon, execs):
                 outs_cache[jid] = list_outputs(jid, ws - 300)
             p = find_output(e, outs_cache[jid])
             out = parse_output(p) if p else None
-        skip = ((cfg.get("job_overrides") or {}).get(jid) or {}).get("skip", [])
-        jb = jbl.get(jid)
-        learned = (w.get("learned_err") or {}).get(jid)
-        if learned:
-            jb = dict(jb or {}, err_lines=list((jb or {}).get("err_lines") or []) + learned)
-        res, dur = eval_run(e, jb, out, cfg, name, skip)
+        jb = job_ref(w, bl, jid)
+        res, dur = eval_run(e, jb, out, cfg, name, job_skip(cfg, jid))
+        res, accepted = checked_run(w, cfg, jmap.get(jid), e, out, res, dur, jb, code, now)
         if out is not None and any(k == "newerr" for k, _, _ in res):
             rx = re.compile(cfg["error_line_regex"])
             known = set((jb or {}).get("err_lines") or [])
@@ -1276,9 +1485,11 @@ def collect_runs(w, bl, cfg, now, jmap, mon, execs):
             w["pending_err"][jid] = sorted(set(w["pending_err"][jid]) | set(new))[:200]
         kinds = set(k for k, _, _ in res)
         for k, sev, title in res:
-            upsert(w, "%s:%s" % (k, jid), sev, k, title, now, job=jid)
+            upsert(w, "%s:%s" % (k, jid), sev, k, title, now, job=jid)["judged"] = True
         for k in EVENT_KINDS:
-            if k not in kinds:
+            if k in accepted:
+                set_aside(w, "%s:%s" % (k, jid), now)
+            elif k not in kinds:
                 resolve(w, "%s:%s" % (k, jid), now)
         clean = e["status"] == "completed" and not (kinds & set(FAILURE_KINDS))
         end = e.get("finished") or e["t"]
@@ -1636,7 +1847,17 @@ def evaluate(st, bl, cfg, now, smoke_due=None):
 
     guard("executions", _execs)
     execs = holder.get("execs", [])
-    guard("runs", lambda: collect_runs(w, bl, cfg, now, jmap, mon, execs))
+
+    def _code():
+        import update_check
+        holder["code"] = update_check.JobCode(cfg.get("code_repo"), H)
+
+    guard("updates", _code)
+    code = holder.get("code")
+    guard("rejudge", lambda: rejudge_open(w, bl, cfg, now, jmap, execs, code))
+    guard("runs", lambda: collect_runs(w, bl, cfg, now, jmap, mon, execs, code))
+    if w.get("update_check_failed_at") != now:
+        resolve(w, "monitor:update_check", now)
     guard("schedule", lambda: collect_schedule(w, cfg, now, jobs, jmap, mon, execs))
     guard("logs", lambda: collect_logs(w, bl, cfg, now))
     guard("services", lambda: collect_services(w, cfg, now))
@@ -1688,6 +1909,10 @@ def make_watch(cfg, cur, ws, reason, from_version, from_commit, test, prev=None)
          "units": {}, "log_cursor": ws, "perf": {}, "changes": [], "plugins": plugin_versions(),
          "eod_count": 0, "resumed": {}, "events": [], "watchdog": {}, "prev": None}
     if prev:
+        # what Ham's updates made normal, and what was already odd, survive the restart
+        w["ref"] = dict((j, dict(r, last=r["last"] and dict(r["last"], post=False)))
+                        for j, r in (prev.get("ref") or {}).items())
+        w["updates"] = dict(prev.get("updates") or {})
         w["prev"] = {"to_version": prev["to_version"], "day": day_n(prev, now)}
         w["resumed"] = dict(prev.get("resumed") or {})
         w["learned_err"] = dict(prev.get("learned_err") or {})
@@ -1967,6 +2192,22 @@ def alert_embed(st, alerts, cfg, now):
             "timestamp": iso_utc(now)}
 
 
+def _update_lines(w):
+    """One line per job whose odd result Ham's own update accounted for, not yet shown."""
+    lines = []
+    for n in (w.get("updates") or {}).values():
+        if n.get("announced"):
+            continue
+        if n["kinds"] == ["slow"]:
+            how = "slower since your update (%s), so not counted against the upgrade; worth a glance"
+        elif n["proven"]:
+            how = "new output comes from your update (%s), not the upgrade"
+        else:
+            how = "differs since your update (%s). It ran fine before that, so not counted; worth a glance"
+        lines.append("• **%s** · %s" % (n["name"], how % n["label"]))
+    return lines
+
+
 def _perf_lines(w, bl, runs, cfg, jmap):
     th = cfg["thresholds"]
     lines = []
@@ -2132,6 +2373,8 @@ def build_eod(st, bl, cfg, now):
     if gf:
         fields.append(spacer())
         fields += gf
+    if _update_lines(w):
+        fields.append(field("✏️ Changed by your updates", _update_lines(w)))
     todo.sort(key=lambda j: parse_ts(j.get("next_run_at")) or 9e18)
     if todo:
         fields.append(field("⏭️ Still to run cleanly", ["• %s · %s" % (j.get("name"), dshort(parse_ts(j.get("next_run_at")))) for j in todo]))
@@ -2181,6 +2424,8 @@ def build_wrapup(st, bl, cfg, now, why):
     if still:
         gf, _ = grouped_fields(still)
         fields += [spacer()] + gf
+    if _update_lines(w):
+        fields.append(field("✏️ Changed by your updates", _update_lines(w)))
     fields.append(field("⚡ Performance vs %s" % (w.get("from_version") or "before"), ["• " + x for x in _perf_lines(w, bl, runs, cfg, jmap)]))
     if monthly:
         bad_imports = set((w.get("smoke") or {}).get("bad") or [])
@@ -2345,6 +2590,8 @@ def cmd_eod(cfg, force=False, dry=False):
         embed = build_eod(st, bl, cfg, now)
         shown = set(id(f) for f in w.pop("_eod_shown", []))
         mark_alerted([f for f in pending_alerts(w) if id(f) in shown], now, w)
+        for n in (w.get("updates") or {}).values():
+            n["announced"] = True
         w["last_eod_at"] = now
         w["eod_count"] = (w.get("eod_count") or 0) + 1
         wsnap = dict(w)
@@ -2429,6 +2676,9 @@ def cmd_status(cfg):
         print("coverage %d/%d · still to run: %s" % (len(cov), len(weekly), ", ".join(j.get("name") for j in todo)))
         for f in sorted(w["findings"].values(), key=lambda f: -SEV_RANK[f["sev"]]):
             print("  %s %s%s" % (EMOJI[f["sev"]], f["title"], " (cleared %s)" % dshort(f["resolved_at"]) if f.get("resolved_at") else ""))
+        for n in (w.get("updates") or {}).values():
+            print("  ✏️ %s: set aside (%s), %s update %s" % (n["name"], ", ".join(n["kinds"]),
+                                                             "proven by the" if n["proven"] else "timed with the", n["label"]))
     for h in (st.get("history") or [])[-3:]:
         print("history: %s → %s %s – %s (%s, %d runs, %d issues)" % (h["from"], h["to"], dshort(h["start"]), dshort(h["end"]),
                                                                      h["why"], h["runs"], h["issues"]))
