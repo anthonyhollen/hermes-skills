@@ -104,6 +104,7 @@ SKILL_CARDS = {
     "vault-audit": ("Vault audit", "vault_audit_cron.py"),
     "backup-cleaner": ("Backup cleaner", "backup_cleaner_cron.py"),
     "hermes-upgrade-monitor": ("Upgrade monitor", "upgrade_monitor_check.py"),
+    "g2-notify": ("G2 notifications", None),  # the relay runs every minute
 }
 # scripts/ files with no twin in a skill dir: file name prefix -> skill
 SCRIPT_SKILLS = (
@@ -113,6 +114,7 @@ SCRIPT_SKILLS = (
     ("spotify_", "spotify-playlist-refresh"), ("task_", "task-tracker"),
     ("token_report", "token-usage"), ("upgrade_monitor", "hermes-upgrade-monitor"),
     ("backup_cleaner", "backup-cleaner"),
+    ("g2_", "g2-notify"),
 )
 # Code that doesn't first run with its skill's main job: file name -> the cron script that
 # runs it, "now" for on-demand tools, or what has to happen before it is used.
