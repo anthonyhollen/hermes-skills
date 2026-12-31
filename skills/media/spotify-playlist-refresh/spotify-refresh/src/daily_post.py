@@ -43,6 +43,7 @@ BACK_SHOWN = 3
 BACK_IDLE_DAYS = 7                  # a throwback heard more recently isn't "back after a break"
 DESC_MAX = 2900                     # two cards stay under Discord's 6000 per message
 CONTENT_MAX = 2000
+TITLE = "## 🎵 Spotify Playlist Refresh"
 
 _CFG_PATH = os.path.join(os.path.dirname(__file__), "..", "config.yaml")
 DEFAULTS = {"cards": True, "channel_id": "1499972245437550602", "ask_songs": 3}
@@ -176,8 +177,8 @@ def _names(version: dict) -> tuple[dict, dict]:
 
 _GROUPS = (("again", "🔁 Again (you finished these)"),
            ("more", "➕ More from artists you finished"),
-           ("released", "📅 Just released"),
-           ("never", "✨ Never heard (DeepSeek)"),
+           ("released", "🆕 Just released"),
+           ("never", "✨ New to you - DeepSeek picks"),
            ("fan", "🎲 Fan playlists"),
            ("graph", "🧭 From your top artists"))
 
@@ -496,7 +497,7 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
         return rotation.library(applied)
     lib = part("the loved-songs library", library, {})
 
-    embeds = [_card("New today (number = position)", sections, url)] if sections else []
+    embeds = [_card("New today", sections, url)] if sections else []
     back = part("back after a break", lambda: back_after_break(
         current, titles, lib, set(facts["reserved"] or []), applied), [])
     if back:
@@ -553,7 +554,7 @@ def build(result: dict | None = None, notes: list[str] | None = None, record: bo
         if record:
             part("saving the letters", lambda: post_call.save(state), None)
 
-    lines = [headline(counts)]
+    lines = [TITLE, headline(counts)]
     if bring:
         n = len(bring)
         lines.append(f"❓ {_plural(n, 'old favourite')} need{'s' if n == 1 else ''} your decision")

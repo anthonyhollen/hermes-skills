@@ -92,7 +92,7 @@ first).
     The playlist went from 2 to 16 new songs.
 - **Composer:** empty DeepSeek slots are filled with more wildcards before any favourite.
   - v2.30: repeats (encores) never exceed `encore_slots`. Only first listens (`llm` + `wildcard`)
-    count as new, in the banner note, the tuner and the report.
+    count as new, in the run-log note, the tuner and the report.
   - The fallback order is now liked → **90-day likes → loved library** → neutral → leftovers. Away
     mode keeps the old order.
 - **Never-reached rule** (`rotation.unreached_pick_ids`): a pick counts as missed only at or before the

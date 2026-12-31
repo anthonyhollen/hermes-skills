@@ -179,12 +179,15 @@ def card(post, word):
 print("1. main post")
 post = daily_post.build(RESULT, ["⚠️ a warning"], record=True)
 lines = post["content"].split("\n")
-check("headline counts first listens, not the repeat", lines[0] == "✨ 5 new songs today · 1 just released", lines[0])
-check("says the thread needs a decision", lines[1] == "❓ 3 old favourites need your decision", lines[1])
+check("title comes first", lines[0] == "## 🎵 Spotify Playlist Refresh", lines[0])
+check("headline counts first listens, not the repeat", lines[1] == "✨ 5 new songs today · 1 just released", lines[1])
+check("says the thread needs a decision", lines[2] == "❓ 3 old favourites need your decision", lines[2])
 check("warnings follow, after a blank line", post["content"].endswith(daily_post.SEP + "⚠️ a warning"))
 new = card(post, "New today")
 heads = [ln for ln in new["description"].split("\n") if ln.startswith("**")]
-check("groups in order", [h.split(" ")[0] for h in heads] == ["**🔁", "**➕", "**📅", "**✨", "**🎲", "**🧭"], heads)
+check("groups in order", [h.split(" ")[0] for h in heads] == ["**🔁", "**➕", "**🆕", "**✨", "**🎲", "**🧭"], heads)
+check("card title and the new-to-you heading", new["title"] == "New today" and "**✨ New to you - DeepSeek picks**" in heads,
+      (new["title"], heads))
 check("title links the playlist", skip_signals.PLAYLIST_ID in new["url"])
 check("release date, year, and no date for 'more from'",
       "Fresh Release · Re · 25 Dec" in new["description"] and "· 2023" in new["description"]
@@ -505,7 +508,10 @@ wrap._update_auth_token = lambda t: None
 auth = types.ModuleType("hermes_cli.auth")
 auth.resolve_spotify_runtime_credentials = lambda force_refresh=False: {"access_token": "t"}
 sys.modules["hermes_cli"], sys.modules["hermes_cli.auth"] = types.ModuleType("hermes_cli"), auth
-refresher.refresh_playlist = lambda: {"status": "ok", "tracks": 39, "target": 40, "llm_note": "note"}
+OK_RUN = {"status": "ok", "tracks": 39, "target": 40,
+          "llm_note": "DeepSeek picks 3, new releases 2 today; favourites filled 4 of 16 new-song slots",
+          "playability": {"enabled": True, "checked": 40, "replaced": [("Old Grey", "New One")], "left": ["Still Grey"]}}
+refresher.refresh_playlist = lambda: OK_RUN
 
 
 def run_wrapper(fake):
@@ -530,8 +536,11 @@ def posted(result, notes, budget):
 rc, out = run_wrapper(posted)
 check("card out → [SILENT]", rc == 0 and out == "[SILENT]\nposted\n", repr(out))
 check("warnings and a time budget are passed on",
-      any("39/40" in x for x in seen["notes"]) and any("note" in x for x in seen["notes"])
-      and 0 < seen["budget"] <= wrap.CARD_BUDGET_S, seen)
+      any("39/40" in x for x in seen["notes"]) and 0 < seen["budget"] <= wrap.CARD_BUDGET_S, seen)
+check("no DeepSeek counts or greyed-out list", not any("DeepSeek" in x or "Grey" in x for x in seen["notes"]), seen)
+unchecked = wrap._banner(dict(OK_RUN, playability={"enabled": True, "checked": 0, "error": "timeout"}))[1]
+check("a greyed-out check that could not run is still said",
+      "ℹ️ Couldn't check for greyed-out songs (timeout)." in unchecked, unchecked)
 for label, fake in (("card not sent", lambda *a: None), ("card code raises", lambda *a: 1 / 0)):
     rc, out = run_wrapper(fake)
     check(f"{label} → the plain banner",

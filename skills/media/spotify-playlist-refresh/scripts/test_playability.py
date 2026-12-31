@@ -166,9 +166,8 @@ check("… the rest is untouched and the list stays 40 long",
 check("… recorded at once, matching the playlist", on_list(sp, out) and rec == [(ids(out), "s1")])
 check("… and remembered", held() == dead and info["snapshot_id"] == "s1"
       and [f[2] for f in info["found"]] == ["not playable"] * 2, info["found"])
-line = playability.banner_line(info)
-check("… banner names the swapped songs", line.startswith("🔇 Greyed out: swapped out ")
-      and LIST[3]["name"] in line and "\n" not in line, line)
+check("… nothing posted; the swapped songs are kept for run_log", playability.banner_line(info) is None
+      and LIST[3]["name"] in [old for old, _ in info["replaced"]], info["replaced"])
 
 sp = Spotify(); sp.blank = {ids(LIST)[0]}
 out, info, rec = run(sp)
@@ -274,8 +273,7 @@ out, info, rec = run(sp)
 check("refused write: old list kept, matches the playlist", out == LIST and on_list(sp, out) and not rec
       and info["replaced"] == [] and info["error"] == "the replacement write failed", info["error"])
 check("… the dead IDs are still held out from tomorrow", held() == GREY and len(info["left"]) == 2)
-line = playability.banner_line(info)
-check("… banner: still on the playlist", "still on the playlist" in line and "write failed" in line, line)
+check("… nothing posted: the check itself ran", playability.banner_line(info) is None)
 
 for label, fn in (("timed out but applied", applied_but_timed_out), ("raised but applied", raises)):
     sp = Spotify(); sp.grey = set(GREY); sp.on_write[1] = fn
@@ -289,8 +287,7 @@ out, info, rec = run(sp)
 check("write unknown and unreadable: keep the recorded list, say so", out == LIST and not rec
       and info["error"] == "couldn't confirm the replacement write" and len(info["unconfirmed"]) == 2
       and info["left"] == [], info)
-line = playability.banner_line(info)
-check("… banner: may still be there", "may still be there" in line, line)
+check("… nothing posted: the check itself ran", playability.banner_line(info) is None)
 
 sp = Spotify(); sp.grey = set(GREY)
 sp.on_read[2] = lambda s: {"error": {"status": 500}}
@@ -322,8 +319,8 @@ check("round 2 refused: round 1 stays recorded", on_list(sp, out) and out[3] == 
 
 sp = Spotify(); sp.grey = set(GREY)
 out, info, rec = run(sp, spares=[])
-check("no spare: nothing written, banner says what is left", not sp.writes and out == LIST
-      and "still on the playlist" in playability.banner_line(info), info["left"])
+check("no spare: nothing written, what is left is kept for run_log", not sp.writes and out == LIST
+      and len(info["left"]) == 2 and playability.banner_line(info) is None, info["left"])
 sp = Spotify(); sp.grey = set(GREY)
 out, info, rec = run(sp, spares=SPARES[:1])
 check("one spare: one swapped, one left", out[3] == SPARES[0] and out[9] == LIST[9] and len(out) == 40

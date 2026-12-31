@@ -310,24 +310,11 @@ def _check(token, playlist_id, current, substitute, on_write, budget_s, confirm_
 
 # ── banner ───────────────────────────────────────────────────────────────────
 
-def _some(names: list[str]) -> str:
-    return ", ".join(names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
-
-
 def banner_line(info: dict | None) -> str | None:
-    """One line for the refresh message: what was swapped, or why the check could
-    not run. None when it is off or found nothing."""
+    """A line for the refresh message only when the check could not run. What was
+    swapped or left is not posted (v2.34, user 2026-12-31); it is in run_log."""
     if not isinstance(info, dict) or not info.get("enabled"):
         return None
     if info.get("error") and not info.get("checked"):
         return f"ℹ️ Couldn't check for greyed-out songs ({info['error']})."
-    parts = []
-    if info.get("replaced"):
-        parts.append(f"swapped out {_some([old for old, _ in info['replaced']])}")
-    if info.get("left"):
-        parts.append(f"still on the playlist: {_some(info['left'])}")
-    if info.get("unconfirmed"):
-        parts.append(f"may still be there: {_some(info['unconfirmed'])}")
-    if info.get("error"):
-        parts.append(info["error"])
-    return "🔇 Greyed out: " + " · ".join(parts) if parts else None
+    return None

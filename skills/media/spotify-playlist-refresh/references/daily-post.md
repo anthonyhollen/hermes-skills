@@ -8,14 +8,19 @@ it on a phone, so each line has to say something on its own.
 Channel `post.channel_id` (where the banner always went):
 
 ```
+## 🎵 Spotify Playlist Refresh                  title
 ✨ 14 new songs today · 2 just released          first listens only; repeats are listed, not counted
 ❓ 3 old favourites need your decision           only when the thread asks something (threads don't ping)
 <the banner's warning lines>
-[card] New today (number = position)             title links the playlist
-       🔁 Again · ➕ More from artists you finished · 📅 Just released ·
-       ✨ Never heard (DeepSeek) · 🎲 Fan playlists · 🧭 From your top artists
+[card] New today                                 title links the playlist; numbers are positions
+       🔁 Again · ➕ More from artists you finished · 🆕 Just released ·
+       ✨ New to you - DeepSeek picks · 🎲 Fan playlists · 🧭 From your top artists
 [card] ↩️ Back after a break                     throwbacks idle ≥ 7 days, or approved; first 3
 ```
+
+Not posted (user, 2026-12-31: not useful, and the counts didn't match the card): the DeepSeek /
+new-song count line and the greyed-out songs swapped or left. Both are still in `run_log`; DeepSeek
+failures show in the 23:30 report. A greyed-out check that could not run at all is still a warning.
 
 Thread on that message (`30 Dec · yesterday + your call`):
 

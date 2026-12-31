@@ -118,9 +118,9 @@ def _banner(result):
             note(f"🔧 Auto-tune: {tuner._NAMES.get(lever, lever)} {old} → {new} (see last night's report)")
     except Exception:
         pass
-    if result.get("llm_note"):   # v2.19: DeepSeek supply failed / stale (never model text)
-        note(f"ℹ️ {result['llm_note']}")
-    try:                         # v2.30 greyed-out songs swapped / not checked
+    # v2.34: result["llm_note"] (DeepSeek / new-song counts) is not posted — the user
+    # couldn't match it to the card. run_log keeps it; the 23:30 report flags failures.
+    try:                         # v2.30 the greyed-out check could not run
         import playability
         line = playability.banner_line(result.get("playability"))
         if line:

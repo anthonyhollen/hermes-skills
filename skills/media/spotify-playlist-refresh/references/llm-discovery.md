@@ -64,8 +64,9 @@ Gotchas found by the probe:
   - When DeepSeek fails, the job still scans earlier similar artists for releases
     (the batch is then `partial`).
   - When there's no supply, the new slots fall back to favourites (liked →
-    neutral). The 03:00 banner gets one line, e.g. `ℹ️ DeepSeek picks 5/12, new
+    neutral). `run_log.detail.llm.note` gets one line, e.g. `DeepSeek picks 5/12, new
     releases 0/4 today (the last DeepSeek run failed); topped up with favourites`.
+    It is not posted (v2.34); the 23:30 report flags a failed run.
   - That line appears only when the slots are short **and** one of these is true:
     - there is no batch;
     - the latest one failed (DeepSeek or Spotify lookups, worded accordingly),
@@ -173,7 +174,7 @@ skip cooldown still applies to it through the picker.
     new-music block. The artist may also get a new pick. v2.30 (user
     2026-12-26, repeats): a hard cap — until then more encores filled short
     nights (21 Dec: 7 new + 9 repeats). A pick shortfall now goes to releases /
-    scouted songs, then favourites, and the banner says when favourites filled
+    scouted songs, then favourites, and the run log says when favourites filled
     new-song slots.
   - **Outcome:** a second full listen makes it liked, so core takes over.
   - **Known limit (scorer, not changed):** "liked" lasts about a week without

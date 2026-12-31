@@ -1,5 +1,15 @@
 # Changelog — spotify-playlist-refresh
 
+## 2.34.0 — 2026-12-31 (tidier 03:00 post)
+
+The user's edits to the post:
+
+- A title, *🎵 Spotify Playlist Refresh*.
+- The *DeepSeek picks …* and *Greyed out …* lines are gone: not useful, and the counts didn't match the
+  card. Both stay in `run_log`; DeepSeek failures still show in the 23:30 report. The warning that the
+  greyed-out check could not run is kept.
+- Card title *New today* (no "number = position"); *🆕 Just released*; *✨ New to you - DeepSeek picks*.
+
 ## 2.33.0 — 2026-12-30 (more from artists you finish)
 
 The user, after the fan playlists went: give that share to songs by artists they finish, e.g. more Heize.

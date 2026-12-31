@@ -192,8 +192,8 @@ the playlist itself. After the 03:00 `PUT`:
 first write, then corrected as soon as a replacement write is accepted or a
 read-back shows it applied. If a write fails and the read-back fails too, the
 record keeps the previous list (a spare recorded but not there would later look
-skipped). The banner gets one line when something was swapped, is still greyed
-out, or the check could not run; `run_log.detail.playability` has the IDs and
+skipped). Nothing is posted unless the check could not run (v2.34);
+`run_log.detail.playability` has what was swapped or left, the IDs and
 reasons. Spares are drawn only when asked for, so they never change the composed
 40. Off: `playability.enabled: false`.
 

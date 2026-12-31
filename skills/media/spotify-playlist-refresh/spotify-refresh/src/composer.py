@@ -501,8 +501,8 @@ def _llm_candidates(heard_ids: set[str], heard_sigs: set, skipped: set[str] | No
 
 
 def _llm_note(n_llm: int, n_wild: int, status: dict, n_encore: int = 0, n_artist: int = 0) -> str | None:
-    """One honest banner line when favourites filled new-song slots, or when the
-    DeepSeek picks are short because the batch failed or went stale (never any
+    """One honest line (run_log; not posted since v2.34) when favourites filled
+    new-song slots, or when the DeepSeek picks are short because the batch failed or went stale (never any
     model text). Only first listens (picks, releases) count as new; repeats
     (encores) are shown apart."""
     slots = LLM_COUNT + WILDCARD_COUNT
