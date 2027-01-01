@@ -1,7 +1,7 @@
 ---
 name: g2-notify
 description: Even G2 glasses notifications. A relay copies every #alerts post into #g2 as a three-line version the glasses can show in full. Use when Ham asks why a G2 or phone notification is missing, wrong or cut off, or wants to change what a post shows on the glasses.
-version: 1.0.0
+version: 1.1.0
 author: ham
 license: MIT
 metadata:
@@ -13,7 +13,7 @@ metadata:
 
 Ham reads full posts in **#alerts** (muted) and gets phone and glasses pop-ups only from **#g2** (`1588139864019181621`). No LLM is involved.
 
-The G2 pop-up shows three rows of about 45 characters under a title row, cuts the rest, shows markdown as typed and cannot draw most emoji.
+The G2 pop-up shows three rows of about 45 characters under a title row, cuts the rest, shows markdown as typed and cannot draw most emoji. The relay keeps the 57 it can (`EMOJI` in `g2_layouts.py`, such as 🎂 👍 🔥 ❤) and drops the rest.
 
 ## Parts
 

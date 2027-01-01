@@ -21,6 +21,10 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "g2_widths.js
 ROWS = 3         # body rows the pop-up shows (confirmed on the glasses)
 WIDTH = 418      # the real column is 424 px; the margin covers kerning
 SAFE_SYMBOLS = set("·—–…°’‘“”›▲▼")   # seen to draw
+# The emoji the firmware font draws as pictures, each 24 px wide (all it lists were rendered
+# in the simulator 2027-01-01). Its others, such as 🌞 💰 ✅, show as empty boxes.
+EMOJI = set("🌹🎂🎈🎉👀👉👌👍👏💕💖💗💙💚💛💜💞💪💯🔥🖤😀😁😂😄😅😆😉😊"
+            "😋😍😎😏😐😒😔😘😚😢😩😭😳🙂🙄🙏🤍🤎🤔🤗🤣🤦🤷🥰🥳🥺✨❤")
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
@@ -31,17 +35,17 @@ def _cjk(ch):
 
 
 def drawable(ch):
-    if " " <= ch <= "~" or ch in SAFE_SYMBOLS:
+    if " " <= ch <= "~" or ch in SAFE_SYMBOLS or ch in EMOJI:
         return True
     return (ch in WIDTHS and ("\xc0" <= ch <= "\xff" or ch in "£¥µ×")) or _cjk(ch)
 
 
 def width(text):
-    return sum(20 if _cjk(c) else WIDTHS.get(c, 12) for c in text)
+    return sum(20 if _cjk(c) else 24 if c in EMOJI else WIDTHS.get(c, 12) for c in text)
 
 
 def clean(text):
-    """Plain text with only glyphs the G2 draws: no markdown, links, mentions or emoji."""
+    """Plain text with only glyphs the G2 draws: no markdown, links, mentions or other emoji."""
     t = text or ""
     t = re.sub(r"<[@#]!?&?\d+>", "", t)
     t = re.sub(r"\[([^\]]*)\]\(<?[^)]*>?\)", r"\1", t)

@@ -164,6 +164,20 @@ def warnings():
           "commute", "Drive: 36 min to Innovis (+2min)\nSky: cloudy now, PM partly cloudy (old)\nAir: PM2.5 15")
 
 
+def emoji():
+    check("57 drawable emoji, 24 px each",
+          (len(g2.EMOJI), all(g2.drawable(c) and g2.width(c) == 24 for c in g2.EMOJI)), (57, True))
+    check("box and blank emoji are still dropped", g2.clean("🌞 💰 ✅ ⚠️ 🚗 🏠 👎 ok"), "ok")
+    check("skin tone and variation selector go, the emoji stays", g2.clean("👍🏻 ❤️ done"), "👍 ❤ done")
+    head = "## 📅 Upcoming events (next 4 weeks)\n\n- **1 Jan 2027**\n  - "
+    shows("emoji in a calendar entry", msg(head + "Birthday 🎂"), "calendar", "1 Jan: Birthday 🎂")
+    long_row = g2.push_text(msg(head + "🎂" * 40))[1]
+    fits("a row of emoji is cut to width", long_row)
+    check("and marked as cut", long_row.endswith("…"), True)
+    shows("brief story card with its section emoji",
+          msg(title="🤖 AI models", description="Headline only"), None, "")
+
+
 # ── current builders ──────────────────────────────────────────────────────
 
 def load(name, *paths):
@@ -421,6 +435,7 @@ def watchdog(folder):
 if __name__ == "__main__":
     fixtures()
     warnings()
+    emoji()
     commute_and_weather()
     card_bills()
     gmail()
