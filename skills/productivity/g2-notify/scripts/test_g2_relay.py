@@ -167,6 +167,9 @@ def warnings():
 def emoji():
     check("57 drawable emoji, 24 px each",
           (len(g2.EMOJI), all(g2.drawable(c) and g2.width(c) == 24 for c in g2.EMOJI)), (57, True))
+    with open(os.path.join(HERE, "..", "references", "g2-popup.md"), encoding="utf-8") as fh:
+        listed = fh.read().split("### Draw as pictures")[1].split("```")[1]
+    check("the reference lists the same emoji as the code", set("".join(listed.split())), g2.EMOJI)
     check("box and blank emoji are still dropped", g2.clean("🌞 💰 ✅ ⚠️ 🚗 🏠 👎 ok"), "ok")
     check("skin tone and variation selector go, the emoji stays", g2.clean("👍🏻 ❤️ done"), "👍 ❤ done")
     head = "## 📅 Upcoming events (next 4 weeks)\n\n- **1 Jan 2027**\n  - "
